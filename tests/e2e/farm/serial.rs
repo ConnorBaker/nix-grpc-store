@@ -1127,3 +1127,24 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         "not both users missed {input}"
     );
 }
+
+/// A drv whose NAR the cache lost still fails at once as missing on workers
+/// with disk to spare, and its lease ends.
+#[test]
+fn a_drv_the_cache_lost_fails_as_missing() {
+    farm_ready();
+    let drv = instantiate("input", "lostdrv", &[]);
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &drv]);
+    succeed(WORKER1, &["nix-store", "--delete", &drv]);
+    lose_nar(&drv);
+    let done = || WORKERS.into_iter().map(|w| events(w, "done_CANCELLED")).sum::<i64>();
+    let before = done();
+    let o = run_t(
+        CLIENT,
+        &["nix", "build", "--store", &envoy(), "--eval-store", "auto", &format!("{drv}^*")],
+        300,
+    );
+    let out = o.combined();
+    assert!(o.code != 0 && out.contains("missing: ") && !out.contains("gave up"), "{out}");
+    retry(60, "the lease ended", || done() > before);
+}
