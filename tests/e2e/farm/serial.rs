@@ -1148,3 +1148,58 @@ fn a_drv_the_cache_lost_fails_as_missing() {
     assert!(o.code != 0 && out.contains("missing: ") && !out.contains("gave up"), "{out}");
     retry(60, "the lease ended", || done() > before);
 }
+
+/// A client-local file, in the client's store.
+fn random_source(name: &str) -> String {
+    let cmd = format!("head -c 65536 /dev/urandom | base64 > /tmp/{name} && nix store add-file /tmp/{name}");
+    succeed(CLIENT, &["sh", "-c", &cmd]).trim().to_string()
+}
+
+/// The client's upload of a drv's closure lands on whichever worker the
+/// balancer picks, and the drv on worker2, which has no disk to fetch it.
+#[test]
+fn a_drv_whose_closure_its_worker_has_no_disk_for_is_built_by_the_other() {
+    farm_ready();
+    let src = random_source("noroom");
+    let drv = instantiate("job", "noroom", &["--argstr", "inputPath", &src]);
+    built_by_worker1_once_worker2_gave_it_back("noroom", &drv, NoInodes::new);
+}
+
+/// `w` with `left` bytes free, until dropped.
+struct LowDisk(Node);
+
+impl LowDisk {
+    fn leaving(w: Node, left: u64) -> Self {
+        let avail = succeed(w, &["df", "--output=avail", "-B1", "/nix/store"]);
+        let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
+        let size = (avail - left).to_string();
+        succeed(w, &["fallocate", "-l", &size, "/nix/.rw-store/fill"]);
+        LowDisk(w)
+    }
+}
+
+impl Drop for LowDisk {
+    fn drop(&mut self) {
+        succeed(self.0, &["rm", "/nix/.rw-store/fill"]);
+        wait_members(&system(), &WORKERS);
+    }
+}
+
+/// A fetch from the cache bigger than what worker2 has left: worker2 serves
+/// it from the cache without storing it, so its disk does not matter.
+#[test]
+fn a_fetch_bigger_than_what_its_worker_has_left_is_served_from_the_cache() {
+    farm_ready();
+    let cmd = "head -c 64M /dev/urandom > /tmp/big && nix store add-file /tmp/big";
+    let src = succeed(CLIENT, &["sh", "-c", cmd]).trim().to_string();
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
+    let _low = LowDisk::leaving(WORKER2, 32 << 20);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let fetch = run_t(
+        CLIENT,
+        &["sh", "-c", r#"nix store dump-path --store "$1" "$2" > /dev/null"#, "sh", &store, &src],
+        300,
+    );
+    assert_eq!(fetch.code, 0, "{}", fetch.combined());
+    fail(WORKER2, &["test", "-e", &src]);
+}
