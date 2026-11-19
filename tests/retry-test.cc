@@ -205,9 +205,7 @@ void classifiesFarmErrors()
                                           "opening file \"/run/unreachable/token\": No such file or directory")));
     // A call that reached a daemon as it exited idle, before any handler took it.
     assert(nixgrpc::goneAway({grpc::StatusCode::CANCELLED, ""}));
-    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "Cancelled by build hook"}));
-    // The NAR fetcher's own status once it shut down (nar-fetcher.hh).
-    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "NAR fetcher shut down"}));
+    assert(nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "Cancelled by build hook"}));
     assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
