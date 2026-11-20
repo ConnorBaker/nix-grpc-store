@@ -391,6 +391,19 @@ systemd stops the unit and the old one's builds go with it. `stop` and
 first reload after an upgrade from a daemon without takeovers: its main
 process offers none, so the reload sends it SIGTERM as it did before.
 
+After a takeover, a client that does not send `Want.running_on` Wants
+again the builds it runs through the old process, and leaves alone the
+Assigned this brings: the new scheduler places them on the node for
+nobody to claim. The builder settles such a placement from the node's
+store, on a thread of its own: one nobody claimed for 10 s whose outputs
+the store holds, all of them (asked every second), is finished as built,
+which frees its slot. Until then it is given back after 60 s unclaimed
+and placed again, until the client's Cancel ends it. As the check reads
+valid outputs as a build already done, a client whose call comes more
+than 10 s after its placement, for a drv whose outputs the node already
+holds (`--rebuild`), finds it finished: its call is turned down and
+counts against `reschedule-retries`.
+
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
 another scheduler node has taken over.
