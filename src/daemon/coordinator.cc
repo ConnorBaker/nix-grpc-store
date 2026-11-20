@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
 #include "keepalive.hh"
+#include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.grpc.pb.h"
@@ -266,6 +268,11 @@ void Coordinator::start(grpc::Server & server)
     auto & bld = *builder;
     askLocalDaemon(bld);
     probeThread = std::jthread([this, &bld](const std::stop_token & stop) -> void { watchLocalDaemon(bld, stop); });
+    // Placements nobody claims are settled from this store. Its asks may
+    // outlive this coordinator: the nix-daemon may never answer.
+    bld.checkBuiltWith([store = std::make_shared<LocalStore>(options.storeUri)](const std::string & drv) -> std::optional<LocalStore::Outputs> {
+        return store->builtHere(drv);
+    });
     if (options.schedulerAddr.empty()) {
         bld.greet();
     } else {
