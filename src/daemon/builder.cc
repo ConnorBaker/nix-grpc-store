@@ -5,10 +5,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -278,14 +280,95 @@ auto Builder::send(const WorkerMsg & msg) const -> bool
     return cur && cur(msg);
 }
 
+void Builder::checkBuiltWith(BuiltHere built)
+{
+    builtHere = std::move(built);
+}
+
+// A placement nobody claimed for expectTimeout is given back, unless this
+// node's store has its outputs, all of them: then its build ran on this
+// node outside this process, as one of a predecessor's for a client that
+// never calls here. Finished as BUILT, it is not placed again, and it frees
+// its slot. A call that late finds no placement either way (docs/farm.md,
+// Upgrade a single node).
+void Builder::probeBuiltHere(const std::stop_token & stop)
+{
+    while (!stop.stop_requested()) {
+        finishBuiltHere();
+        std::unique_lock lock(probeMutex);
+        probeWake.wait(lock, stop, [this] -> bool { return std::exchange(probeDue, false); });
+    }
+}
+
+void Builder::finishBuiltHere()
+{
+    if (!builtHere) {
+        return;
+    }
+    auto const now = config.now();
+    std::vector<std::pair<std::string, uint64_t>> due;
+    {
+        auto lck = state.lock();
+        for (auto & [drv, ent] : lck->expected) {
+            if (!ent.claimed && now - ent.since > expectTimeout) {
+                due.emplace_back(drv, ent.assignId);
+            }
+        }
+    }
+    // On this thread an exception would end the process, and every build on
+    // the node with it. One drv's failure is its own: the others are asked.
+    for (const auto & [drv, assignId] : due) {
+        try {
+            settleBuiltHere(drv, assignId);
+        } catch (const std::exception & err) {
+            logLine(LogLevel::info, {{"event", "built_here_failed"}, {"drv", drv}, {"error", err.what()}});
+        }
+    }
+}
+
+void Builder::settleBuiltHere(const std::string & drv, uint64_t assignId)
+{
+    auto const outputs = builtHere(drv);
+    decltype(State::expected)::node_type held;
+    {
+        auto lck = state.lock();
+        auto const found = lck->expected.find(drv);
+        if (found == lck->expected.end() || found->second.claimed || found->second.assignId != assignId) {
+            return;
+        }
+        held = lck->expected.extract(found);
+    }
+    try {
+        if (outputs) {
+            sendDone(drv, assignId, nix::remote::Done::BUILT, *outputs);
+        } else {
+            sendDone(drv, assignId, nix::remote::Done::GIVEN_BACK, {}, nix::remote::Done::UNREACHABLE);
+        }
+    } catch (...) {
+        // Not sent: held as before, for the next round, unless placed anew.
+        state.lock()->expected.insert(std::move(held));
+        throw;
+    }
+    metrics.event(outputs ? "expect_built_here" : "give_back");
+}
+
 void Builder::tick()
 {
     const auto now = config.now();
     // While draining, also what an Expect racing setUnavailable() left behind.
     bool const draining = this->draining();
     giveBack(
-        takeUnclaimed([&](const Expected & ent) -> bool { return draining || now - ent.since > expectTimeout; }),
+        takeUnclaimed([&](const Expected & ent) -> bool {
+            return draining || (!builtHere && now - ent.since > expectTimeout);
+        }),
         draining ? nix::remote::Done::DRAINING : nix::remote::Done::UNREACHABLE);
+    if (builtHere) {
+        {
+            std::scoped_lock const lock(probeMutex);
+            probeDue = true;
+        }
+        probeWake.notify_all();
+    }
 }
 
 } // namespace nixgrpc

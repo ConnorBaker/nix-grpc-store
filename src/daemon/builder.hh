@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -144,8 +145,26 @@ public:
         return unavailable_ != 0;
     }
 
+    // How long an Expect waits unclaimed for its client's call.
+    static constexpr std::chrono::seconds expectTimeout{60};
+
     // Give back unclaimed Expects nobody came for. Called from the serve loop.
+    // With checkBuiltWith, the probe's thread decides those instead: tick()
+    // wakes it.
     void tick();
+
+    // The outputs of a drv, all valid in this node's store, with their NAR
+    // sizes; nullopt if any is not. It asks the node's nix-daemon, which may
+    // not answer: never from the serve loop, which pets the watchdog.
+    using BuiltHere = std::function<std::optional<std::vector<std::pair<std::string, uint64_t>>>(const std::string &)>;
+    // Before the builder serves.
+    void checkBuiltWith(BuiltHere built);
+    // Settles the Expects nobody claimed for expectTimeout: finished if this
+    // node's store has their outputs (see builder.cc), else given back. Once
+    // now and after each tick(), until `stop`. On a thread of its own.
+    void probeBuiltHere(const std::stop_token & stop);
+    // One round of that, at the builder's now(): for tests.
+    void finishBuiltHere();
 
     // Swapped by the session thread on every (re)connect.
     void setSend(SendFn send);
@@ -169,11 +188,15 @@ private:
     std::mutex unavailableMutex;
     std::function<void(bool)> availability_;
     bool greeted_ = false;
-    static constexpr std::chrono::seconds expectTimeout{60};
     // How long a call waits for an Expect the scheduler has sent but this
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
+    BuiltHere builtHere;
+    void settleBuiltHere(const std::string & drv, uint64_t assignId);
+    std::mutex probeMutex;
+    std::condition_variable_any probeWake;
+    bool probeDue = false; // a tick() since the last round
 
     void sendDone(
         const std::string & drvPath,
