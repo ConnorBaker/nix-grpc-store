@@ -8,16 +8,17 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1795171452,
-        "narHash": "sha256-shQ1apGK+oPUvQhTaMXkTlSKyFWSy34iyisqTqQPvaQ=",
-        "owner": "Mic92",
+        "lastModified": 1795157976,
+        "narHash": "sha256-9u7msoTDsXixWNytFSJE+GRsvO5XGK1J8o0MNRD9L6k=",
+        "owner": "ConnorBaker",
         "repo": "niks3",
-        "rev": "3a0b84e4f909726de179b9f210e1ed1e56767b2e",
+        "rev": "4d2fd84ced4e25476fcf310e751f82159897eeee",
         "type": "github"
       },
       "original": {
-        "owner": "Mic92",
+        "owner": "ConnorBaker",
         "repo": "niks3",
+        "rev": "4d2fd84ced4e25476fcf310e751f82159897eeee",
         "type": "github"
       }
     },
