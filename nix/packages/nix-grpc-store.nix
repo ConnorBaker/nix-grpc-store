@@ -84,6 +84,7 @@ stdenv.mkDerivation {
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
         ../../tests/takeover-test.cc
+        ../../tests/build-trace-refusal-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/logfmt-test.cc
         ../../tests/push-test.cc

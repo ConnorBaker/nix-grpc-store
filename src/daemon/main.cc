@@ -86,6 +86,7 @@
 #include "acl.hh"
 #include "auth.hh"
 #include "backend.hh"
+#include "build-trace-refusal.hh"
 #include "builder.hh"
 #include "cache.hh"
 #include "coordinator.hh"
@@ -1010,15 +1011,17 @@ public:
     }
 
     // A build trace of an output the GC took, and a rebuild that made other
-    // bytes, which a nix-daemon 2.35 through current master refuses: another
-    // builder has no such trace. registerDrvOutput throws a plain Error,
-    // which says so in text only. Only nix-daemon's errors get here, never a
-    // build's log, and it builds drvPath alone: its inputs are all here.
+    // bytes, which a nix-daemon 2.35 through current master refuses
+    // (refusesOtherBuildTrace): another builder has no such trace. A
+    // nix-daemon with nix-fix/h1-build-traces replaces the stale trace
+    // instead, so this never happens there. Only nix-daemon's errors get here,
+    // never a build's log, and it builds drvPath alone: its inputs are all
+    // here.
     static auto staleTrace(const nix::Store & store, const nix::StorePath & drvPath, std::string_view error)
         -> std::optional<grpc::Status>
     {
         auto const plain = nix::filterANSIEscapes(error, true);
-        if (!plain.contains("Trying to register a realisation of '")) {
+        if (!nixgrpc::refusesOtherBuildTrace(plain)) {
             return std::nullopt;
         }
         return grpc::Status{
