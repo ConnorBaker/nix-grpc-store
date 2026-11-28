@@ -44,7 +44,17 @@
 #else
 #define NIX_COMPAT_TEMPLATED_DRV 0
 #endif
+
+// Nix master (2026-11-23) moved derivation-options.hh under derivation/, and
+// derivationOptionsFromStructuredAttrs became
+// derivation::optionsFromStructuredAttrs.
+#if __has_include(<nix/store/derivation/options.hh>)
+#include <nix/store/derivation/options.hh>
+#define NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE 1
+#else
 #include <nix/store/derivation-options.hh>
+#define NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE 0
+#endif
 
 #if __has_include(<nix/store/substituter.hh>)
 #include <nix/store/substituter.hh> // IWYU pragma: export
@@ -353,7 +363,11 @@ template <typename F> void forInputOutputs(const nix::Derivation &drv, const F &
 // drv: a BasicDerivation, or a Derivation.
 template <typename Drv> auto derivationOptions(const nix::StoreDirConfig &store, const Drv &drv) {
   const auto *attrs = drv.structuredAttrs ? &*drv.structuredAttrs : nullptr;
+#if NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE
+  return nix::derivation::optionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);
+#else
   return nix::derivationOptionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);
+#endif
 }
 
 inline auto requiredSystemFeatures(const nix::StoreDirConfig &store,
