@@ -45,7 +45,7 @@ Base `main` commit: `01cabbdb45165d355cae4e0c16053d0581dfba71`
 | 9 | `follow-broken-stream` | `c620f26e63ccec05cc3bb16d37b759a9fbb71265` | `reschedule-unreached-worker` |  | Keep a build whose stream broke and follow it again |  |
 | 10 | `upload-resend-missing` | `c9cebbb57eb2237c956b9359ad2103ad795db5ef` |  |  | Count an upload from when a builder takes it; resend only what is missing |  |
 | 11 | `keepalive-tests` | `fec76c600b012faa4de468f9bb15a78cda9ce4d7` | `max-jobs-sighup` |  | Tests: a vanished client's builds end; a client notices a vanished daemon |  |
-| 12 | `balancer-reset-broken-stream` | `18e97e5102ea195afa743822c7d2209a4e4a426e` | `upload-resend-missing` | uses cutOff() from upload-resend-missing (does not build without it) | Take a balancer's reset for a broken stream |  |
+| 12 | `balancer-reset-broken-stream` | `18e97e5102ea195afa743822c7d2209a4e4a426e` | `upload-resend-missing` | uses cutOff() from upload-resend-missing (does not build without it) | Take a balancer's reset for a broken stream (the classification is taken out again, see Reverts; its retry-test and that test's other cases stay) |  |
 | 13 | `farm-test-split` | `fd267825d93842f69b59358a7cd33f67909e4607` | `lost-input-recovery`, `max-jobs-sighup`, `farm-cutoff-tests`, `drain-waits-for-uploads`, `follow-broken-stream`, `upload-resend-missing` | moves the farm tests of each topic it is stacked on | Split the farm VM test into three checks (moves the tests of the topics it is based on) |  |
 | 14 | `dispatcher-session-tests` | `783a3c4637d5cbf7158297c29bdae8ac8b70318c` | `max-jobs-sighup` | its test sends Load.max_jobs from max-jobs-sighup (does not build without it) | Dispatcher tests: a builder's old and new sessions |  |
 | 15 | `build-leases` | `09e565a139bab53a953194fa17225ab6641fb019` | `dispatcher-session-tests` | its dispatcher tests use the fixture of dispatcher-session-tests (does not build without it) | Leases: the scheduler keeps builds for a lease carried by id until Release; client settings; lease VM checks; its dispatcher tests (linger cap, revokes waited for) |  |
@@ -118,4 +118,6 @@ The `integration: describe the merged branches` commit only adds or updates this
 ## Reverts
 
 Commits on this branch itself that take part of a merged topic out again. The topic's row stays in the table, as merged, and says what was taken out; the topic branch is not changed. Each is listed here by its subject, as `- <subject in backticks>: <what it takes out>`.
+
+- `client: a broken stream is "Stream removed" again`: of `balancer-reset-broken-stream` (row 12), the UNKNOWN or INTERNAL "RST_STREAM" / "Socket closed" case of `streamBroken()` and the two retry-test assertions that held it; retry-test now asserts that those two statuses are no broken stream. `streamBroken()` is upstream's again. The "out of space" case of `cutOff()` from `disk-full-give-back` stays.
 

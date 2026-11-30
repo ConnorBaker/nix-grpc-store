@@ -79,8 +79,6 @@ void classifiesWhatAWorkerAnswersApartFromCutOffs()
     auto const noSpace = unavailable("out of space: cannot add path: No space left on device");
     assert(nixgrpc::goneAway(noSpace));
     assert(!nixgrpc::cutOff(noSpace));
-    assert(nixgrpc::streamBroken({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}));
-    assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Socket closed"}));
     assert(nixgrpc::cutOff({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
     // As a call ends once the client's own pings go unanswered
     // (client-keepalive-test.py): a store query tries again.
@@ -97,6 +95,9 @@ void classifiesWhatAWorkerAnswersApartFromCutOffs()
     assert(!nixgrpc::streamBroken(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
                                               "ipv4:127.0.0.1:50051: Socket closed")));
     assert(!nixgrpc::cutOff({grpc::StatusCode::PERMISSION_DENIED, "Socket closed"}));
+    // Only "Stream removed" says a stream broke, in any code.
+    assert(!nixgrpc::streamBroken({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}));
+    assert(!nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Socket closed"}));
 }
 
 // What a bounce means for its job, from how the call to the assigned worker
