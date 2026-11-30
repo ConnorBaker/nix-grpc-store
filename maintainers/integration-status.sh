@@ -11,8 +11,10 @@
 #   - the base named in INTEGRATION.md is on the first-parent history and in
 #     refs/remotes/origin/main;
 #   - every commit above the base on the first-parent history is a merge
-#     listed below, or an "integration: describe the merged branches" commit
-#     that changes only INTEGRATION.md and maintainers/integration-status.sh;
+#     listed below, an "integration: describe the merged branches" commit
+#     that changes only INTEGRATION.md and maintainers/integration-status.sh,
+#     or a commit whose subject INTEGRATION.md lists under "## Reverts"
+#     ("- `<subject>`: ...");
 #   - the merges above the base, oldest first, are exactly what
 #     INTEGRATION.md lists, in order, each merge's second parent being the
 #     head listed for it: the merged-branches table's rows ("Merge branch
@@ -67,6 +69,17 @@ elif ! git merge-base --is-ancestor "$base" "$upstream" 2>/dev/null; then
     problems=1
 fi
 
+# The subjects INTEGRATION.md lists under "## Reverts".
+declare -A reverts=()
+section=
+while IFS= read -r line; do
+    if [[ $line == '## '* ]]; then
+        section=${line#'## '}
+    elif [[ $section == Reverts && $line =~ ^-\ \`([^\`]+)\`:\  ]]; then
+        reverts[${BASH_REMATCH[1]}]=1
+    fi
+done <<<"$manifest"
+
 # The merges, oldest first, from the first-parent history above the base.
 # A failing rev-list ends the loop before the base, which on_chain reports.
 declare -a merged_branches=() merged_shas=()
@@ -91,8 +104,10 @@ while read -r commit _ parent2 rest; do
             echo "MISMATCH: merge $commit has an unexpected subject: $subject"
             problems=1
         fi
+    elif [[ -n ${reverts[$subject]-} ]]; then
+        :
     elif [[ $subject != "$describe_subject" ]]; then
-        echo "MISMATCH: $commit is not a merge or \"$describe_subject\": $subject"
+        echo "MISMATCH: $commit is not a merge, \"$describe_subject\" or a listed revert: $subject"
         problems=1
     else
         # Captured first, so that set -e stops the script if git fails.

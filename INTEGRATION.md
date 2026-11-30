@@ -113,5 +113,9 @@ Base `main` commit: `01cabbdb45165d355cae4e0c16053d0581dfba71`
 
 The `integration: describe the merged branches` commit only adds or updates this file and `maintainers/integration-status.sh`.
 
-`maintainers/integration-status.sh [<integration commit>]` checks this file against that commit's history: the base is in `origin/main`; each merge above the base is the next row, upstream `main` merge or second merge named above, at the head named for it, and nothing named lacks its merge; each upstream `main` merged is in `origin/main`; every other commit above the base is an `integration: describe the merged branches` commit that changes only this file and the script. Each row's head must be its branch's `fork` tip; a local branch elsewhere is only noted (fetch first; it does not use the network). It exits 1 on any difference.
+`maintainers/integration-status.sh [<integration commit>]` checks this file against that commit's history: the base is in `origin/main`; each merge above the base is the next row, upstream `main` merge or second merge named above, at the head named for it, and nothing named lacks its merge; each upstream `main` merged is in `origin/main`; every other commit above the base is an `integration: describe the merged branches` commit that changes only this file and the script, or a commit whose subject is listed under "Reverts" below. Each row's head must be its branch's `fork` tip; a local branch elsewhere is only noted (fetch first; it does not use the network). It exits 1 on any difference.
+
+## Reverts
+
+Commits on this branch itself that take part of a merged topic out again. The topic's row stays in the table, as merged, and says what was taken out; the topic branch is not changed. Each is listed here by its subject, as `- <subject in backticks>: <what it takes out>`.
 
