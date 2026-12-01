@@ -486,7 +486,7 @@ the report and the scheduler's log show only its first 8 characters.
     builds it; see [docs/farm.md](docs/farm.md).
   * `--session-ttl SECS` is how long a client's session keeps the paths
     it was told are present, uploaded or built from the garbage collector
-    after its last call, 3600 by default.
+    after its last call, at least 1, 3600 by default.
   * `--max-linger SECS` is the longest a scheduler keeps a build for a
     client that left and asked for that with `grpc-linger`, 600 by
     default; `0` turns this off. It is a setting because how long a
