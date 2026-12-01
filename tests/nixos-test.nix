@@ -158,7 +158,9 @@ pkgs.testers.runNixOSTest {
             name = "gc-gate";
             system = builtins.currentSystem;
             builder = "/bin/sh";
-            args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo gate > $out" ];
+            # Held until the test releases it: a read of a pipe it also holds
+            # open for writing, which never ends nor spins.
+            args = [ "-c" "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' gc-gate-holding; echo gate > $out" ];
           };
         in
         {

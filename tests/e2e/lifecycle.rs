@@ -184,7 +184,7 @@ fn an_input_deleted_after_the_plan_is_built_again() {
     let input = succeed(&["nix-build", "--no-out-link", "/etc/gc.nix", "-A", "input"])
         .trim()
         .to_string();
-    let gate = ["pgrep", "-f", "read -t [9]0 x"];
+    let gate = ["pgrep", "-f", "gc-gate-holdin[g]$"];
     let built = std::thread::scope(|s| {
         let client = s.spawn(|| {
             run(
@@ -224,7 +224,7 @@ fn an_input_deleted_after_the_plan_is_built_again() {
             );
             run(&["nix-store", "--delete", &input]).code == 0
         });
-        run(&["pkill", "-f", "read -t [9]0 x"]);
+        run(&["pkill", "-f", "gc-gate-holdin[g]$"]);
         client.join().expect("the client")
     });
     let log = built.stderr;
