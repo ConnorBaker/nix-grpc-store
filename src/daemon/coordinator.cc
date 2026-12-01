@@ -57,7 +57,6 @@
 #include "nix_remote.pb.h"
 #include "options.hh"
 #include "sched-reactor.hh"
-#include "scheduler.hh"
 
 namespace nixgrpc {
 

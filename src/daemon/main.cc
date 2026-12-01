@@ -1352,7 +1352,7 @@ public:
                 .gone = [context] -> bool { return context->IsCancelled(); },
                 .log = sendLogLine,
                 .cacheLost = context->client_metadata().contains("x-nix-cache-lost"),
-                .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths); },
+                .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths, nixgrpc::SessionRoots::Hold::kept); },
             };
             if (auto const status =
                     build(caller, *localStore, drvPath, drv, request->assign_id(), mode, limits, inputs, *chunk.mutable_done());

@@ -7,7 +7,6 @@
 #include <latch>
 #include <memory>
 #include <string>
-#include <chrono>
 #include <thread>
 
 #include <grpcpp/grpcpp.h>

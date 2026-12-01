@@ -373,7 +373,7 @@ auto forwarder(Core & shard, std::vector<Machine> machines, uint32_t maxJobs = 1
     std::vector<Core::Superseded> sup;
     return shard.hello(
         {.addr = "fwd", .systems = {"x", "y"}, .features = {"bench", "gpu", "kvm"}, .maxJobs = maxJobs, .machines = std::move(machines), .running = {}},
-        sup);
+        sup, 0);
 }
 
 void wantAt(Core & shard, const std::string & drv, const char * system, std::vector<std::string> features, double atMs)
@@ -553,7 +553,7 @@ void testMachinesCountAReportedBuild()
     auto const fwd = shard.hello(
         {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
          .machines = {{.systems = {{"", {}}, {"x", {}}}, .jobs = 1}}, .running = {{"r.drv", 7}, {"q.drv", 8}}},
-        sup);
+        sup, 0);
     shard.done(lease(shard, fwd, "q.drv"), {}); // nobody wanted it: no count to take back
     wantAt(shard, "r.drv", "x", {}, 0);
     wantAt(shard, "a.drv", "x", {}, 0);
@@ -913,10 +913,10 @@ void testFaulty()
     assert(out.size() == 1 && out.at(0).worker == w0);
     // A reconnect carries the state.
     std::vector<Core::Superseded> sup;
-    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = true}, sup);
+    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = true}, sup, 0);
     assert(shard.worker(w0).faulty);
     // A restarted daemon greets without it.
-    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = false}, sup);
+    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = false}, sup, 0);
     assert(!shard.worker(w0).faulty);
 }
 

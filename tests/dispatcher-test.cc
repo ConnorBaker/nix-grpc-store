@@ -476,12 +476,12 @@ void aBuilderThatCannotPublishIsKeptOutOfTheWay()
     constexpr uint32_t more = 4; // so it would be picked first
     nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = more}, farm.metrics);
     std::vector<bool> told;
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        if (msg.has_load() && msg.load().has_publish_failing()) {
-            told.push_back(msg.load().publish_failing());
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        for (const auto & msg : msgs.msgs()) {
+            if (msg.has_load() && msg.load().has_publish_failing()) {
+                told.push_back(msg.load().publish_failing());
+            }
         }
-        nix::remote::WorkerMsgs msgs;
-        *msgs.add_msgs() = msg;
         farm.disp.workerMsgs(broken.conn, msgs);
         return true;
     });
@@ -614,10 +614,8 @@ void aBounceOffTheOnlyWorkerLeavesNoSlotTaken()
             builder.onRevoke(cmd.revoke());
         }
     });
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        nix::remote::WorkerMsgs one;
-        *one.add_msgs() = msg;
-        farm.disp.workerMsgs(*worker, one);
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        farm.disp.workerMsgs(*worker, msgs);
         return true;
     });
     assert(builder.greet());
@@ -1139,10 +1137,8 @@ struct Successor
         exe.next();
         // Its restarting() ended the stream. The client comes to the new one.
         exe.disconnected();
-        node.setSend([this](const nix::remote::WorkerMsg & msg) -> bool {
-            nix::remote::WorkerMsgs one;
-            *one.add_msgs() = msg;
-            disp.workerMsgs(*session, one);
+        node.setSend([this](const nix::remote::WorkerMsgs & msgs) -> bool {
+            disp.workerMsgs(*session, msgs);
             return true;
         });
         node.greet();

@@ -24,25 +24,17 @@
 
 // The second test reads what our threads do from /proc.
 #ifdef __linux__
-#include <algorithm>
 #include <array>
-#include <atomic>
-#include <cstddef>
 #include <filesystem>
 #include <ios>
 #include <optional>
 #include <sstream>
 #include <system_error>
 #include <thread>
-#include <utility>
 #include <vector>
 
-#include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
-#include <unistd.h>
-
-#include <nix/util/file-descriptor.hh>
 #endif
 
 namespace {

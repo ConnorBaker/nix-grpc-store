@@ -107,8 +107,8 @@ auto slotCountChangeIsSentOnce() -> bool
     nixgrpc::Metrics metrics{""};
     Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
     std::vector<nix::remote::WorkerMsg> sent;
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        sent.push_back(msg);
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        sent.append_range(msgs.msgs());
         return true;
     });
     builder.setMaxJobs(2);
@@ -136,9 +136,11 @@ auto claimedAssignmentIsKept() -> bool
          .now = [&] -> nixgrpc::Clock::time_point { return now; }},
         metrics);
     std::vector<std::string> givenBack;
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        if (msg.has_done()) {
-            givenBack.push_back(msg.done().drv_path());
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        for (const auto & msg : msgs.msgs()) {
+            if (msg.has_done()) {
+                givenBack.push_back(msg.done().drv_path());
+            }
         }
         return true;
     });
@@ -164,8 +166,8 @@ auto tellsItsMachines() -> bool
     nixgrpc::Metrics metrics{""};
     Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 4}, metrics);
     std::vector<nix::remote::WorkerMsg> sent;
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        sent.push_back(msg);
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        sent.append_range(msgs.msgs());
         return true;
     });
     builder.setMachines(one);
@@ -220,9 +222,11 @@ struct Quiet
 
     Quiet()
     {
-        builder.setSend([this](const nix::remote::WorkerMsg & msg) -> bool {
-            if (msg.has_done()) {
-                dones.push_back(msg.done());
+        builder.setSend([this](const nix::remote::WorkerMsgs & msgs) -> bool {
+            for (const auto & msg : msgs.msgs()) {
+                if (msg.has_done()) {
+                    dones.push_back(msg.done());
+                }
             }
             return true;
         });
@@ -354,12 +358,14 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
         return false;
     }
     bool sendFails = true;
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        if (msg.has_done()) {
-            if (std::exchange(sendFails, false)) {
-                throw std::runtime_error("the dispatcher threw");
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        for (const auto & msg : msgs.msgs()) {
+            if (msg.has_done()) {
+                if (std::exchange(sendFails, false)) {
+                    throw std::runtime_error("the dispatcher threw");
+                }
+                quiet.dones.push_back(msg.done());
             }
-            quiet.dones.push_back(msg.done());
         }
         return true;
     });
@@ -380,9 +386,11 @@ auto theProbeThreadSettlesAndStops() -> bool
     auto & builder = quiet.builder;
     std::promise<void> settled;
     auto const sent = settled.get_future();
-    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
-        if (msg.has_done()) {
-            settled.set_value();
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        for (const auto & msg : msgs.msgs()) {
+            if (msg.has_done()) {
+                settled.set_value();
+            }
         }
         return true;
     });
