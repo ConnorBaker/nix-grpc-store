@@ -1942,6 +1942,55 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
 }
 
 #[test]
+fn an_upload_slower_than_the_expect_timeout_keeps_the_assignment() {
+    farm_ready();
+    let big = succeed(
+        CLIENT,
+        &[
+            "sh",
+            "-c",
+            "head -c 24M /dev/urandom > /tmp/slow && nix-store --add /tmp/slow",
+        ],
+    )
+    .trim()
+    .to_string();
+    // ~96 s for the upload, longer than a builder keeps an Expect nobody claimed (60 s).
+    succeed(
+        CLIENT,
+        &[
+            "tc", "qdisc", "add", "dev", "eth1", "root", "tbf", "rate", "2mbit", "burst", "32kbit",
+            "latency", "400ms",
+        ],
+    );
+    let o = run(
+        CLIENT,
+        &[
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("DEP"),
+            "job",
+            "--argstr",
+            "tag",
+            "slow-upload",
+            "--argstr",
+            "inputPath",
+            &big,
+        ],
+    );
+    succeed(CLIENT, &["tc", "qdisc", "del", "dev", "eth1", "root"]);
+    let out = o.combined();
+    assert_eq!(o.code, 0, "{out}");
+    // Before, the Expect ran out mid-upload: "not scheduled here", and the
+    // next worker got the same upload.
+    assert!(!out.contains("asking the scheduler again"), "{out}");
+}
+
+#[test]
 fn a_builder_stopped_mid_upload_lets_it_land_and_the_build_moves_on() {
     farm_ready();
     let big = succeed(
