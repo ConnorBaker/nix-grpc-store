@@ -57,12 +57,13 @@ def calls(port, method="QueryValidPaths"):
 
 
 def temp_roots(root, pattern):
-    """How many temporary roots of the store at `root` match `pattern`."""
+    """The distinct store paths among the temporary roots of the store at
+    `root` that match `pattern`, whichever file holds them."""
     directory = os.path.join(root, "nix", "var", "nix", "temproots")
-    found = 0
+    found = set()
     for entry in os.listdir(directory) if os.path.isdir(directory) else ():
         with open(os.path.join(directory, entry), "rb") as f:
-            found += len(re.findall(pattern, f.read()))
+            found.update(re.findall(pattern, f.read()))
     return found
 
 
@@ -150,9 +151,9 @@ def main():
             print(f"{'PASS' if ok else 'FAIL'}: {name}, {made:.0f} QueryValidPaths{bound_text}")
             if name == "built":
                 # What the walk's batch found present is held for its session.
-                held = temp_roots(build, rb"-built-\d+\x00")
+                held = len(temp_roots(build, rb"([0-9a-z]{32}-built-\d+)\x00"))
                 ok = ok and held >= BUILT
-                print(f"{'PASS' if held >= BUILT else 'FAIL'}: built, {held} outputs held for the session (at least {BUILT})")
+                print(f"{'PASS' if held >= BUILT else 'FAIL'}: built, {held} distinct outputs held for the session (at least {BUILT})")
             verdicts.append(ok)
         if all(verdicts):
             print("PASS")
