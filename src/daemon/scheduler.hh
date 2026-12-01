@@ -1992,8 +1992,9 @@ private:
         if (const auto & slot = entries.at(drv)) {
             auto & queue = sys(slot->system).queue;
             // Every follower's build of it runs elsewhere: in no queue until
-            // one of them, or another client, Wants it placed.
-            if (std::ranges::all_of(slot->followers, [&](ClientId client) -> bool {
+            // one of them, or another client, Wants it placed. A build kept
+            // for clients that left (no followers) keeps its place.
+            if (!slot->followers.empty() && std::ranges::all_of(slot->followers, [&](ClientId client) -> bool {
                     return std::ranges::contains(slot->elsewhere, client);
                 })) {
                 queue.erase(drv, slot->featureKey);
