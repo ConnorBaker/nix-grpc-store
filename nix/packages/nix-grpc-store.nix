@@ -69,6 +69,7 @@ stdenv.mkDerivation {
         ../../tests/oidc-test.sh
         ../../tests/acl-test.cc
         ../../tests/options-test.cc
+        ../../tests/backend-test.cc
         ../../tests/build-log-test.cc
         ../../tests/xfcc-test.cc
         ../../tests/log-time-test.cc
