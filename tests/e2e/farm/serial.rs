@@ -1779,3 +1779,51 @@ fn an_input_that_stays_lost_fails_its_user_at_the_third_miss() {
         .sum();
     assert_eq!(builds, 1, "{input} was not built exactly once: {out}");
 }
+
+/// A client that asks the scheduler to keep its builds (`grpc-linger`) is
+/// killed while its build waits in the queue for a feature no builder has:
+/// the build counts as `lingering`, and is forgotten once that time is over.
+#[test]
+fn a_queued_build_is_kept_for_the_linger_its_client_asked() {
+    farm_ready();
+    let series = |kind: &str| {
+        gauge(
+            leader(),
+            &format!(
+                r#"nix_grpc_sched_system{{features="linger",kind="{kind}",system="{}"}}"#,
+                system()
+            ),
+        )
+    };
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "linger",
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "--option",
+            "grpc-linger",
+            "20",
+            "-f",
+            &expr("JOB"),
+            "--argstr",
+            "tag",
+            "linger",
+            "--arg",
+            "features",
+            r#"["linger"]"#,
+        ],
+    );
+    retry(60, "the build waits in the queue", || series("queued") > 0);
+    succeed(CLIENT, &["systemctl", "kill", "-s", "KILL", "linger"]);
+    retry(10, "the queued build is kept", || series("lingering") > 0);
+    retry(40, "the kept build is forgotten", || {
+        series("lingering") == 0
+    });
+}
