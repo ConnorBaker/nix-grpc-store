@@ -1040,7 +1040,7 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         if (msg.load().has_max_jobs()) {
             core.setMaxJobs(*worker.id, msg.load().max_jobs());
         }
-        if (msg.load().has_publish_failing() && core.setFaulty(*worker.id, msg.load().publish_failing())) {
+        if (core.setFaulty(*worker.id, msg.load().publish_failing())) {
             log(
                 LogLevel::info,
                 {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},

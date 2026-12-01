@@ -259,7 +259,9 @@ auto Builder::greet() -> bool
     WorkerMsgs msgs;
     *msgs.add_msgs() = hello();
     if (draining()) {
-        msgs.add_msgs()->mutable_load()->set_draining(true);
+        auto * load = msgs.add_msgs()->mutable_load();
+        load->set_draining(true);
+        load->set_publish_failing(publishFailing_);
     }
     greeted_ = send(msgs);
     return greeted_;
@@ -323,6 +325,7 @@ void Builder::setUnavailable(Unavailable why, bool holds)
     }
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining);
+    msg.mutable_load()->set_publish_failing(publishFailing_);
     send(msg);
     if (draining) {
         giveBack(takeUnclaimed([](const Expected &) -> bool { return true; }), nix::remote::Done::DRAINING);
@@ -332,7 +335,11 @@ void Builder::setUnavailable(Unavailable why, bool holds)
 void Builder::published(bool works)
 {
     std::scoped_lock const lock(unavailableMutex);
-    if (publishFailing_.exchange(!works) == !works || !greeted_) {
+    if (publishFailing_.exchange(!works) == !works) {
+        return;
+    }
+    logLine(LogLevel::info, {{"event", works ? "publishing" : "publish_failing"}});
+    if (!greeted_) {
         return;
     }
     // The scheduler takes the drain from every Load: say it again.

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <future>
@@ -15,6 +16,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <sys/types.h>
+#include <unistd.h>
 
 #include "builder.hh"
 #include "metrics.hh"
@@ -486,6 +490,36 @@ auto revokedEndsCountOnce() -> bool
     return true;
 }
 
+// A change of publishing is said in the builder's own log (stderr), both ways.
+auto aChangeOfPublishingIsLogged() -> bool
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    // Two short lines: the pipe holds them, nobody reads it meanwhile.
+    std::array<int, 2> ends{};
+    if (pipe(ends.data()) != 0) {
+        return false;
+    }
+    auto const [readSide, writeSide] = ends;
+    int const saved = dup(STDERR_FILENO);
+    bool const redirected = saved >= 0 && dup2(writeSide, STDERR_FILENO) >= 0;
+    if (redirected) {
+        builder.published(false);
+        builder.published(true);
+    }
+    bool const restored = !redirected || dup2(saved, STDERR_FILENO) >= 0;
+    close(saved);
+    close(writeSide);
+    std::string said;
+    constexpr size_t chunkBytes = 4096;
+    std::array<char, chunkBytes> chunk{};
+    for (ssize_t got = 0; (got = read(readSide, chunk.data(), chunk.size())) > 0;) {
+        said.append(chunk.data(), static_cast<size_t>(got));
+    }
+    close(readSide);
+    return redirected && restored && said.contains("event=publish_failing") && said.contains("event=publishing");
+}
+
 auto run() -> int
 {
     if (!attacherTakes(nix::remote::Done::BUILT, {0, 0, otherSilent})) {
@@ -530,6 +564,10 @@ auto run() -> int
     }
     if (!aBrokenCallEndsNoBuild()) {
         std::println("FAIL a broken call ends the build of a caller that does not cancel at the scheduler");
+        return EXIT_FAILURE;
+    }
+    if (!aChangeOfPublishingIsLogged()) {
+        std::println("FAIL a change of publishing is not in the builder's log");
         return EXIT_FAILURE;
     }
     if (!earlyCallWaits()) {
