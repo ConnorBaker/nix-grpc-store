@@ -101,6 +101,7 @@ pkgs.testers.runNixOSTest {
         pkgs.perf
         pkgs.curl
         pkgs.openssl
+        pkgs.strace
       ];
       # Allow perf to resolve kernel symbols and record system-wide as root.
       boot.kernel.sysctl."kernel.kptr_restrict" = 0;
