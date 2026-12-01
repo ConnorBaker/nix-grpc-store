@@ -2291,7 +2291,7 @@ fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
     let user = format!(
         r#"(import {dep} {{ tag = "{tag}"; features = [ "vip" ]; jobFeatures = [ "w2" ]; }}).job"#
     );
-    let o = std::thread::scope(|s| {
+    let (o, dropped_at) = std::thread::scope(|s| {
         let client = s.spawn(|| {
             run(
                 CLIENT,
@@ -2315,8 +2315,11 @@ fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
             client.is_finished() || missed() >= missed0 + 2
         });
         drop(refused);
-        client.join().expect("the client")
+        let dropped_at = Instant::now();
+        (client.join().expect("the client"), dropped_at)
     });
+    // nix shuns the cache 60 s on worker2's reset connections: leave the farm as later tests expect.
+    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(dropped_at.elapsed()));
     assert_eq!(o.code, 0, "{}", o.combined());
     assert!(
         o.stderr.contains(&format!("farm lacks '{input}'")),
