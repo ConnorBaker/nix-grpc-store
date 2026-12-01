@@ -198,11 +198,15 @@ void theWorkersMarkReachesTheClient()
             auto const status = reader->Finish();
             assert(status.error_code() == answer.error_code());
             assert(nixgrpc::answered(ctx) == marks);
-            auto const bounce = nixgrpc::bounceOf(status, ctx);
-            // Unmarked, as from a worker that predates the mark: its words
-            // read as a cut.
-            assert(bounce.cut == !marks);
-            assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
+            for (bool const logged : {true, false}) {
+                auto const bounce = nixgrpc::bounceOf(status, ctx, logged);
+                // Unmarked, as from a worker that predates the mark: its
+                // words read as a cut.
+                assert(bounce.cut == !marks);
+                assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
+                // Held for us only if the worker had logged the build to us.
+                assert(bounce.took == (bounce.cut && logged));
+            }
         }
     }
     server->Shutdown();

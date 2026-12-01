@@ -283,6 +283,59 @@ void cutBounceKeepsTheFollow()
     assert(exe.takeWants().empty() && exe.takeCancels().empty());
 }
 
+// A cut off a build the worker held for us: the scheduler sends the job
+// back to that very placement, and the bounce is refunded. Sent elsewhere,
+// it counts.
+void refundsACutTheBuildOutlives()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    auto const grace = std::chrono::minutes(2);
+    auto now = Clock::now();
+    // Each cut after the first rests as any other bounce (laterBouncesWait),
+    // then asks again.
+    auto const cut = [&] -> bool {
+        exe.bounced(job, now, false, true, true);
+        bool const rests = std::holds_alternative<st::Resting>(exe.at(job));
+        now = exe.reap(now, grace);
+        exe.reap(now, grace);
+        assert((exe.takeWants() == std::vector<JobId>{job}));
+        return rests;
+    };
+    for (int round = 0; round < 3; round++) {
+        assert(cut() == (round > 0));
+        exe.onAssigned(job, place("a"));
+        exe.next();
+    }
+    cut();
+    exe.onAssigned(job, place("b"));
+    exe.next();
+    exe.bounced(job, now, false, true, true);
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+}
+
+// A cut before the worker sent the build's log counts: the worker may
+// never have taken the call.
+void aCutBeforeTheBuildsLogCounts()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), false, true, false);
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), false, true, false);
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+}
+
 // A dropped stream ends the scheduler's follows: nothing left to cancel.
 void disconnectForgetsFollows()
 {
@@ -393,6 +446,8 @@ auto main() -> int
         everyEndCancels();
         interruptCancelsEveryFollow();
         cutBounceKeepsTheFollow();
+        refundsACutTheBuildOutlives();
+        aCutBeforeTheBuildsLogCounts();
         disconnectForgetsFollows();
         bounceNotWantedAgainCancels();
         restingBounceCancels();
