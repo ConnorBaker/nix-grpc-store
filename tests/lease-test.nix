@@ -551,6 +551,8 @@ in
             check(gap1["dropped"] == 0, f"the queued build was dropped in the gap: {gap1}")
             check(gap1["started"] == 1, f"the queued build did not get the slot that freed in the gap: {gap1}")
             check(not gap1["followed_idle_s"], f"the next client was back before the slot freed, no gap tested: {gap1}")
+            # a build not kept in the gap is never followed: the wait below would not end
+            assert not failures, "; ".join(failures)
             # and the chain's build has the slot
             # hold2, staged on the worker, runs once hold1's slot freed
             wait_succeeds(worker, running("hold2"), clients=[(hub, "hold2")])
