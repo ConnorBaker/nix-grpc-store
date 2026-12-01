@@ -1842,7 +1842,8 @@ void serve(
     std::sig_atomic_t reloaded = 0;
     for (;;) {
         bool const older = gen.mustOutliveOlder();
-        if (stopSignal == 0 && !gen.handedOver) {
+        // gen.handedOver and nodeHandedOver are set together (takeOverStep).
+        if (!stopping()) {
             if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout && !older && !gen.paused()) {
                 return;
             }

@@ -151,12 +151,12 @@ pkgs.testers.runNixOSTest {
     with subtest("an upload the full builder cannot complete is answered out of space"):
         # The builder completes the drv's reference from niks3, and nix's
         # error of that fetch does not say why.
-        log = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
-        assert "out of space: " in log and ", retrying" in log, log
+        out = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
+        assert "out of space: " in out and ", retrying" in out, out
 
     with subtest("the full builder answers a path query out of space"):
         absent = "/nix/store/00000000000000000000000000000000-absent"
-        log = machine.fail(f"nix path-info --store '${store}&restart-grace=1' {absent} 2>&1", timeout=300)
-        assert "out of space: " in log, log
+        out = machine.fail(f"nix path-info --store '${store}&restart-grace=1' {absent} 2>&1", timeout=300)
+        assert "out of space: " in out, out
   '';
 }

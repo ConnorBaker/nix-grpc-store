@@ -69,13 +69,14 @@ pkgs.stdenv.mkDerivation {
       exit 1
     fi
 
-    # A query that names no session holds nothing, and nix-daemon is asked
-    # once.
+    # Every validity query of the client names its session (A5), so this
+    # one holds the path too: nix-daemon is asked once, and again once the
+    # path is held.
     before=$(wc -l < deleted.queries)
     timeout 60 nix-store --option plugin-files "$plugin" --store "$store" --check-validity "$kept"
     asked=$(($(wc -l < deleted.queries) - before))
-    if [ "$asked" != 1 ]; then
-      echo "a query without a session was asked of nix-daemon $asked times" >&2
+    if [ "$asked" != 2 ]; then
+      echo "a query for the client's session was asked of nix-daemon $asked times" >&2
       exit 1
     fi
     touch $out

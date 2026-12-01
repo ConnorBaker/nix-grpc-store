@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -9,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <ios>
 #include <optional>
 #include <print>
 #include <sstream>
@@ -36,21 +38,6 @@
 
 #include "logfmt.hh"
 #include "push.hh"
-
-// The second test reads what our threads do from /proc.
-#ifdef __linux__
-#include <array>
-#include <filesystem>
-#include <ios>
-#include <optional>
-#include <sstream>
-#include <system_error>
-#include <thread>
-#include <vector>
-
-#include <sys/syscall.h>
-#include <sys/types.h>
-#endif
 
 namespace {
 
