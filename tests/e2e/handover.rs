@@ -384,6 +384,49 @@ fn a_takeover_that_fails_leaves_the_old_generation_serving() {
     assert!(!metrics(MACHINE, METRICS_PORT).is_empty());
     release("broken-long");
     finished_once("broken-long");
+    // No successor is left in the unit.
+    assert_eq!(unit_pids(), vec![old]);
+}
+
+// After a takeover the unit's main process is one systemd did not start. A
+// stop still has to drain it, as it drains one systemd started, and with it
+// the old generation that still drains; a build on each completes once.
+#[test]
+fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
+    quick_build("warm-stopped");
+    start_build("stopped-old");
+    let (old, new) = hand_over_to(other());
+    start_build("stopped-new");
+    let kills = journal_count(MACHINE, UNIT, "SIGKILL");
+    succeed(&["systemctl", "stop", "--no-block", UNIT]);
+    // The stop drains: had it killed the held builds, they would not finish
+    // once below, and the journal would count a SIGKILL.
+    retry(STEP_SECS, "the stop drains", || match unit_state(UNIT).as_str() {
+        "deactivating" => true,
+        "active" => false,
+        s => panic!(
+            "the stop did not drain: {s}\n{}",
+            query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"])
+        ),
+    });
+    assert!(alive(&old) && alive(&new), "a generation did not drain");
+    // The main process drains first and waits for the old generation: had
+    // it ended, systemd would have taken that for the unit's end.
+    release("stopped-new");
+    finished_once("stopped-new");
+    assert!(alive(&old), "the old generation was ended with its build");
+    assert_eq!(unit_state(UNIT), "deactivating", "the stop ended early");
+    release("stopped-old");
+    finished_once("stopped-old");
+    retry(STEP_SECS, "the stopped daemon ended", || ended(UNIT));
+    assert_eq!(
+        journal_count(MACHINE, UNIT, "SIGKILL"),
+        kills,
+        "the stop killed processes"
+    );
+    assert_eq!(unit_result(MACHINE, UNIT), "success");
+    // The socket starts it again.
+    quick_build("after-stopped");
 }
 
 // systemd kills a reload that takes too long. The new generation it started
