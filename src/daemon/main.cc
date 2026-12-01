@@ -86,6 +86,7 @@
 #include "builder.hh"
 #include "cache.hh"
 #include "coordinator.hh"
+#include "drain-pass.hh"
 #include "options.hh"
 #include "push.hh"
 #include "tunnel.hh"
@@ -1691,7 +1692,7 @@ void serve(
                 draining = true;
                 startDraining(server, coord);
             }
-            coord.tick(); // gives back unclaimed leases
+            nixgrpc::drainTick(coord, service);
             if (stopSignal >= nixgrpc::kCancelBuilds || (drained(coord, metrics) && !older)) {
                 return;
             }
