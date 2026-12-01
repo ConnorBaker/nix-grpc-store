@@ -2676,21 +2676,34 @@ fn an_upload_that_landed_after_its_call_was_cut_is_not_sent_again() {
         ],
     );
     // Imported: the builder is publishing and has not answered.
+    let mut busy = None;
     retry(&[(CLIENT, "landed")], "a builder imported the upload", || {
-        WORKERS.into_iter().any(|w| run(w, &["nix-store", "--check-validity", &src]).code == 0)
+        busy = WORKERS
+            .into_iter()
+            .find(|&w| run(w, &["nix-store", "--check-validity", &src]).code == 0);
+        busy.is_some()
     });
+    let busy = busy.unwrap();
+    // The client reads the cut only once the paths are in the cache.
     succeed(CLIENT, &["systemctl", "kill", "--signal=SIGSTOP", "landed"]);
     let release = Release;
+    // The balancer's connection that carries the upload, as the builder logged it.
+    let calls = journal_matches(busy, UNIT, pattern);
+    let peer = calls.last().unwrap().split_whitespace().find(|t| t.starts_with("peer="));
+    let sport = format!(":{}", peer.unwrap().rsplit(':').next().unwrap());
+    let ip = env(&format!("NGS_{}_IP", busy.0.to_uppercase()));
+    let retries = || journal_count(CLIENT, "landed", ", retrying");
+    let before = retries();
+    succeed(LB, &["ss", "-tK", "dst", &ip, "dport", "=", ":50051", "sport", "=", &sport]);
+    let calls = started();
     drop(unblock);
     let cache = env("NGS_NIKS3_URL");
     let query: [&str; 8] =
         ["nix", "path-info", "--store", &cache, "--option", "narinfo-cache-negative-ttl", "0", &src];
     wait_until_succeeds(CLIENT, &query);
-    // The builder's answer is not read: the call is cut off.
-    succeed(CLIENT, &["ss", "-tK", "dport", "=", ":50051"]);
-    let calls = started();
     drop(release);
     wait_unit_done("landed");
     assert_unit_success("landed");
+    assert!(retries() > before, "the cut did not reach the client");
     assert_eq!(started(), calls, "the retry sent the paths again");
 }
