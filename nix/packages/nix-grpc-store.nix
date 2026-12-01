@@ -102,6 +102,7 @@ stdenv.mkDerivation {
         ../../tests/keepalive-test.py
         ../../tests/plugin-client.cc
         ../../tests/listen-test.py
+        ../../tests/testdaemon-bound-test.py
       ]
     );
   };
