@@ -103,7 +103,7 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     }
     succeed(busy, BUILDER);
     build(&envoy(), "during-drain", &[]);
-    succeed(busy, &["pkill", "-f", "read -t [9]0 x"]);
+    succeed(busy, &["pkill", "-f", BUILDER[2]]);
     wait_unit_done("sw");
     assert_unit_success("sw");
     wait_until_succeeds(

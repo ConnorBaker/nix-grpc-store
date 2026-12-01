@@ -135,7 +135,7 @@ fn a_failed_connection_while_nix_daemon_is_down_does_not_poison_the_worker() {
 /// client builds.
 #[test]
 fn an_input_the_plan_counted_present_stays_held() {
-    const GATE: &str = "read -t [9]0 x";
+    const GATE: &str = "held-holdin[g]$";
     write_file(
         "/tmp/held.nix",
         r#"let
@@ -147,8 +147,9 @@ fn an_input_the_plan_counted_present_stays_held() {
   };
 in rec {
   input = mk "held-input" "echo input > $out";
-  # The test ends the inner sh.
-  gate = mk "held-gate" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo gate > $out";
+  # The test ends the inner sh: a read of a pipe it also holds open for
+  # writing, which never ends nor spins.
+  gate = mk "held-gate" "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' held-holding; echo gate > $out";
   consumer = mk "held-consumer" "echo ${input} ${gate} > $out";
 }"#,
     );

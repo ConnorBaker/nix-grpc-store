@@ -15,7 +15,7 @@ const UNIT: &str = "nix-grpc-daemon-mtls.service";
 
 /// What finds `tag`'s slow build, and no other test's.
 fn slow(tag: &str) -> String {
-    format!("read -t [9]0 {tag} ")
+    format!("{tag}-holdin[g]$")
 }
 
 fn strs(args: &[String]) -> Vec<&str> {

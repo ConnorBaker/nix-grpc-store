@@ -10,7 +10,10 @@ pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
 
 pub const UNIT: &str = "nix-grpc-daemon";
 
-pub const BUILDER: &[&str] = &["pgrep", "-f", "read -t [9]0 x"];
+/// The slow builds (farm.nix), which run until released.
+/// The inner sh, its last argument, not the build's outer sh, which has
+/// more after it; [g] keeps the pattern from matching the probe's own shell.
+pub const BUILDER: &[&str] = &["pgrep", "-f", "slow-holdin[g]$"];
 
 pub fn system() -> String {
     env("NGS_SYSTEM")
@@ -257,7 +260,7 @@ pub fn building() -> Vec<Node> {
 
 pub fn release_slow() {
     for w in WORKERS {
-        run(w, &["pkill", "-f", "read -t [9]0 x"]);
+        run(w, &["pkill", "-f", BUILDER[2]]);
     }
 }
 

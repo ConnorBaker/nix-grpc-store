@@ -506,7 +506,7 @@ fn a_builder_serves_the_build_the_cache_published() {
         &["systemd-run", "--unit", "twice-local", "nix-store", "--realise", &drv],
     );
     wait_until_succeeds(winner, BUILDER);
-    run(winner, &["pkill", "-f", "read -t [9]0 x"]);
+    run(winner, &["pkill", "-f", BUILDER[2]]);
     wait_until_succeeds(
         winner,
         &["sh", "-c", "systemctl is-active twice-local | grep -qxE 'inactive|failed'"],
@@ -518,7 +518,7 @@ fn a_builder_serves_the_build_the_cache_published() {
     let push = format!("{} {out}", env("NGS_NIKS3_PUSH"));
     succeed(winner, &["sh", "-c", &push]);
 
-    run(loser, &["pkill", "-f", "read -t [9]0 x"]);
+    run(loser, &["pkill", "-f", BUILDER[2]]);
     wait_unit_done("twice");
     assert_unit_success("twice");
     let hash = |w| succeed(w, &["nix-store", "--query", "--hash", &out]);
@@ -766,8 +766,7 @@ fn a_builder_that_can_publish_again_gets_a_build_once_the_other_is_full() {
     retry(&[(CLIENT, "full")], "the builder takes the build the other has no slot for", || {
         building().contains(&broken)
     });
-    release_slow();
-    wait_unit_done("full");
+    release_until_done("full");
     assert_unit_success("full");
     assert_eq!(built() - built_before, 1);
     retry(&[], "its publish brings the builder back", || members(&sys).contains(&broken));
@@ -782,8 +781,8 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     wait_building("intr");
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
     // Not cancelled: the scheduler holds the build for a minute
-    // (Core::holdMs) as a client's that left, then revokes it, before the
-    // slow build would end by itself (90 s, tests/farm.nix).
+    // (Core::holdMs) as a client's that left, then revokes it: the slow
+    // build never ends by itself (tests/farm.nix).
     sleep(10);
     assert!(!building().is_empty(), "the interrupt ended the build: a Cancel reached the scheduler");
     retry(&[], "the build stopped", || building().is_empty());
@@ -911,7 +910,7 @@ fn a_builder_the_balancer_cannot_reach_hands_its_builds_to_another() {
     // No `$` or `%`: systemd-run expands both in the command line.
     let feature = if ldr == WORKER1 { "vip" } else { "w2" };
     let fill = format!(
-        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero'; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
+        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
         n = gauge_sum(ldr, r#"kind="slots""#) + 1
     );
     let farm = |unit: &str, store: &str, e: &str| {
@@ -1138,7 +1137,7 @@ fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: imp
     }
     let (busy, unit) = (format!("busy-{tag}"), format!("build-{tag}"));
     let slow = format!(
-        r#"derivation {{ name = "{busy}"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo {tag} > $out" ]; }}"#
+        r#"derivation {{ name = "{busy}"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" "/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; echo {tag} > $out" ]; }}"#
     );
     spawn_nix_build(&busy, &["--impure", "--expr", &slow]);
     let _release = Release(format!("{busy} {unit}"));
@@ -1976,7 +1975,7 @@ fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     system = builtins.currentSystem;
     requiredSystemFeatures = [ "vip" ];
     builder = "/bin/sh";
-    args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; : ${{input}}; echo held > $out" ];
+    args = [ "-c" "/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; : ${{input}}; echo held > $out" ];
   }};
   job = derivation {{
     name = "reads-lostagain";
