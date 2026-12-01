@@ -1642,7 +1642,7 @@ void becomeMain(takeover::Detached & detached, takeover::Predecessor & pred, std
         // The predecessor serves on. Leave at once, with the connections
         // we took: Server's destructor would wait for their calls.
         logLine(LogLevel::info, {{"event", "takeover_failed"}, {"error", err.what()}});
-        std::_Exit(1);
+        nixgrpc::exitLogged(1);
     }
     detached.report();
     logLine(LogLevel::info, {{"event", "took_over"}, {"pid", std::to_string(pred.pid())}});
@@ -2124,7 +2124,7 @@ try {
             grpc_server_cancel_all_calls(server->c_server());
         }).detach();
         gen.goaway.join();
-        std::_Exit(0);
+        nixgrpc::exitLogged(0);
     }
     server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
     server->Wait();

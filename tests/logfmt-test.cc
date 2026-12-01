@@ -2,7 +2,7 @@
 // queue their lines and return, also while the writer is held up at stderr;
 // the lines leave in the order they were queued; and the process does not
 // leave without them: not by a normal exit, not by flushLog and _Exit (the
-// shutdown watchdog's way), not on a fatal signal while the writer writes. A
+// shutdown watchdog's way) or exitLogged (the takeover's), not on a fatal signal while the writer writes. A
 // fatal signal gives up once its grace has passed with no line written. A
 // child of fork writes its own lines, not its
 // parent's.
@@ -489,6 +489,10 @@ try {
         },
         flushed,
         " n=2\n");
+    // The takeover's way out. The writer is held until the leaving thread
+    // sleeps: without the flush it never does before _Exit, and the three
+    // lines are lost.
+    leavesWithItsLines([] -> void { nixgrpc::exitLogged(flushed); }, flushed, " n=2\n");
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         leavesWithItsLines([sig] -> void { static_cast<void>(::raise(sig)); }, sig, " n=2\n");
     }

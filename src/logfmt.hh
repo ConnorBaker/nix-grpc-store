@@ -247,6 +247,14 @@ inline void flushLog()
     StderrLines::get().flush();
 }
 
+// Leaves at once, as std::_Exit does, once every line logged before is on
+// stderr.
+[[noreturn]] inline void exitLogged(int status)
+{
+    flushLog();
+    std::_Exit(status);
+}
+
 // Starts the thread that writes the lines logged from now on; until then
 // each is written by its caller. From now on a normal exit writes the lines
 // logged before it goes on, and so does one of five fatal signals, while
