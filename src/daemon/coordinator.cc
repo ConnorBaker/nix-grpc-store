@@ -71,7 +71,7 @@ constexpr int minReconnectBackoffMs = 2'000;
 // Nix's max-jobs as its configuration says now. 0 (no local builds) still takes one.
 auto nixMaxJobs() -> unsigned
 {
-    return std::clamp(nixcompat::configuredMaxBuildJobs(), 1U, static_cast<unsigned>(sched::FreeIndex::maxSlots));
+    return std::max(nixcompat::configuredMaxBuildJobs(), 1U);
 }
 } // namespace
 
@@ -186,7 +186,7 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
     , metrics(metrics)
 {
     if (options.builder) {
-        Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = options.maxJobs != 0 ? options.maxJobs : nixMaxJobs()};
+        Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = servable(options.maxJobs != 0 ? options.maxJobs : nixMaxJobs(), options.socketPath)};
         self.systems.append_range(nix::settings.extraPlatforms.get());
         self.systems.append_range(options.extraSystems);
         // nix.conf may list the daemon's own system under extra-platforms.
@@ -418,7 +418,7 @@ void Coordinator::reloadNixConfig()
     }
     unsigned jobs = 0;
     try {
-        jobs = nixMaxJobs();
+        jobs = servable(nixMaxJobs(), options.socketPath);
     } catch (nix::Error & err) {
         // A value nix refuses must not end a daemon that has builds running.
         logLine(LogLevel::info, {{"event", "max_jobs_unreadable"}, {"error", nix::filterANSIEscapes(err.info().msg.str(), true)}});

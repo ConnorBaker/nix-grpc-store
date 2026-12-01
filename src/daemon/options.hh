@@ -70,6 +70,9 @@ struct Options
 
 auto parseOptions(const std::vector<std::string_view> & args) -> Options;
 
+// max-jobs, but no more than the nix-daemon at `socket` has build users for.
+auto servable(unsigned jobs, const std::string & socket) -> unsigned;
+
 // --scheduler http://host:port is dialed without TLS.
 constexpr std::string_view plaintextScheme = "http://";
 constexpr unsigned certRefreshSeconds = 10;
