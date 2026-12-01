@@ -135,12 +135,12 @@ pkgs.testers.runNixOSTest {
         )
 
     with subtest("a drv the builder has no room to fetch is given back"):
-        log = bounced(big)
-        assert f"{os.path.basename(big)}: roomless: out of space: " in log, log
+        said = bounced(big)
+        assert f"{os.path.basename(big)}: roomless: out of space: " in said, said
 
     with subtest("an input the builder has no room to fetch sends the drv elsewhere"):
-        log = bounced(user)
-        assert f"{os.path.basename(user)}: roomless: out of space: " in log, log
+        said = bounced(user)
+        assert f"{os.path.basename(user)}: roomless: out of space: " in said, said
 
     # Now not a byte left; inodes still to spare.
     used = int(machine.succeed("df --output=used -B1 /nix/.rw-store | tail -n1"))
@@ -151,12 +151,12 @@ pkgs.testers.runNixOSTest {
     with subtest("an upload the full builder cannot complete is answered out of space"):
         # The builder completes the drv's reference from niks3, and nix's
         # error of that fetch does not say why.
-        out = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
-        assert "out of space: " in out and ", retrying" in out, out
+        said = machine.fail(f"nix copy --store '${client}' --to '${store}&restart-grace=1' {uses_src} 2>&1", timeout=300)
+        assert "out of space: " in said and ", retrying" in said, said
 
     with subtest("the full builder answers a path query out of space"):
         absent = "/nix/store/00000000000000000000000000000000-absent"
-        out = machine.fail(f"nix path-info --store '${store}&restart-grace=1' {absent} 2>&1", timeout=300)
-        assert "out of space: " in out, out
+        said = machine.fail(f"nix path-info --store '${store}&restart-grace=1' {absent} 2>&1", timeout=300)
+        assert "out of space: " in said, said
   '';
 }
