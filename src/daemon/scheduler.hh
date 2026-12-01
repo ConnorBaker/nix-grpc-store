@@ -625,14 +625,6 @@ public:
         return can.empty() || path(can).has_value();
     }
 
-    // Whether a build of the class ever fits: not while every machine that
-    // builds it takes no builds.
-    [[nodiscard]] auto takes(const std::string & system, const std::vector<std::string> & features) const -> bool
-    {
-        auto const can = canBuild(system, features);
-        return can.empty() || std::ranges::any_of(can, [&](size_t mach) -> bool { return machines.at(mach).jobs > 0; });
-    }
-
     void add(const Key & key, const std::vector<std::string> & features)
     {
         auto & cls =
@@ -1291,9 +1283,7 @@ public:
     // Some worker that takes work could ever run it.
     [[nodiscard]] auto placeable(const Entry & ent) const -> bool
     {
-        return std::ranges::any_of(workers, [&](const Worker & wkr) -> bool {
-            return wkr.serves() && offers(wkr, ent) && wkr.machines.takes(ent.system, ent.features);
-        });
+        return std::ranges::any_of(workers, [&](const Worker & wkr) -> bool { return wkr.serves() && offers(wkr, ent); });
     }
 
     // Features of the workers that take work and serve the system.
@@ -1830,7 +1820,7 @@ private:
         bool others = false;
         for (WorkerId wid = 0; wid < workers.size(); wid++) {
             const auto & wkr = workers.at(wid);
-            if (wid == latest || !wkr.takesWork() || !offers(wkr, ent) || !wkr.machines.takes(ent.system, ent.features)) {
+            if (wid == latest || !wkr.takesWork() || !offers(wkr, ent)) {
                 continue;
             }
             others = true;

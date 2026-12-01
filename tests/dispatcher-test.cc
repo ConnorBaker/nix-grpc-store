@@ -244,6 +244,35 @@ void aWorkersMachinesReachTheScheduler()
     farm.disp.workerGone(worker.conn);
 }
 
+// A build that only machines taking no builds (away) can run waits for them,
+// as their own queue would keep it: its client is not told that no worker
+// can run it, which would fail the build after the client's grace.
+void aBuildOnlyAwayMachinesRunWaits()
+{
+    Farm farm;
+    Session worker;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(3);
+    nix::remote::Machine away;
+    away.mutable_systems()->emplace("x", nix::remote::MachineFeatures{});
+    away.set_jobs(0);
+    *hel->mutable_machines()->add_machines() = away;
+    farm.disp.workerMsgs(worker.conn, msgs);
+    farm.want("a.drv");
+    assert(worker.expected.empty() && !farm.unplaceable);
+
+    nix::remote::WorkerMsgs back;
+    auto * machine = back.add_msgs()->mutable_load()->mutable_machines()->add_machines();
+    *machine = away;
+    machine->set_jobs(1);
+    farm.disp.workerMsgs(worker.conn, back);
+    assert((worker.expected == std::vector<std::string>{"a.drv"}));
+    farm.disp.workerGone(worker.conn);
+}
+
 // A Want of system "builtin" (builtin:fetchurl) counts as the default system
 // once it reaches the scheduler; its nix-daemon runs it, on none of the
 // machines, so machines full for the default system still let it be placed.
@@ -399,6 +428,7 @@ try {
     aLoadWithMaxJobsChangesTheSlots();
     aWorkersMachinesReachTheScheduler();
     aBuiltinTakesNoMachineSlot();
+    aBuildOnlyAwayMachinesRunWaits();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
