@@ -17,6 +17,75 @@ fn idle_exit_and_socket_activation() {
     succeed(&["nix", "store", "info", "--store", STORE]);
 }
 
+/// Connects while the daemon exits, idle or on `systemctl stop`: the
+/// connection must wait for the next daemon, not reach this one. strace holds
+/// the daemon's main thread in its one sd_notify after READY=1, STOPPING=1
+/// (the VM runs it without a watchdog), until the client is queued or served.
+fn connect_during_exit(how: &str) {
+    let out = run_t(
+        &[
+            "bash",
+            "-c",
+            r#"timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1
+               hold=$(mktemp -u) && mkfifo "$hold"
+               # A Connect call open until we close its input: it starts a
+               # daemon, which cannot go idle while the call lasts.
+               timeout 120 curl -s --http2-prior-knowledge -X POST -T - -H "content-type: application/grpc" \
+                 -H "te: trailers" http://127.0.0.1:50051/nix.remote.NixRemote/Connect \
+                 <"$hold" >/dev/null 2>&1 &
+               exec 4>"$hold"
+               trap 'kill "$strace" 2>/dev/null; exec 4>&-' EXIT
+               timeout 60 sh -c 'until pid=$(systemctl show -P MainPID nix-grpc-daemon.service) && [ "$pid" != 0 ] &&
+                 journalctl _PID="$pid" -o cat | grep -q "event=rpc_start method=Connect"; do sleep 0.1; done' ||
+                 { echo "no call open"; exit; }
+               pid=$(systemctl show -P MainPID nix-grpc-daemon.service)
+               timeout 120 strace -qq -o /dev/null -p "$pid" -e trace=sendto,sendmsg \
+                 -e inject=sendto,sendmsg:delay_enter=100000000 </dev/null >/dev/null 2>&1 4>&- &
+               strace=$!
+               timeout 10 sh -c 'until grep -q "^TracerPid:[[:space:]]*[1-9]" "/proc/$1/status"; do sleep 0.05; done' sh "$pid" ||
+                 { echo "not traced"; exit; }
+               if [ "$2" = stop ]; then
+                 timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1 4>&- &
+               else
+                 exec 4>&-
+               fi
+               # sendto or sendmsg (x86_64 44, 46; aarch64 206, 211): the daemon is in STOPPING=1.
+               timeout 60 sh -c 'until read -r nr rest <"/proc/$1/syscall" && case $nr in 44|46|206|211) true;; *) false;; esac; do sleep 0.1; done' sh "$pid" &&
+                 echo held
+               timeout 60 nix store info --store "$1" </dev/null >/tmp/exit-client 2>&1 4>&- &
+               client=$!
+               timeout 30 sh -c 'until ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" || ! kill -0 "$2" ||
+                 journalctl _PID="$1" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start; do sleep 0.1; done' sh "$pid" "$client" ||
+                 echo "released after 30 s: the client was neither queued, served nor done"
+               kill "$strace"
+               wait "$client"
+               echo "client=$?"
+               exec 4>&-
+               wait
+               journalctl _PID="$pid" -o cat | awk '/event=(idle|signal)_exit/ { after = 1 } after && /event=rpc_start/ { n++ } END { print "late=" n + 0 }'
+               cat /tmp/exit-client"#,
+            "bash",
+            STORE,
+            how,
+        ],
+        400,
+    );
+    let o = out.combined();
+    assert!(o.contains("held"), "the daemon was gone before we connected:\n{o}");
+    assert!(o.contains("client=0"), "the client failed:\n{o}");
+    assert!(o.contains("late=0"), "the exiting daemon served it:\n{o}");
+}
+
+#[test]
+fn a_connection_during_idle_exit_waits_for_the_next_daemon() {
+    connect_during_exit("idle");
+}
+
+#[test]
+fn a_connection_during_a_stop_waits_for_the_next_daemon() {
+    connect_during_exit("stop");
+}
+
 #[test]
 fn nix_daemon_restart_does_not_fail_the_next_rpc() {
     let p = hello_path();
