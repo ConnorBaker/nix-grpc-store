@@ -325,7 +325,7 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     assert_journal(UNIT, "event=handed_over_exit");
     wait_journal_above(
         UNIT,
-        &format!("event=predecessor_exited pid={old}"),
+        &format!("event=predecessor_exited pid={old}$"),
         0,
         &[UNIT],
     );
@@ -356,7 +356,7 @@ fn a_stop_after_a_handover_waits_for_the_old_generation() {
     retry(&[], "the old generation exited", || !alive(&old));
     wait_journal_above(
         UNIT,
-        &format!("event=predecessor_exited pid={old}"),
+        &format!("event=predecessor_exited pid={old}$"),
         0,
         &[UNIT],
     );
