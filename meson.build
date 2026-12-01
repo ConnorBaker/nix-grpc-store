@@ -75,11 +75,20 @@ has_add_temp_roots = cxx.compiles('''
 void f(nix::Store & s) { s.addTempRoots({}); }
 ''', dependencies : [nix_store_dep, nix_util_dep], name : 'Store::addTempRoots')
 
+# Store::queryMissing with an evaluation store (Nix pull request 16433) is only in
+# the Nix forks that carry that PR; released Nix and master have the
+# one-argument virtual alone.
+has_query_missing_eval_store = cxx.compiles('''
+#include <nix/store/store-api.hh>
+void f(nix::Store & s) { static_cast<void>(s.queryMissing({}, &s)); }
+''', dependencies : [nix_store_dep, nix_util_dep], name : 'Store::queryMissing with an evaluation store')
+
 # Version macros for src/nix-compat.hh.
 nix_compat_args = [
   '-DNIX_COMPAT_VERSION_MAJOR=' + nix_ver[0],
   '-DNIX_COMPAT_VERSION_MINOR=' + nix_ver_minor,
   '-DNIX_COMPAT_HAS_ADD_TEMP_ROOTS=' + (has_add_temp_roots ? '1' : '0'),
+  '-DNIX_COMPAT_HAS_QUERY_MISSING_EVAL_STORE=' + (has_query_missing_eval_store ? '1' : '0'),
 ]
 
 # --- protobuf / gRPC codegen -----------------------------------------------
@@ -297,6 +306,20 @@ if build_server
     dependencies : [nix_util_dep, curl_dep, json_dep, threads_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # queryMissing with an evaluation store, through the plugin as nix loads
+  # it: a QueryValidPaths per batch of derivations, not per output, and
+  # Nix's own answer. Skips (77) without Nix pull request 16433.
+  query_missing_client = executable('query-missing-client',
+    sources : ['tests/query-missing-client.cc'],
+    include_directories : [src_inc],
+    cpp_args : nix_compat_args,
+    dependencies : common_deps + [nix_store_dep, nix_util_dep, dependency('dl')],
+  )
+  test('query-missing', find_program('python3'),
+    args : [files('tests/query-missing-test.py'), daemon_exe, query_missing_client, client_plugin],
+    timeout : 300,
+  )
 
   test('scheduler', executable('scheduler-test',
     sources : ['tests/scheduler-test.cc'],
