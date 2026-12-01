@@ -273,6 +273,12 @@ struct GrpcStore::Run {
     for (const auto & feat : nixcompat::requiredSystemFeatures(store, job.drv)) {
       want->add_required_features(feat);
     }
+    // nix asks ca-derivations of an impure derivation too, which builders
+    // offer for floating content-addressed ones but turn impure ones down.
+    // Asking for a feature none offers keeps it unplaceable.
+    if (nixcompat::drvType(job.drv).isImpure()) {
+      want->add_required_features("impure-derivations");
+    }
     want->set_cp_hint_ms(job.cpHintMs);
     want->set_build_mode(static_cast<uint32_t>(job.mode));
     want->set_system(job.drv.platform);
@@ -741,10 +747,6 @@ auto GrpcStore::dispatchBuild(const std::vector<DerivedPath> & reqs, BuildMode b
 
 auto GrpcStore::buildOne(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode,
               Store * evalStore) -> BuildResult {
-  // Builders turn them down: they have no output paths to root or publish.
-  if (nixcompat::drvType(drv).isImpure()) {
-    throw Error("'%s' is impure, and the farm does not build impure derivations", printStorePath(drvPath));
-  }
   std::shared_ptr<Store> local;
   if (evalStore == nullptr || evalStore == this) {
     local = localEvalStore({drvPath});
