@@ -20,6 +20,8 @@
 #include <nix/util/error.hh>
 #include <nix/util/ref.hh>
 
+#include "logfmt.hh"
+
 namespace nixgrpc {
 
 class SessionRoots
@@ -71,12 +73,23 @@ public:
 private:
     auto roots(std::string_view session, Hold why, Clock::time_point now) -> std::shared_ptr<nix::Store>
     {
+        {
+            absl::MutexLock const lock(mutex_);
+            if (auto const found = held_.find(session); found != held_.end()) {
+                touch(found->second, why, now);
+                return found->second.store;
+            }
+        }
+        // A new session: its connection first, outside the lock. One that
+        // cannot be opened evicts no other session.
+        std::shared_ptr<nix::Store> opened = open_().get_ptr();
         std::shared_ptr<nix::Store> store;
         std::shared_ptr<nix::Store> evicted; // closed outside the lock
+        std::string holder;                  // an evicted session that held uploads or outputs
         {
             absl::MutexLock const lock(mutex_);
             auto found = held_.find(session);
-            if (found == held_.end()) {
+            if (found == held_.end()) { // nobody opened it meanwhile
                 if (held_.size() >= cap_) {
                     // The least recently used, of those that only queried
                     // if there are any.
@@ -88,13 +101,21 @@ private:
                         }
                     }
                     evicted = std::move(oldest->second.store);
+                    if (oldest->second.keeps) {
+                        holder = oldest->first;
+                        ++holdersEvicted_;
+                    }
                     held_.erase(oldest);
                 }
-                found = held_.emplace(std::string(session), Held{.store = open_().get_ptr(), .last = now}).first;
+                found = held_.emplace(std::string(session), Held{.store = std::move(opened), .last = now}).first;
             }
-            found->second.last = now;
-            found->second.keeps = found->second.keeps || why == Hold::kept;
+            touch(found->second, why, now);
             store = found->second.store;
+        }
+        if (!holder.empty()) {
+            // Its uploads and outputs are no longer held: as many sessions
+            // as the cap all held some within the expiry.
+            logLine(LogLevel::info, {{"event", "session_evicted"}, {"session", holder}, {"held", "uploads_or_outputs"}});
         }
         return store;
     }
@@ -128,6 +149,13 @@ public:
         return ended.size();
     }
 
+    // Sessions evicted although they held uploads or outputs.
+    [[nodiscard]] auto holdersEvicted() -> size_t
+    {
+        absl::MutexLock const lock(mutex_);
+        return holdersEvicted_;
+    }
+
     [[nodiscard]] auto size() -> size_t
     {
         absl::MutexLock const lock(mutex_);
@@ -142,11 +170,18 @@ private:
         bool keeps = false; // held an upload or a build, not only what queries answered
     };
 
+    static void touch(Held & held, Hold why, Clock::time_point now)
+    {
+        held.last = now;
+        held.keeps = held.keeps || why == Hold::kept;
+    }
+
     Open open_;
     std::chrono::seconds ttl_;
     size_t cap_;
     absl::Mutex mutex_;
     std::map<std::string, Held, std::less<>> held_ ABSL_GUARDED_BY(mutex_);
+    size_t holdersEvicted_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 } // namespace nixgrpc
