@@ -280,7 +280,7 @@ private:
             }
             nixgrpc::logLine(
                 nixgrpc::LogLevel::info, {{"event", "handler_error"}, {"error", std::string(err.what())}});
-            if (nixgrpc::LocalStore::outOfSpace(err)) {
+            if (full(err)) {
                 return noSpace(err.what());
             }
             return {grpc::StatusCode::INTERNAL, err.what()};
@@ -628,6 +628,9 @@ public:
                     if (nixgrpc::LocalStore::lost(err)) {
                         throw;
                     }
+                    if (noRoomFor(*localStore, path, err)) {
+                        return noSpace(err.what());
+                    }
                     // invalid here and not substitutable: omitted from the reply
                     logDebug({{"event", "path_info_miss"}, {"path", name}, {"error", err.what()}});
                     continue;
@@ -832,12 +835,20 @@ public:
         return coord.cache.offered(store, path);
     }
 
-    // A fetch of `path` failed, and nix does not say why. Without a free
-    // inode, or with less room than the cache's NAR of it, it is this node's
-    // disk, not the path.
-    auto noRoomFor(nix::Store & store, const nix::StorePath & path) const -> bool
+    // This node's disk failed, not the caller. Nix's error says so where it
+    // survives; where Nix drops the reason, the disk does: no inode or no
+    // byte left.
+    [[nodiscard]] auto full(const std::exception & err) const -> bool
     {
-        if (coord.outOfInodes()) {
+        return nixgrpc::LocalStore::outOfSpace(err) || coord.outOfInodes() || coord.tooSmallFor(0);
+    }
+
+    // A fetch of `path` failed, and nix does not say why. A full disk, or
+    // less room than a substituter's NAR of it, is this node's disk, not the
+    // path.
+    auto noRoomFor(nix::Store & store, const nix::StorePath & path, const std::exception & err) const -> bool
+    {
+        if (full(err)) {
             return true;
         }
         try {
@@ -921,7 +932,7 @@ public:
             // Nix does not say why a fetch failed. Without room for the NAR
             // (or a free inode) it is this node's disk, not the input:
             // another worker may have room.
-            if (!lost && (fetching ? noRoomFor(localStore, *fetching) : coord.outOfInodes())) {
+            if (!lost && (fetching ? noRoomFor(localStore, *fetching, err) : full(err))) {
                 return noSpace(err.what());
             }
             metrics.event("input_not_substitutable");
@@ -1135,7 +1146,7 @@ public:
         try {
             nixcompat::ensurePath(localStore, drvPath);
         } catch (nix::Error & err) {
-            if (!noRoomFor(localStore, drvPath)) {
+            if (!noRoomFor(localStore, drvPath, err)) {
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
             if (expected) {
@@ -1236,8 +1247,9 @@ public:
             }
             throw;
         } catch (nix::Error & err) {
-            // This node's disk failed, not the build.
-            if (nixgrpc::LocalStore::outOfSpace(err)) {
+            // This node's disk failed, not the build. A build that is BUILT
+            // stays so: it is not given back to be built again.
+            if (outcome != nix::remote::Done::BUILT && full(err)) {
                 outcome = nix::remote::Done::GIVEN_BACK;
                 reason = nix::remote::Done::TRANSIENT_FAILURE;
             }
