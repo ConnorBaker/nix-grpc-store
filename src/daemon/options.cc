@@ -319,6 +319,12 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
                 throw nix::Error("--session-ttl expects a positive number of seconds");
             }
             options.sessionTtl = std::chrono::seconds(*secs);
+        } else if (arg == "--max-linger") {
+            auto secs = parseInt<unsigned>(next());
+            if (!secs) {
+                throw nix::Error("--max-linger expects a non-negative integer");
+            }
+            options.maxLinger = std::chrono::seconds(*secs);
         } else {
             throw nix::Error("unknown flag '%s'", arg);
         }
