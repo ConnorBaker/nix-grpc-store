@@ -1695,6 +1695,7 @@ void takeOverStep(
     nixgrpc::Metrics & metrics,
     std::chrono::milliseconds tick)
 {
+    static constexpr std::chrono::seconds acceptorGrace{2};
     // The successor waits 30 s for its answer.
     static constexpr std::chrono::seconds barrierTimeout{10};
     using Event = takeover::Offer::Event;
@@ -1720,7 +1721,9 @@ void takeOverStep(
             // in the backlog for the successor, whose scheduler assigns them.
             next.paused = true;
             next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
-            next.acceptor->stop();
+            if (!next.acceptor->stop(acceptorGrace)) {
+                logLine(LogLevel::info, {{"event", "acceptor_stuck"}});
+            }
             // Frees the port for the successor.
             metrics.serve(false);
             offer.send(gen.listenFds, takeover::notifyEnv());

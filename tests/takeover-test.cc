@@ -9,13 +9,16 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <fcntl.h>
 #include <linux/prctl.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -38,6 +41,19 @@ using nixgrpc::takeover::Detached;
 using nixgrpc::takeover::Offer;
 using nixgrpc::takeover::Predecessor;
 using Event = Offer::Event;
+
+namespace {
+// What geteuid() says in this process, if not the kernel's.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,misc-include-cleaner): geteuid() reads it; uid_t comes from <sys/types.h>.
+std::optional<uid_t> euid;
+} // namespace
+
+// takeover.cc's geteuid(): a test may play a process of another user.
+extern "C" auto geteuid() noexcept -> uid_t
+{
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is variadic.
+    return euid.value_or(static_cast<uid_t>(::syscall(SYS_geteuid)));
+}
 
 namespace {
 
@@ -193,6 +209,35 @@ void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
     assert(said(sawUs.readSide.get()) == "s");
     offer.reset(); // as when this process exits
     left.writeSide.close();
+    assert(exitStatus(child) == 0);
+}
+
+// Once it has handed over, the old generation no longer listens: nothing
+// connects to it again, and its name is free.
+void theOldGenerationStopsListeningOnceItHandedOver()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        // Without our copy of the offer's socket, as a successor systemd starts.
+        ::close_range(3, ~0U, 0);
+        Predecessor pred(self);
+        pred.ready();
+        return true;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    offer.accept();
+    bool freed = true;
+    try {
+        Offer const again;
+    } catch (nix::Error &) {
+        freed = false;
+    }
+    assert(freed);
     assert(exitStatus(child) == 0);
 }
 
@@ -386,6 +431,104 @@ void aRejectedSuccessorDoesNotTakeOver()
     }
 }
 
+// A successor reads at most 16 sockets: more are refused before any is sent.
+void anOfferPassesNoMoreSocketsThanASuccessorReads()
+{
+    constexpr size_t tooMany = 17;
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error &) {
+            return true;
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    bool refused = false;
+    try {
+        offer.send(std::vector<int>(tooMany, listening.readSide.get()), "");
+    } catch (nix::Error & err) {
+        refused = std::string(err.what()).contains("cannot pass");
+    }
+    assert(refused);
+    // Nor none.
+    bool refusedNone = false;
+    try {
+        offer.send({}, "");
+    } catch (nix::Error & err) {
+        refusedNone = std::string(err.what()).contains("cannot pass");
+    }
+    assert(refusedNone);
+    offer.reject();
+    assert(exitStatus(child) == 0);
+}
+
+// What the successor does not take in whole is an error, not a part taken:
+// an environment longer than it reads...
+void anEnvironmentThatDoesNotFitIsAnError()
+{
+    constexpr size_t tooLong = 8192;
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("did not hand over");
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, std::string(tooLong, 'x'));
+    assert(exitStatus(child) == 0);
+}
+
+// ... and links it has no room for, here at its limit of open files.
+void linksThatDoNotArriveAreAnError()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    auto const child = spawn([&] -> bool {
+        Predecessor pred(self);
+        // Room for the pipe ready() makes, and for nothing it receives.
+        int room = 0;
+        {
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open(2) is variadic.
+            nix::AutoCloseFD const first(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+            nix::AutoCloseFD const second(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+            // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+            room = second.get() + 1;
+        }
+        rlimit limit{};
+        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return false;
+        }
+        limit.rlim_cur = static_cast<rlim_t>(room);
+        if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return false;
+        }
+        try {
+            pred.ready();
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("did not fit");
+        }
+        return false;
+    });
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    offer.accept({listening.readSide.get()});
+    assert(exitStatus(child) == 0);
+}
+
 void noTakeoverFromAProcessThatOffersNone()
 {
     bool refused = false;
@@ -455,6 +598,27 @@ void noTakeoverFromAnImpostor()
     }
     assert(refused);
     assert(exitStatus(impostor) == 0);
+}
+
+// Nor from a process of another user, which may have come to have the pid
+// of the main process.
+void noTakeoverFromAProcessOfAnotherUser()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    auto const child = spawn([&] -> bool {
+        euid = ::getuid() + 1;
+        try {
+            Predecessor const pred(self);
+        } catch (nix::Error & err) {
+            return std::string(err.what()).contains("answered for");
+        }
+        return false;
+    });
+    // One that took it for ours waits for the sockets: this ends the wait.
+    (void) offer.wait(kLimit);
+    offer.reject();
+    assert(exitStatus(child) == 0);
 }
 
 // Only a main process without an offer is told to drain. A takeover that
@@ -824,13 +988,18 @@ void aSignalEndsAWait()
 auto main() -> int
 {
     theSuccessorGetsTheSocketsAndSeesThePredecessorGo();
+    theOldGenerationStopsListeningOnceItHandedOver();
     theSuccessorWatchesTheOlderGenerationsItIsPassed();
     aSuccessorThatPredatesLinksDoesNotWatchTheOlderGenerations();
     aSuccessorThatDoesNotServeGivesTheNodeBack();
     aRejectedSuccessorDoesNotTakeOver();
+    anOfferPassesNoMoreSocketsThanASuccessorReads();
+    anEnvironmentThatDoesNotFitIsAnError();
+    linksThatDoNotArriveAreAnError();
     noTakeoverFromAProcessThatOffersNone();
     aMainProcessWithoutAnOfferIsToldToDrain();
     noTakeoverFromAnImpostor();
+    noTakeoverFromAProcessOfAnotherUser();
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
     theReloadWaitsForTheVerdictAcrossSignals();

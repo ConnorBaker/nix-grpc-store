@@ -85,8 +85,9 @@ auto takeOverOrDrain(pid_t pid, Detached & reload) -> std::optional<Predecessor>
 namespace {
 constexpr std::string_view readyMsg = "ready";
 constexpr std::string_view okMsg = "ok";
-// As many as one message carries (SCM_MAX_FD), so none is cut off.
-constexpr size_t maxFds = 253;
+constexpr size_t maxFds = 16;
+// Links to older generations: as many as one message carries (SCM_MAX_FD).
+constexpr size_t maxLinks = 253;
 // "ready" and "ok" fit.
 constexpr size_t maxMsg = 8;
 // The sd_notify environment fits.
@@ -179,11 +180,12 @@ void sendFds(int sock, std::string_view msg, const std::vector<int> & fds)
 }
 
 // One message, empty if the peer has gone, and the fds attached to it.
+// Throws if either did not fit.
 auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
 {
     std::array<char, maxMsg> buf{};
     iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
-    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxFds));
+    std::vector<char> control(CMSG_SPACE(sizeof(int) * maxLinks));
     msghdr msg{};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -201,6 +203,9 @@ auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
                 }
             }
         }
+    }
+    if (len > 0 && (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+        throw nix::Error("takeover: a message did not fit");
     }
     return {std::string(buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))), std::move(fds)};
 }
@@ -253,6 +258,9 @@ auto Offer::wait(std::chrono::milliseconds timeout) -> Event
 
 void Offer::send(const std::vector<int> & fds, std::string_view env, std::chrono::milliseconds patience)
 {
+    if (fds.empty() || fds.size() > maxFds) {
+        throw nix::Error("takeover: cannot pass %d sockets", fds.size());
+    }
     // Never empty on the wire: a zero-length seqpacket reads as EOF.
     sendFds(conn.get(), "\n" + std::string(env), fds);
     sent = true;
@@ -270,6 +278,8 @@ void Offer::accept(const std::vector<int> & older)
     // A successor that predates links reads the message with recv(), which
     // drops (closes) what is attached: it watches this process alone.
     sendFds(conn.get(), okMsg, older);
+    // Nothing connects to this generation any more.
+    listener.close();
 }
 
 void Offer::reject()
@@ -293,8 +303,8 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload, std::chrono::millis
         throw nix::SysError("takeover: connecting to process %d", pid);
     }
     // The name is no proof: anyone can listen on it while that process does not.
-    if (auto const cred = peerCred(sock.get()); cred.pid != pid) {
-        throw nix::Error("takeover: process %d answered for process %d", cred.pid, pid);
+    if (auto const cred = peerCred(sock.get()); cred.pid != pid || cred.uid != ::geteuid()) {
+        throw nix::Error("takeover: process %d (uid %d) answered for process %d", cred.pid, cred.uid, pid);
     }
     // Until the sockets come, systemd gives up on the reload, or `patience`
     // is over. Not until a signal: the read below would wait on without a
@@ -326,7 +336,7 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload, std::chrono::millis
             std::memcpy(fds_.data(), CMSG_DATA(cmsg), fds_.size() * sizeof(int));
         }
     }
-    if (got <= 0 || fds_.empty()) {
+    if (got <= 0 || fds_.empty() || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         throw nix::Error("takeover: process %d did not hand over its sockets", pid);
     }
     env_ = std::string_view(buf.data(), static_cast<size_t>(got)).substr(1);

@@ -76,6 +76,7 @@ stdenv.mkDerivation {
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
         ../../tests/takeover-test.cc
+        ../../tests/socket-activation-test.cc
         ../../tests/take-over-option-test.cc
         ../../tests/build-trace-refusal-test.cc
         ../../tests/session-ttl-option-test.cc
