@@ -47,6 +47,10 @@
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 
+// LeakSanitizer's, where it runs.
+extern "C" void __lsan_disable() __attribute__((weak)); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+extern "C" void __lsan_enable() __attribute__((weak)); // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
+
 namespace {
 
 using nixgrpc::Dispatcher;
@@ -389,8 +393,17 @@ void aForkedChildLogsOnlyItsOwn()
     assert(ourStderr >= 0 && dup2(errWrite, STDERR_FILENO) >= 0);
     // No assertion may fail while our stderr is the pipe: its message would
     // wait for room too.
+    // A child that exits leaks the line our writer is writing at the fork:
+    // only the writer's stack, which the child does not have, holds it.
+    // LeakSanitizer is told to ignore these lines.
+    if (__lsan_disable != nullptr) {
+        __lsan_disable();
+    }
     for (int seq = 0; seq < ourLines; seq++) {
         logLine(LogLevel::info, {{"event", "parents"}, {"n", std::to_string(seq)}});
+    }
+    if (__lsan_enable != nullptr) {
+        __lsan_enable();
     }
     // The fork comes once our writer is found asleep writing to the pipe.
     bool ready = false;
@@ -460,14 +473,6 @@ void aForkedChildLogsOnlyItsOwn()
 }
 
 } // namespace
-
-// A child of fork that exits leaks the line its parent's writer was writing:
-// only that thread's stack, which the child does not have, held it. Named by
-// this module, since the build's sanitizer runs leave frames unsymbolized.
-extern "C" auto __lsan_default_suppressions() -> const char * // NOLINT(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp)
-{
-    return "leak:logfmt-test\n";
-}
 
 auto main() -> int
 try {
