@@ -426,8 +426,8 @@ public:
 
     // The user interrupted. Every job that does not run ends now; a running
     // one ends with its call. None is cancelled at the scheduler, which
-    // treats them as a client that left: it holds their builds (holdMs) and
-    // keeps a lease, so a client that comes back finds them.
+    // treats them as a client that left: it holds their builds (holdMs), so
+    // a client that comes back finds them.
     void interrupted()
     {
         stopping = true;
