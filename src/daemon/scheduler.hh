@@ -564,7 +564,7 @@ struct Entry
     std::vector<PathKey> inputs;       // for locality only
     std::string system;
     std::vector<std::string> features; // required
-    std::string featureKey;            // featureSetKey(features); fixed while queued
+    std::string featureKey;            // classKey(*this); fixed while queued
     std::vector<ClientId> followers;
     WorkerId worker = noWorker;
     uint64_t assignId = 0;
@@ -573,6 +573,8 @@ struct Entry
     bool unplaceable = false; // as last told to the followers
     double holdDueMs = 0;     // when its latest hold ends
     std::vector<WorkerId> givers; // could not run it, latest last
+    // Its system was "builtin": nix-daemon runs it itself, on no machine.
+    bool builtin = false;
 };
 
 // One machine a worker's nix-daemon hands builds on to (Hello.machines):
@@ -891,6 +893,7 @@ public:
         std::string_view system;
         std::vector<std::string> features;
         double cpHintMs = 0;
+        bool builtin = false; // its system was builtin (Entry::builtin)
     };
 
     // Caller handled the cache-hit case already.
@@ -904,8 +907,9 @@ public:
                 .drvPath = std::string(info.drvPath),
                 .system = std::string(info.system),
                 .features = std::move(info.features),
-                .enqMs = nowMs};
-            slot->featureKey = featureSetKey(slot->features);
+                .enqMs = nowMs,
+                .builtin = info.builtin};
+            slot->featureKey = classKey(*slot);
             slot->inputs.reserve(info.inputs.size());
             for (auto const input : info.inputs) {
                 slot->inputs.emplace_back(input);
@@ -914,7 +918,8 @@ public:
             // Known only from a worker's Hello so far.
             slot->system = std::string(info.system);
             slot->features = std::move(info.features);
-            slot->featureKey = featureSetKey(slot->features);
+            slot->builtin = info.builtin;
+            slot->featureKey = classKey(*slot);
             if (slot->worker != noWorker) {
                 machinesAdd(workers.at(slot->worker), drv); // its class is known now
             }
@@ -1370,6 +1375,15 @@ public:
         return key;
     }
 
+    // A build's class within its system: its feature set, and apart for a
+    // builtin, which no machine counts, so that a pass that finds the
+    // machines full for the one (Pass.stuck) still places the other. No
+    // featureSetKey starts with a letter.
+    [[nodiscard]] static auto classKey(const Entry & ent) -> std::string
+    {
+        return (ent.builtin ? "builtin" : "") + featureSetKey(ent.features);
+    }
+
     [[nodiscard]] static auto featureKey(std::vector<std::string> feats) -> std::string
     {
         std::ranges::sort(feats);
@@ -1697,11 +1711,12 @@ private:
         return iter == systems.end() ? 0 : iter->second.free.get(wid);
     }
 
-    // What a worker's machines count a drv as: nothing while its system is
-    // not known yet (reported by a Hello, wanted by nobody so far).
+    // What a worker's machines count a drv as: nothing for one nix-daemon
+    // runs itself (builtin), or one whose system is not known yet (reported
+    // by a Hello, wanted by nobody so far).
     [[nodiscard]] static auto machinesKey(const Entry & ent) -> std::optional<MachineSlots::Key>
     {
-        if (ent.system.empty()) {
+        if (ent.builtin || ent.system.empty()) {
             return std::nullopt;
         }
         return MachineSlots::Key{ent.system, ent.featureKey};

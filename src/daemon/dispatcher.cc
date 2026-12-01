@@ -701,7 +701,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .inputs = {want.inputs().begin(), want.inputs().end()}, // string_views into `want`
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
-         .cpHintMs = static_cast<double>(want.cp_hint_ms())},
+         .cpHintMs = static_cast<double>(want.cp_hint_ms()),
+         .builtin = want.system() == "builtin"},
         nowMs());
     if (res.assigned) {
         client.send(assignedMsg(res.drv));

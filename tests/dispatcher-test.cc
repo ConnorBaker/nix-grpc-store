@@ -6,6 +6,7 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dispatcher.hh"
@@ -243,6 +244,33 @@ void aWorkersMachinesReachTheScheduler()
     farm.disp.workerGone(worker.conn);
 }
 
+// A Want of system "builtin" (builtin:fetchurl) counts as the default system
+// once it reaches the scheduler; its nix-daemon runs it, on none of the
+// machines, so machines full for the default system still let it be placed.
+void aBuiltinTakesNoMachineSlot()
+{
+    Farm farm;
+    Session worker;
+    nix::remote::WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(3);
+    auto * machine = hel->mutable_machines()->add_machines();
+    machine->mutable_systems()->emplace("x", nix::remote::MachineFeatures{});
+    machine->set_jobs(1);
+    farm.disp.workerMsgs(worker.conn, msgs);
+    for (auto [drv, system] : {std::pair{"a.drv", "x"}, {"b.drv", "x"}, {"f.drv", "builtin"}}) {
+        nix::remote::ClientMsgs wants;
+        auto * wnt = wants.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->set_system(system);
+        farm.disp.clientMsgs(farm.client, wants);
+    }
+    assert((worker.expected == std::vector<std::string>{"a.drv", "f.drv"}));
+    farm.disp.workerGone(worker.conn);
+}
+
 // A worker that gives back build after build for a failure of its own gets
 // none for a while. Its client waits and is not told the build has no worker.
 void aFailingWorkerIsRested()
@@ -370,6 +398,7 @@ try {
     aWorkerThatRestedGetsItsDerivationBack();
     aLoadWithMaxJobsChangesTheSlots();
     aWorkersMachinesReachTheScheduler();
+    aBuiltinTakesNoMachineSlot();
     aFailingWorkerIsRested();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();

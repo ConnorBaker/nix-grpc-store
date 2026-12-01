@@ -490,6 +490,23 @@ void testABuildBeyondTheSlotsEnds()
     assert(out.size() == 3);
 }
 
+// A builtin a Hello reports takes no machine slot once its Want says it is
+// a builtin: nix-daemon runs it itself.
+void testMachinesLeaveAReportedBuiltinOut()
+{
+    Core shard;
+    std::vector<Assign> out;
+    std::vector<Core::Superseded> sup;
+    shard.hello(
+        {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
+         .machines = {{.systems = {{"x", {}}}, .jobs = 1}}, .running = {{"f.drv", 7}}},
+        sup);
+    shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
+    wantAt(shard, "p.drv", "x", {}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p.drv");
+}
+
 // A build a Hello reports before anyone says its system is counted on the
 // machines once a Want says it, and only then: not as a build of a system
 // without a name, though the machine states one.
@@ -1111,6 +1128,7 @@ try {
     testMachinesShrinkUnderTheirBuilds();
     testABuildBeyondTheSlotsEnds();
     testMachinesCountAReportedBuild();
+    testMachinesLeaveAReportedBuiltinOut();
     testMachinesLoseASupersededBuild();
     testMachinesBeatLocality();
     testMachinesOnAGiveBack();
