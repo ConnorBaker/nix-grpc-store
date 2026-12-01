@@ -29,6 +29,7 @@
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 #include "scheduler.hh"
+#include "want.hh"
 
 namespace {
 
@@ -637,6 +638,16 @@ void aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker()
 void aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther()
 {
     assert(!backOnGiverWhileOtherBusy(nix::remote::Done::TRANSIENT_FAILURE));
+}
+
+// The client names the refused assignment in both fields, so that a
+// scheduler that reads either one reads it.
+void aClientNamesTheRefusedAssignmentInBothFields()
+{
+    nix::remote::Want want;
+    constexpr uint64_t assignId = 7;
+    nixgrpc::setRefused(want, assignId);
+    assert(want.refused() == assignId && want.bounced_assign_id() == assignId);
 }
 
 // A client that cannot reach the worker it was sent to is sent to another,
@@ -1651,6 +1662,7 @@ try {
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere(false);
     aClientThatCannotReachItsWorkerIsSentElsewhere(true);
+    aClientNamesTheRefusedAssignmentInBothFields();
     aBounceOffTheOnlyWorkerLeavesNoSlotTaken();
     aWorkerThatRestedGetsItsDerivationBack();
     aLoadWithMaxJobsChangesTheSlots();
