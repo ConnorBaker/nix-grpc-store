@@ -453,7 +453,7 @@ void freeBounces()
 // A free bounce is not waited for, also after counted ones made the job rest.
 void freeBounceDoesNotRest()
 {
-    Executor exe({.threads = 1, .rescheduleRetries = 8, .keepGoing = true});
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
     auto const job = exe.add(0, {});
     exe.connected();
     exe.takeWants();
