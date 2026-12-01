@@ -284,10 +284,9 @@ void brokenStreamKeepsTheBuild()
     assert(batch.cancels.empty());
 }
 
-// A job not wanted again after a give-back is cancelled, but not after the
-// worker refused it: its next Want names the refusal, which the scheduler
-// takes only from a follower.
-void givenBackNotWantedAgainCancelsUnlessRefused(bool refused)
+// A job not wanted again after a give-back is cancelled, also after the
+// worker refused it: the Cancel ends the refused placement.
+void givenBackNotWantedAgainCancels(bool refused)
 {
     Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
     auto const job = exe.add(1, {});
@@ -297,13 +296,10 @@ void givenBackNotWantedAgainCancelsUnlessRefused(bool refused)
     exe.onAssigned(job, place("a"));
     exe.next();
     exe.bounced(job, Clock::now(), {.refused = refused});
-    auto batch = exe.takeBatch();
-    assert(batch.cancels == (refused ? std::vector<JobId>{} : std::vector<JobId>{job}));
-    if (!refused) {
-        assert(batch.wants.empty()); // a Cancel goes alone (takeBatch)
-        batch = exe.takeBatch();
-    }
-    assert((batch.wants == std::vector<JobId>{urgent}));
+    auto const cancel = exe.takeBatch();
+    assert((cancel.cancels == std::vector<JobId>{job}));
+    assert(cancel.wants.empty()); // a Cancel goes alone (takeBatch)
+    assert((exe.takeBatch().wants == std::vector<JobId>{urgent}));
 }
 
 // A give-back that is no refusal, after which the scheduler sends the job
@@ -547,8 +543,8 @@ auto main() -> int
         everyEndCancels();
         interruptCancelsEveryFollow();
         brokenStreamKeepsTheBuild();
-        givenBackNotWantedAgainCancelsUnlessRefused(false);
-        givenBackNotWantedAgainCancelsUnlessRefused(true);
+        givenBackNotWantedAgainCancels(false);
+        givenBackNotWantedAgainCancels(true);
         refundsAGiveBackSentBackToItsPlacement();
         aCutBeforeTheWorkerTookTheCallCounts();
         refundsABrokenStream();
