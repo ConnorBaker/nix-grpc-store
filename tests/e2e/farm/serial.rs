@@ -1136,6 +1136,36 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     );
 }
 
+/// A worker whose store is full still names an input the cache lost: no
+/// worker could get it, so giving the build back unnamed would only send it
+/// round the farm.
+#[test]
+fn a_full_worker_names_an_input_the_cache_lost() {
+    farm_ready();
+    let tag = "lostfull";
+    let inp = input_only_in_the_cache(tag);
+    lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
+    let lost = || events(WORKER2, "input_lost");
+    let lost0 = lost();
+    let unit = format!("build-{tag}");
+    let full = NoInodes::new();
+    let dep = expr("DEP");
+    spawn_nix_build(
+        &unit,
+        &["-L", "--no-link", "-f", &dep, "job", "--argstr", "tag", tag, "--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", r#"["w2"]"#],
+    );
+    // Until worker2 names it, the build ends, or three minutes: the assertion
+    // below, not this wait, says which.
+    let deadline = Instant::now() + std::time::Duration::from_secs(180);
+    while lost() == lost0 && unit_state(CLIENT, &unit) == "active" && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let named = lost() > lost0;
+    drop(full);
+    wait_unit_done(&unit, 240);
+    assert!(named, "the full worker2 gave {inp} back unnamed\n{}", journal(CLIENT, &unit));
+}
+
 /// An input whose narinfo the bucket lost, while niks3 still holds it, is
 /// named and built anew.
 #[test]
