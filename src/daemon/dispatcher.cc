@@ -1046,7 +1046,7 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
             log(
                 LogLevel::info,
                 {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},
-                 {"addr", core.worker(*worker.id).addr}});
+                 {"worker", core.worker(*worker.id).addr}});
         }
         membershipChangedLocked();
         placeabilityChangedLocked();
