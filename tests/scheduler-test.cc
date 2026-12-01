@@ -1814,7 +1814,9 @@ void testARestingClientRefusesADeadWorker()
     // The first status is a stream that broke, every later one a refusal.
     bool refused = false;
     while (run && run->second.addr == "w0") {
-        exe.bounced(job, now, {.refused = refused});
+        // As integration's bounceOf reads them: a stream that broke is held;
+        // "connection failure" to the dead worker is refused and left.
+        exe.bounced(job, now, {.refused = refused, .left = refused, .held = !refused});
         refused = true;
         flush();
         if (const auto * rest = std::get_if<ex::state::Resting>(&exe.at(job))) {

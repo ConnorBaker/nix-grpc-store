@@ -159,7 +159,6 @@ public:
             return;
         }
         jobs.at(input).dependants.push_back(jid);
-        job.refundable.reset();
         to(jid, state::Blocked{.waiting = 1});
     }
 
