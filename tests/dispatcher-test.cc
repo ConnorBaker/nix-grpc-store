@@ -372,8 +372,13 @@ void aLoadWithMaxJobsChangesTheSlots()
     farm.want("b.drv");
     assert(worker.expected == std::vector<std::string>{"a.drv"});
 
+    // As read from the wire: max_jobs is field 3.
+    constexpr int maxJobsField = 3;
+    nix::remote::Load sent;
+    sent.mutable_unknown_fields()->AddVarint(maxJobsField, 2);
     nix::remote::WorkerMsgs grown;
-    grown.add_msgs()->mutable_load()->set_max_jobs(2);
+    bool const parsed = grown.add_msgs()->mutable_load()->ParseFromString(sent.SerializeAsString());
+    assert(parsed);
     farm.disp.workerMsgs(worker.conn, grown);
     assert((worker.expected == std::vector<std::string>{"a.drv", "b.drv"}));
     farm.disp.workerGone(worker.conn);
