@@ -100,10 +100,11 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
-    machine.wait_for_unit("nix-daemon.socket")
-    machine.wait_for_unit("nix-grpc-daemon.socket")
-    machine.wait_for_unit("niks3.service")
-    machine.wait_for_open_port(5751)
+    ${import ./lib/waits.nix}
+    wait_unit(machine, "nix-daemon.socket")
+    wait_unit(machine, "nix-grpc-daemon.socket")
+    wait_unit(machine, "niks3.service")
+    wait_listening(machine, 5751)
 
     run_e2e({"machine": machine}, {"NGS_BOUNCE_EXPR": "${bounceExpr}"}, "bounce::", "--test-threads=1")
   '';
