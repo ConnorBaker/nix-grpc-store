@@ -374,6 +374,10 @@ Detached::Detached()
     nix::Pipe reloadPipe;
     reloadPipe.create();
     char byte = 0;
+    // What was logged goes out before: this process becomes systemd's
+    // control process, which leaves with _exit; the daemon, its grandchild,
+    // starts with none of it.
+    flushLog();
     auto const child = ::fork();
     if (child < 0) {
         throw nix::SysError("takeover: fork");
@@ -384,6 +388,9 @@ Detached::Detached()
         verdictPipe.writeSide.close();
         ::waitpid(child, nullptr, 0);
         static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
+        // flushLog above let go of the log queue's lock; the analyzer
+        // does not follow it through the condition variable's wait.
+        // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
         ::_exit(::read(verdictPipe.readSide.get(), &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     // Only the control process may hold the write side of `reload`.
@@ -395,6 +402,7 @@ Detached::Detached()
     verdict = std::move(verdictPipe.writeSide);
     reload = std::move(reloadPipe.readSide);
     // Until the control process has said so, or is gone.
+    // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): as above.
     static_cast<void>(::read(reload.get(), &byte, 1));
 }
 

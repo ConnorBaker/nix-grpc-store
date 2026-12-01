@@ -249,7 +249,7 @@ inline void flushLog()
 
 // Leaves at once, as std::_Exit does, once every line logged before is on
 // stderr.
-[[noreturn]] inline void exitLogged(int status)
+[[noreturn]] inline void exitLogged(int status) noexcept
 {
     flushLog();
     std::_Exit(status);
