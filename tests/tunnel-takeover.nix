@@ -151,14 +151,14 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    ${import ./lib/waits.nix}
     start_all()
-    lb.wait_for_unit("niks3.service")
-    lb.wait_for_open_port(5751)
-    lb.wait_for_open_port(50051)
+    wait_unit(lb, "niks3.service")
+    wait_listening(lb, 5751, 50051)
     # The tunnels come from the daemon, not from its socket.
-    single.systemctl("start nix-grpc-daemon.service")
+    single.execute("systemctl start nix-grpc-daemon.service", timeout=None)
 
-    client.wait_for_unit("test-certs.service")
+    wait_unit(client, "test-certs.service")
     certs = "/run/test-certs"
     store = f"grpc://lb:50051?client-cert={certs}/node.pem&client-key={certs}/node.key&ca-cert={certs}/ca.pem"
     unit = "nix-grpc-daemon.service"
@@ -184,7 +184,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the node gets its builds and queries through its tunnels"):
         # The tunnels may still be opening, so the first build can find nobody.
-        warm = client.wait_until_succeeds(build("warm"), timeout=180).strip()
+        warm = wait_succeeds(client, build("warm")).strip()
         client.succeed(f"nix path-info --store '{store}' {warm}")
         now = stats()
         assert now["cluster.tunnelled.upstream_rq_total"] > 0, now
@@ -192,10 +192,29 @@ pkgs.testers.runNixOSTest {
 
     with subtest("after a takeover the balancer offers the old process no request"):
         client.succeed(f"systemd-run --unit long --setenv=PATH=/run/current-system/sw/bin sh -c \"{build('long', True)} > /root/long.out\"")
-        client.wait_until_succeeds("journalctl -u long | grep -q STARTED-long", timeout=120)
+        wait_succeeds(client, "journalctl -u long | grep -q STARTED-long", clients=[(client, "long")])
         old = main_pid()
+        # A copy through the tunnels for any builder, slowed down to run across the takeover. Once
+        # at full speed first: publishing the path to the cache is not what is tested.
+        big = single.succeed("head -c 16M /dev/urandom > /root/big && nix-store --add /root/big").strip()
+        client.succeed(f"nix copy --no-check-sigs --from '{store}' {big} && nix store delete {big}")
+        old_journal = f"journalctl -a -o cat _PID={old}"
+        fetches = int(single.succeed(f"{old_journal} | grep -c 'event=rpc_start method=FetchNars' || true"))
+        single.succeed("tc qdisc add dev eth1 root tbf rate 4mbit burst 32kbit latency 400ms")
+        client.succeed(f"systemd-run --unit fetch --setenv=PATH=/run/current-system/sw/bin sh -c \"nix copy --no-check-sigs --from '{store}' {big}\"")
+        wait_stream(single, f"{old_journal} -f --no-tail", "event=rpc_start method=FetchNars", more_than=fetches, clients=[(client, "fetch")], now=old_journal)
+        # "event=handed_over pid=": not the old process's handed_over_exit
+        handed = int(single.succeed(f"journalctl -u {unit} | grep -c 'event=handed_over pid=' || true"))
         single.succeed("/run/current-system/specialisation/next/bin/switch-to-configuration test")
-        single.wait_until_succeeds(f"journalctl -o cat _PID={old} | grep -q event=handed_over", timeout=60)
+        wait_journal(single, unit, "event=handed_over pid=", more_than=handed, clients=[(single, unit)])
+        single.succeed("tc qdisc del dev eth1 root")
+        wait_until("the fetch to end", lambda: ended(client, "fetch"))
+        fetched = client.succeed("journalctl -o cat -u fetch")
+        assert client.succeed("systemctl show -P Result fetch").strip() == "success", fetched
+        # The takeover cut the copy off, and it went on where it ended.
+        assert "retrying 1 paths" in fetched, fetched
+        single.succeed(f"journalctl -o cat -u {unit} | grep -E 'method=FetchNars .*paths=1 offset=[1-9]'")
+        client.succeed(f"nix path-info {big}")
         new = main_pid()
         assert new != old, f"no new main process: {new}"
         before, old_calls = stats(), calls(old)
@@ -221,12 +240,15 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the old process finishes its build and leaves"):
         single.succeed("pkill -f '^/bin/sh -c read -t 300 x'")
-        client.wait_until_succeeds("! systemctl is-active long", timeout=180)
+        wait_until("long ended", lambda: ended(client, "long"))
         journal = client.succeed("journalctl -u long")
         assert client.succeed("systemctl show -P Result long").strip() == "success", journal
         assert journal.count("STARTED-long") == 1, journal
-        single.wait_until_succeeds(f"! test -d /proc/{old}", timeout=60)
-        single.wait_until_succeeds(f"journalctl -u {unit} | grep -q 'event=predecessor_exited pid={old}'", timeout=60)
+        # The successor says so once its connection to the old process ends,
+        # which may come before or after the old pid is reaped: both are
+        # waited for, each irreversible.
+        wait_journal(single, unit, f"event=predecessor_exited pid={old}( |$)", clients=[(single, unit)])
+        wait_succeeds(single, f"! test -d /proc/{old}")
         client.succeed(build("later"))
   '';
 }

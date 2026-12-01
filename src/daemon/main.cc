@@ -1486,7 +1486,8 @@ public:
                     throw nix::Error("gRPC stream closed by peer");
                 }
             }
-            rpc.done({{"paths", std::to_string(request->paths_size())}, {"nar_bytes_out", std::to_string(narBytes)}});
+            rpc.done({{"paths", std::to_string(request->paths_size())}, {"offset", std::to_string(request->offset())},
+                      {"nar_bytes_out", std::to_string(narBytes)}});
             metrics.countNarBytes("out", rpc.caller.name, narBytes);
             return grpc::Status::OK;
         });
