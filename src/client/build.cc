@@ -47,6 +47,7 @@
 #include <nix/util/strings.hh>
 
 #include "bounce.hh"
+#include "build-answer.hh"
 #include "channel.hh"
 #include "executor.hh"
 #include "nix-compat.hh"
@@ -107,7 +108,7 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 }
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                        std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::Bounce & bounce) -> grpc::Status {
+                        std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status {
   // ^C cancels the stream so the worker stops the build at once.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
@@ -126,7 +127,7 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
   if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
     missingInput.assign(found->second.data(), found->second.size());
   }
-  bounce = nixgrpc::bounceOf(status, call.ctx(), act.opened());
+  bounce = nixgrpc::bounceOf(status, nixgrpc::answered(call.ctx()));
   return status;
 }
 
@@ -155,14 +156,14 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
     // The upload goes to the assigned worker, which may leave under it as
-    // under BuildDerivation: the same answers below, read off the status
-    // alone (no build runs there for us).
+    // under BuildDerivation: the same answers below. Its handlers do not
+    // mark their answers.
     status = nixgrpc::uploadOrLeft<GrpcStatusError>(
         [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
     if (status.ok()) {
       status = tryBuildDerivation(request, headers, res, missing, bounce);
     } else {
-      bounce = nixgrpc::bounceOf(status);
+      bounce = nixgrpc::bounceOf(status, false);
     }
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -413,7 +414,7 @@ struct GrpcStore::Run {
       // Placed again like after any bounce, within reschedule-retries.
       printError("%s: input '%s' is still missing on the farm, asking the scheduler again",
                  work.job->drvPath.to_string(), pathS);
-      return Bounced{};
+      return nixgrpc::inputGivenBack();
     }
     if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
@@ -424,10 +425,10 @@ struct GrpcStore::Run {
       if (!status.ok()) {
         printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
                    GrpcStore::firstLine(status.error_message()));
-        auto const why = nixgrpc::bounceOf(status);
-        return Bounced{.refused = why.refused, .left = why.left};
+        // An upload's answer is not marked (build-answer.hh).
+        return nixgrpc::bounceOf(status, false);
       }
-      return Bounced{};
+      return nixgrpc::inputGivenBack();
     }
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS, producer->to_string());
     auto const & drvPath = *producer;

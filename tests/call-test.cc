@@ -172,7 +172,7 @@ public:
 };
 
 // The client reads the worker's mark off the ended call (build-answer.hh),
-// and a marked answer is no cut: refused if UNAVAILABLE (bounce.hh).
+// and a marked answer is no build that goes on (bounce.hh).
 void theWorkersMarkReachesTheClient()
 {
     Answers service;
@@ -199,15 +199,12 @@ void theWorkersMarkReachesTheClient()
             auto const status = reader->Finish();
             assert(status.error_code() == answer.error_code());
             assert(nixgrpc::answered(ctx) == marks);
-            for (bool const logged : {true, false}) {
-                auto const bounce = nixgrpc::bounceOf(status, ctx, logged);
-                // Unmarked, as from a worker that predates the mark: its
-                // words read as a cut.
-                assert(bounce.cut == !marks);
-                assert(bounce.refused == (marks && answer.error_code() == grpc::StatusCode::UNAVAILABLE));
-                // Held for us only if the worker had logged the build to us.
-                assert(bounce.took == (bounce.cut && logged));
-            }
+            auto const bounce = nixgrpc::bounceOf(status, nixgrpc::answered(ctx));
+            // Unmarked, as from a worker that predates the mark: its words
+            // read as a build that goes on. Marked, it gave the build back.
+            assert(bounce.held == !marks);
+            // Neither is a worker that did not take the call.
+            assert(!bounce.refused);
         }
     }
     server->Shutdown();

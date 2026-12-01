@@ -38,11 +38,11 @@ struct Bounce
     // The worker went away under the call, never got it or turned it down:
     // not the job's fault, so the first such bounce per worker is free.
     bool left = false;
-    // The stream to the worker broke, and the worker may build on
-    // (nixgrpc::buildGoesOn): we follow it still.
-    bool cut = false;
-    // And the worker had sent the build's log: it held the build for us.
-    bool took = false;
+    // The build may go on for us there (nixgrpc::buildGoesOn): we follow it
+    // still, and the scheduler sends us back to it. Otherwise the worker
+    // does not build it for us, as after a refusal, a give-back or the
+    // upload of an input it lacked.
+    bool held = false;
 };
 
 enum class Outcome : uint8_t {
@@ -159,6 +159,7 @@ public:
             return;
         }
         jobs.at(input).dependants.push_back(jid);
+        job.refundable.reset();
         to(jid, state::Blocked{.waiting = 1});
     }
 
@@ -391,7 +392,6 @@ public:
     // use. Not the job's fault, a worker that went away or did not take it
     // (`why.left`): the first such bounce per worker does not count against
     // reschedule-retries, nor wait before the job is wanted again.
-    // `why.cut`: the worker may build on; `why.took`: it held the build for us.
     void bounced(JobId jid, Clock::time_point now, Bounce why = {})
     {
         auto & job = jobs.at(jid);
@@ -405,16 +405,19 @@ public:
             ready.push_back(jid);
             return;
         }
-        // We take no placement until we want the job again (onAssigned): one
-        // made meanwhile would hold a slot until it expires unclaimed. Not
-        // after a refusal: the scheduler hears that only from a follower. Not
-        // after a cut either: a Cancel would revoke the build we go back to.
-        if (!why.refused && !why.cut) {
+        // Unless the build goes on for us, the scheduler places the drv
+        // again, at once if the worker gave it back, for a job that takes no
+        // placement until it is wanted again (onAssigned). Each placement
+        // would hold a slot until it expires unclaimed, again and again,
+        // while the jobs we do want wait. A build that goes on we follow,
+        // and the scheduler sends us back to it.
+        if (!why.held) {
             unfollow(jid);
         }
         bool const free = why.left && job.leftBy.insert(run->at.addr).second;
+        // Refunded if the scheduler sends us back to that very placement.
         job.refundable.reset();
-        if (why.cut && why.took) {
+        if (!free && !why.refused) {
             job.refundable = run->at;
         }
         if (!free && ++job.bounced > cfg.rescheduleRetries) {
@@ -490,8 +493,8 @@ private:
         // We sent a Want and no Cancel since. While set, the scheduler may
         // keep the job queued or placed for us.
         bool followed;
-        // A cut off a build the worker held for us: refunded if the
-        // scheduler sends us back to that very placement.
+        // A counted bounce off this placement: the build there may outlive
+        // our stream to it.
         std::optional<Placement> refundable;
     };
 

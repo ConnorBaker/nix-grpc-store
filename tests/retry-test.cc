@@ -20,6 +20,7 @@
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
 #include "bounce.hh"
+#include "executor.hh"
 #include "retry.hh"
 
 namespace {
@@ -31,22 +32,86 @@ auto unavailable(const char * msg) -> grpc::Status { return {grpc::StatusCode::U
 // `left` makes the first such bounce per worker free (Executor::bounced).
 void readsABounce()
 {
-    auto const reach = nixgrpc::bounceOf(
+    // Unmarked (build-answer.hh), as gRPC ends a call it cut off.
+    auto const bounceOf = [](const grpc::Status & status) -> nixgrpc::exec::Bounce {
+        return nixgrpc::bounceOf(status, false);
+    };
+    auto const reach = bounceOf(
         unavailable("upstream connect error or disconnect/reset before headers. reset reason: connection failure"));
     assert(reach.refused && reach.left);
     // The balancer routed past the unhealthy worker to one that does not
     // expect the drv.
-    auto const notHere = nixgrpc::bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: a.drv"});
+    auto const notHere = bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: a.drv"});
     assert(notHere.refused && notHere.left);
     // Not reached although its words read like TLS.
-    auto const tls = nixgrpc::bounceOf(unavailable("upstream connect error or disconnect/reset before headers. reset "
-                                                   "reason: connection failure, transport failure reason: TLS error: "
-                                                   "Ssl handshake failed"));
+    auto const tls = bounceOf(unavailable("upstream connect error or disconnect/reset before headers. reset "
+                                          "reason: connection failure, transport failure reason: TLS error: "
+                                          "Ssl handshake failed"));
     assert(tls.left);
-    auto const shutdown = nixgrpc::bounceOf({grpc::StatusCode::CANCELLED, "Cancelling all calls"});
+    auto const shutdown = bounceOf({grpc::StatusCode::CANCELLED, "Cancelling all calls"});
     assert(!shutdown.refused && shutdown.left);
-    auto const cut = nixgrpc::bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed"});
+    auto const cut = bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed"});
     assert(!cut.refused && !cut.left);
+}
+
+// What a bounce means for its job, from how the call to the assigned worker
+// ended (bounce.hh, as build.cc reads it): whether the client follows the
+// build on (`held`) or cancels it unless it wants the job again at once
+// (Executor::bounced).
+void classifiesBounces()
+{
+    // Unmarked (build-answer.hh): gRPC ended the call, or a worker that
+    // predates the mark answered.
+    auto const bounceOf = [](const grpc::Status & status) -> nixgrpc::exec::Bounce {
+        return nixgrpc::bounceOf(status, false);
+    };
+    // A stream that broke mid-build, in each code gRPC gives it: the worker
+    // builds on.
+    assert(bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))"}).held);
+    assert(bounceOf({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}).held);
+    assert(bounceOf(unavailable("Stream removed (ping timeout)")).held);
+    assert(bounceOf(unavailable("Stream removed (recvmsg:Connection timed out (110))")).held);
+    // The worker shut down or handed over under the call.
+    assert(bounceOf({grpc::StatusCode::CANCELLED, "Cancelling all calls"}).held);
+    // Another call builds it.
+    assert(bounceOf({grpc::StatusCode::ABORTED, "superseded, another worker was already building this"}).held);
+    // The worker gave the build back, as main.cc answers.
+    for (auto const * msg :
+         {"worker shutting down: draining", "out of space: cannot add path: No space left on device",
+          "local nix-daemon connection lost: error", "transient failure",
+          "the build this call attached to did not finish, retry",
+          "node: publish failed: niks3 push: Stream removed"}) {
+        assert(!bounceOf(unavailable(msg)).held);
+        assert(!bounceOf(unavailable(msg)).refused);
+    }
+    // An input it could not get, unnamed, or a call it did not expect.
+    assert(!bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "node: input not substitutable: error"}).held);
+    assert(bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: x.drv"}).refused);
+    // Never reached.
+    auto const unreached = bounceOf(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
+                                                "ipv4:127.0.0.1:50051: connection failure"));
+    assert(unreached.refused && !unreached.held);
+    // Never both, whatever words gRPC puts together.
+    auto const both = bounceOf(unavailable("Stream removed (connection failure)"));
+    assert(both.refused && !both.held);
+    // An input recovered (Run::recover): uploaded again, or still missing.
+    assert(!nixgrpc::inputGivenBack().held);
+    // Marked: the worker's own answer, whatever its message quotes. A worker
+    // shutting down that wraps a gRPC error, a build's log in a transient
+    // failure, a handler's error, in each code gRPC also ends a cut-off call
+    // with: given back. Unmarked, their text reads as a broken stream.
+    for (auto const & answer :
+         {unavailable("node: worker shutting down: cannot fetch: Stream removed"),
+          unavailable("node: builder for '/nix/store/x.drv' failed; last 1 log lines:\n> Stream removed"),
+          grpc::Status{grpc::StatusCode::INTERNAL, "node: Received RST_STREAM with error code 2"},
+          grpc::Status{grpc::StatusCode::UNKNOWN, "node: Stream removed"},
+          grpc::Status{grpc::StatusCode::CANCELLED, "Cancelling all calls"}}) {
+        assert(!nixgrpc::bounceOf(answer, true).held);
+        assert(bounceOf(answer).held);
+    }
+    // Another call builds it, said by the worker.
+    assert(nixgrpc::bounceOf({grpc::StatusCode::ABORTED, "superseded, another worker was already building this"}, true)
+               .held);
 }
 
 // What GrpcStatusError is to the store: a failed call that keeps its status.
@@ -391,6 +456,7 @@ void tellsACutFromAnAnswer()
 auto main() -> int
 try {
     readsABounce();
+    classifiesBounces();
     anUploadTheWorkerLeftHandsTheBuildBack();
     classifiesFarmErrors();
     classifiesWhatAWorkerAnswersApartFromCutOffs();

@@ -60,7 +60,6 @@
 #include <nix/util/url.hh>
 #include <utility>
 
-#include "bounce.hh"
 #include "channel.hh"
 #include "executor.hh"
 #include "nix-compat.hh"
@@ -334,8 +333,6 @@ public:
       BuildLogActivity(std::string text, std::vector<Logger::Field> fields)
           : text(std::move(text)), fields(std::move(fields)) {}
 
-      [[nodiscard]] auto opened() const -> bool { return act.has_value(); }
-
       template <typename Chunk> auto relay(const Chunk & msg) -> bool {
         if (!msg.has_log_line() && !msg.has_phase()) {
           return false;
@@ -388,7 +385,7 @@ public:
 
     // Log lines stream, the result carries the output path infos.
         auto tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::Bounce & bounce) -> grpc::Status;
+                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status;
 
     struct Job {
       StorePath drvPath;
@@ -405,7 +402,7 @@ public:
     };
     struct Run;
 
-        using Bounced = nixgrpc::Bounce;
+        using Bounced = nixgrpc::exec::Bounce; // see bounce.hh
         struct MissingInput {
       StorePath path;
     };

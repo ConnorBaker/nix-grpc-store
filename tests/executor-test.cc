@@ -266,27 +266,27 @@ void interruptCancelsNothing()
     assert(exe.takeCancels().empty() && exe.remainingJobs() == 0);
 }
 
-// A job whose stream to the worker was cut stays followed while it rests:
-// a Cancel would have the scheduler revoke the build the worker kept.
-void cutBounceKeepsTheFollow()
+// A job whose build goes on (its stream to the worker broke) is followed
+// on, wanted again or not: a Cancel would have the scheduler revoke that
+// build (farm::cutoffs, a build whose stream breaks).
+void brokenStreamKeepsTheBuild()
 {
     Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
-    auto const job = exe.add(0, {});
+    auto const job = exe.add(1, {});
     exe.connected();
-    for (int round = 0; round < 2; round++) {
-        exe.takeWants();
-        exe.onAssigned(job, place("a"));
-        exe.next();
-        exe.bounced(job, Clock::now(), {.cut = true});
-    }
-    assert(std::holds_alternative<st::Resting>(exe.at(job)));
-    assert(exe.takeWants().empty() && exe.takeCancels().empty());
+    exe.takeWants();
+    auto const urgent = exe.add(9, {});
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), {.refused = false, .left = true, .held = true});
+    assert((exe.takeWants() == std::vector<JobId>{urgent}));
+    assert(exe.takeCancels().empty());
 }
 
-// A cut off a build the worker held for us: the scheduler sends the job
-// back to that very placement, and the bounce is refunded. Sent elsewhere,
-// it counts.
-void refundsACutTheBuildOutlives()
+// A stream that broke under a build the worker keeps: the scheduler sends
+// the job back to the same placement, and that bounce is refunded. Sent
+// elsewhere, it counts.
+void refundsABrokenStream()
 {
     Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
     auto const job = exe.add(0, {});
@@ -296,44 +296,41 @@ void refundsACutTheBuildOutlives()
     exe.next();
     auto const grace = std::chrono::minutes(2);
     auto now = Clock::now();
-    // Each cut after the first rests as any other bounce (laterBouncesWait),
-    // then asks again.
-    auto const cut = [&] -> bool {
-        exe.bounced(job, now, {.cut = true, .took = true});
-        bool const rests = std::holds_alternative<st::Resting>(exe.at(job));
+    // Each bounce waits as any other (laterBouncesWait), then asks again.
+    auto const bounce = [&] -> void {
+        exe.bounced(job, now);
         now = exe.reap(now, grace);
         exe.reap(now, grace);
         assert((exe.takeWants() == std::vector<JobId>{job}));
-        return rests;
     };
     for (int round = 0; round < 3; round++) {
-        assert(cut() == (round > 0));
+        bounce();
         exe.onAssigned(job, place("a"));
         exe.next();
     }
-    cut();
+    bounce();
     exe.onAssigned(job, place("b"));
     exe.next();
-    exe.bounced(job, now, {.cut = true, .took = true});
-    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+    exe.bounced(job, now);
+    assert(outcome(exe, job) == Outcome::gaveUp);
 }
 
-// A cut before the worker sent the build's log counts: the worker may
-// never have taken the call.
-void aCutBeforeTheBuildsLogCounts()
+// A job not wanted again after a give-back the worker did not refuse is
+// cancelled too: `bounce` as the worker answers (UNAVAILABLE, draining or
+// out of space: left, not refused), or as Run::recover reports the upload
+// of an input the worker lacked (neither).
+void givenBackNotWantedAgainCancels(nixgrpc::exec::Bounce bounce)
 {
-    Executor exe({.threads = 1, .rescheduleRetries = 1, .keepGoing = true});
-    auto const job = exe.add(0, {});
+    Executor exe({.threads = 1, .rescheduleRetries = Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(1, {});
     exe.connected();
     exe.takeWants();
+    auto const urgent = exe.add(9, {});
     exe.onAssigned(job, place("a"));
     exe.next();
-    exe.bounced(job, Clock::now(), {.cut = true});
-    assert((exe.takeWants() == std::vector<JobId>{job}));
-    exe.onAssigned(job, place("a"));
-    exe.next();
-    exe.bounced(job, Clock::now(), {.cut = true});
-    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+    exe.bounced(job, Clock::now(), bounce);
+    assert((exe.takeWants() == std::vector<JobId>{urgent}));
+    assert((exe.takeCancels() == std::vector<JobId>{job}));
 }
 
 // A dropped stream ends the scheduler's follows: nothing left to cancel.
@@ -494,9 +491,10 @@ auto main() -> int
         missingInput();
         everyEndCancels();
         interruptCancelsNothing();
-        cutBounceKeepsTheFollow();
-        refundsACutTheBuildOutlives();
-        aCutBeforeTheBuildsLogCounts();
+        refundsABrokenStream();
+        brokenStreamKeepsTheBuild();
+        givenBackNotWantedAgainCancels({.refused = false, .left = true, .held = false}); // draining
+        givenBackNotWantedAgainCancels({});                                              // re-upload
         disconnectForgetsFollows();
         bounceNotWantedAgainCancels();
         restingBounceCancels();
