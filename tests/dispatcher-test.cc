@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -1108,7 +1109,14 @@ struct Successor
         Dispatcher::Config{
             .defaultSystem = "x", .present = {}, .lookupThreads = 0, .nowMs = [this] -> double { return nowMs; }},
         metrics};
-    nixgrpc::Builder node{{.advertise = "n:1", .systems = {"x"}, .features = {}, .maxJobs = 1}, metrics};
+    nixgrpc::Clock::time_point clock = nixgrpc::Clock::now(); // the builder's
+    nixgrpc::Builder node{
+        {.advertise = "n:1",
+         .systems = {"x"},
+         .features = {},
+         .maxJobs = 1,
+         .now = [this] -> nixgrpc::Clock::time_point { return clock; }},
+        metrics};
     std::vector<std::string> expected; // what the new process's builder was told to expect
     std::shared_ptr<Dispatcher::Worker> session = disp.loopbackWorker([this](const nix::remote::SchedCmd & cmd) -> void {
         if (cmd.has_expect()) {
@@ -1422,6 +1430,33 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
     disp.workerGone(worker);
 }
 
+// A client that does not say where its build runs: a.drv is placed here for
+// nobody to claim and holds the node's one slot. Once the old process has
+// built it into the node's store, the builder finishes it as BUILT
+// (Builder::checkBuiltWith), and the slot goes to b.drv while the client
+// still waits for its build at the old process.
+void aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot()
+{
+    Successor suc(false);
+    bool aBuilt = false;
+    suc.node.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
+        if (drv == "a.drv" && aBuilt) {
+            return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
+        }
+        return std::nullopt;
+    });
+    suc.flush();
+    assert(suc.expected == std::vector<std::string>{"a.drv"});
+    constexpr auto probeAfter = std::chrono::seconds(10); // Builder::probeAfter
+    suc.clock += probeAfter;
+    suc.node.finishBuiltHere();
+    assert(suc.expected == std::vector<std::string>{"a.drv"} && suc.node.holding() == 1);
+    aBuilt = true; // the old process's build of a.drv ends
+    suc.node.finishBuiltHere();
+    assert(std::holds_alternative<nixgrpc::exec::state::Running>(suc.exe.at(suc.jobA)));
+    assert((suc.expected == std::vector<std::string>{"a.drv", "b.drv"}));
+}
+
 } // namespace
 
 auto main() -> int
@@ -1463,6 +1498,7 @@ try {
     aClientsMessagesAreAppliedInTheirOrder();
     aCancelIsNotPassedByALaterWant();
     aCancelBehindALookupCountsWhenTheStreamEnds();
+    aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot();
     return 0;
 } catch (std::exception &) {
     return 1;
