@@ -262,6 +262,7 @@ pkgs.testers.runNixOSTest {
             --proxy-socket /nix/var/nix/daemon-socket/socket \
             --tls-cert ${certDir}/server.pem --tls-key ${certDir}/server.key \
             --client-ca ${certDir}/ca.pem \
+            --max-jobs 2 \
             --allow localhost=trusted
         '';
       };
@@ -279,6 +280,7 @@ pkgs.testers.runNixOSTest {
             --proxy-socket /nix/var/nix/daemon-socket/socket \
             --tls-cert ${certDir}/server.pem --tls-key ${certDir}/server.key \
             --client-spiffe-bundles ${certDir}/spiffe-bundles.json \
+            --role scheduler \
             --allow 'spiffe://nt.example/farm/client/*=trusted' \
             --allow spiffe://other.example/mirror=read-only \
             --allow localhost=trusted

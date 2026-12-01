@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <variant>
 
 // Must be a macro: it is evaluated in #if directives below and in the sources.
@@ -384,6 +385,29 @@ inline auto maxBuildJobs() -> unsigned { return nix::settings.getWorkerSettings(
 
 // The worker's own `cores`.
 inline auto buildCores() -> unsigned { return nix::settings.getLocalSettings().buildCores; }
+
+// max-jobs as Nix's configuration says now, not as nix::settings read it at
+// startup: fresh settings filled by Nix's own loader (nix.conf and its
+// includes, the user files, NIX_CONFIG). Where Nix has a WorkerSettings
+// base, only that base is instantiated, so no other setting's parser runs
+// (or warns).
+inline auto configuredMaxBuildJobs() -> unsigned {
+  constexpr auto load = []<typename S>(S &settings) -> unsigned {
+    if constexpr (requires { settings.getWorkerSettings(); }) {
+      using Worker = std::remove_cvref_t<decltype(settings.getWorkerSettings())>;
+      // WorkerSettings' constructor is protected. Its bases are Nix's.
+      struct Fresh : Worker {}; // NOLINT(misc-multiple-inheritance)
+      Fresh fresh;
+      nix::loadConfFile(fresh);
+      return fresh.maxBuildJobs;
+    } else {
+      S fresh;
+      nix::loadConfFile(fresh);
+      return fresh.maxBuildJobs;
+    }
+  };
+  return load(nix::settings);
+}
 
 inline auto keepGoing() -> bool { return nix::settings.getWorkerSettings().keepGoing; }
 
