@@ -626,11 +626,18 @@ void aRevokedBuildHoldsItsSlotUntilItsDone()
     wnt->set_lease_id("chain-1");
     disp.clientMsgs(link, msgs);
     disp.clientGone(link);
-    // Exported within a round of the stats thread (Dispatcher::exportStats).
-    auto const settle = [&](const char * kind, double value) -> void {
-        while (series(kind) != value) {
+    // Exported within a round of the stats thread (Dispatcher::exportStats,
+    // one a second). Thirty rounds more than it must wait is a failure.
+    constexpr auto rounds = std::chrono::seconds(30);
+    auto const within = [&](const auto & done, std::chrono::milliseconds after = {}) -> bool {
+        auto const deadline = std::chrono::steady_clock::now() + after + rounds;
+        while (!done() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(poll);
         }
+        return done();
+    };
+    auto const settle = [&](const char * kind, double value) -> void {
+        assert(within([&] -> bool { return series(kind) == value; }) && "the stats thread did not export the series");
     };
     settle("lingering", 1);
     assert(series("lingering") == 1 && series("running") == 1 && series("slots") == 1);
@@ -663,9 +670,11 @@ void aRevokedBuildHoldsItsSlotUntilItsDone()
     // A feature set nobody offered or asked for has no series: absent, not 0.
     assert(!metrics.schedSystemNow("x", "gpu", "free").has_value());
     auto const kinds = {"queued", "unplaceable", "running", "slots", "free", "lingering"};
-    while (!std::ranges::all_of(kinds, [&](const char * kind) -> bool { return series(kind).value_or(0) == 0; })) {
-        std::this_thread::sleep_for(poll);
-    }
+    assert(
+        within([&] -> bool {
+            return std::ranges::all_of(kinds, [&](const char * kind) -> bool { return series(kind).value_or(0) == 0; });
+        }, std::chrono::milliseconds(static_cast<int64_t>(holdMs))) // its build is held first
+        && "a gone worker's series still read more than 0");
 }
 
 // A Release of a lease whose client still follows its build revokes
