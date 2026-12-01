@@ -777,7 +777,9 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     spawn_build("intr", "intr");
     wait_building();
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
-    retry(20, "the build stopped", || building().is_empty());
+    // Not cancelled: the scheduler holds the build for a minute
+    // (Core::holdMs), then revokes it.
+    retry(90, "the build stopped", || building().is_empty());
 }
 
 #[test]
