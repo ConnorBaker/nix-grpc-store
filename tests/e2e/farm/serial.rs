@@ -1231,6 +1231,27 @@ fn an_upload_its_worker_has_no_disk_for_is_retried() {
     );
 }
 
+/// A full worker answers an upload that needs a path only the cache has as
+/// unavailable, which the client retries, not as an error. A fetch of that
+/// path it serves from the cache, which needs no disk.
+#[test]
+fn an_upload_a_full_worker_has_no_disk_for_is_retried_and_a_fetch_is_served() {
+    farm_ready();
+    let src = random_source("noroomref");
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
+    let drv = instantiate("job", "noroomref", &["--argstr", "inputPath", &src]);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let _full = NoInodes::new();
+    let upload = run(CLIENT, &["nix", "copy", "--to", &store, &drv]);
+    let fetch = run(
+        CLIENT,
+        &["sh", "-c", r#"nix store dump-path --store "$1" "$2" > /dev/null"#, "sh", &store, &src],
+    );
+    assert!(upload.code != 0 && upload.combined().contains("retrying"), "{}", upload.combined());
+    assert_eq!(fetch.code, 0, "{}", fetch.combined());
+    fail(WORKER2, &["test", "-e", &src]);
+}
+
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
 /// for a system both workers build for and for one that nobody builds for.
 /// Any other worker would refuse the build as "not scheduled here".
@@ -2873,6 +2894,18 @@ fn a_fetch_bigger_than_what_its_worker_has_left_is_served_from_the_cache() {
     );
     assert_eq!(fetch.code, 0, "{}", fetch.combined());
     fail(WORKER2, &["test", "-e", &src]);
+}
+
+/// Worker2 is low on disk but not out of it, and a client pinned to it asks
+/// for a path nobody has: absent at once, as with disk to spare.
+#[test]
+fn a_path_nobody_has_is_absent_on_a_worker_low_on_disk() {
+    farm_ready();
+    let _low = LowDisk::leaving(WORKER2, 100 << 20);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let absent = "/nix/store/00000000000000000000000000000000-absent";
+    let o = run(CLIENT, &["nix", "path-info", "--store", &store, absent]);
+    assert!(o.code != 0 && o.combined().contains("is not valid"), "{}", o.combined());
 }
 
 /// A client that names its lease (`grpc-lease`) is killed while its build
