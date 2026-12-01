@@ -16,12 +16,14 @@
 #include <cstdlib>
 #include <ctime>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
 #include <unistd.h>
 
@@ -134,24 +136,30 @@ public:
         running = true;
         crashTicks = crashGrace.count();
         static_cast<void>(std::atexit([] -> void { get().close(); }));
+        // A child of fork has neither the writer nor the lines queued: they
+        // are its parent's. It writes its own lines itself.
+        static_cast<void>(::pthread_atfork(
+            [] -> void { get().mutex.lock(); }, [] -> void { get().mutex.unlock(); }, [] -> void { get().forked(); }));
     }
 
     // From a fatal signal's handler: waits for the writer to write what was
-    // queued, as long as stderr has room for it. A crash must end the
-    // process, so it gives up the moment stderr is full, also when its
-    // reader is only behind (it can hold the writer up for good), and,
-    // whatever stderr does, after one look for each millisecond of
-    // `crashGrace` (the thread that crashed may hold a lock the writer
-    // needs). The looks are at least a millisecond apart: that is
-    // `crashGrace` or somewhat longer. What is queued then is lost. Only
-    // atomics and poll, which a signal handler may use.
+    // queued, but only while it writes. A crash must end the process, and
+    // stderr's reader can hold the writer up for good, as can a lock the
+    // thread that crashed holds. So the wait gives up after one look for
+    // each millisecond of `crashGrace` with no line written, and a line
+    // written starts the count again: a reader that reads on holds the crash
+    // up for as long as it reads. The looks are at least a millisecond
+    // apart. What is queued then is lost. Only atomics and poll, which a
+    // signal handler may use.
     static void flushOnCrash() noexcept
     {
         auto const target = pushed.load();
-        // NOLINTNEXTLINE(misc-include-cleaner): <poll.h> has them.
-        pollfd room{.fd = STDERR_FILENO, .events = POLLOUT, .revents = 0};
-        for (auto left = crashTicks.load(); written.load() < target && left > 0 && ::poll(&room, 1, 0) != 0; --left) {
+        auto last = written.load();
+        for (auto left = crashTicks.load(); last < target && left > 0;) {
             static_cast<void>(::poll(nullptr, 0, 1));
+            auto const now = written.load();
+            left = now != last ? crashTicks.load() : left - 1;
+            last = now;
         }
     }
 
@@ -196,7 +204,25 @@ private:
             closed = true;
         }
         queued.notify_all();
-        writer.join();
+        if (writer.joinable()) {
+            writer.join();
+        }
+    }
+
+    // In the child of fork, whose one thread forked holding the lock.
+    void forked()
+    {
+        lines.clear();
+        written = pushed.load();
+        running = false;
+        // The parent's thread: dropped, neither joined nor destroyed.
+        std::construct_at(&writer);
+        // A condition variable may count the parent's waiters, or hold its
+        // internal lock as a thread of the parent left it in a notify: anew,
+        // for the exit's notify.
+        std::construct_at(&queued);
+        std::construct_at(&drained);
+        mutex.unlock();
     }
 };
 
@@ -228,9 +254,9 @@ inline void flushLog()
 
 // Starts the thread that writes the lines logged from now on; until then
 // each is written by its caller. From now on a normal exit writes the lines
-// logged before it goes on, and so does one of five fatal signals, for
-// `crashGrace` or somewhat longer and not into a full stderr; it then takes
-// its previous action, raised again. Call it once, where a thread may
+// logged before it goes on, and so does one of five fatal signals, while
+// they are written: until `crashGrace` or somewhat longer passes with no
+// line written; it then takes its previous action, raised again. Call it once, where a thread may
 // start: the sandbox refuses to apply once a second thread runs.
 inline void startLogWriter(std::chrono::milliseconds crashGrace)
 {
