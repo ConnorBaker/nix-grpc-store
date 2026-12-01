@@ -318,16 +318,25 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     phase = "restarts";
   };
 }
-// lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-  inherit k3s;
-  # contrib/build-client.sh's chains through this scheduler to a Tribuchet
-  # hub, in Tribuchet's package set, against this tree.
-  lease-queue = tribuchet.inputs.nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest (
-    import ../tests/lease-test.nix {
-      tribuchet = tribuchet.packages.x86_64-linux.default;
-      nixosModule = tribuchet.nixosModules.default;
-      slowBuild = "${tribuchet}/nix/tests/cancel.nix";
-      nixGrpcStore = ../.;
-    }
-  );
-}
+// lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") (
+  let
+    # contrib/build-client.sh's chains through this scheduler to a Tribuchet
+    # hub, in Tribuchet's package set, against this tree.
+    lease =
+      scenario:
+      tribuchet.inputs.nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest (
+        import ../tests/lease-test.nix {
+          tribuchet = tribuchet.packages.x86_64-linux.default;
+          nixosModule = tribuchet.nixosModules.default;
+          slowBuild = "${tribuchet}/nix/tests/cancel.nix";
+          nixGrpcStore = ../.;
+          inherit scenario;
+        }
+      );
+  in
+  {
+    inherit k3s;
+    lease = lease "chain";
+    lease-queue = lease "queue";
+  }
+)
