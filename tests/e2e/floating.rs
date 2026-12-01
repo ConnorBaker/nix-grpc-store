@@ -261,6 +261,13 @@ fn a_second_client_attaches_to_a_floating_build() {
     finish_slow("floating-attach-a", CLIENT_STORE, "attach", &out);
     finish_slow("floating-attach-b", other, "attach", &out);
     assert_eq!(events("built"), built + 1);
+    // Each client's store records the realisation of the one build.
+    for store in [CLIENT_STORE, other] {
+        let info = succeed(&[
+            "nix", "store", "build-trace", "info", "--store", store, "-f", EXPR, "slow", "--argstr", "tag", "attach",
+        ]);
+        assert_eq!(info.split_whitespace().last(), Some(out.as_str()), "{store}: {info}");
+    }
 }
 
 /// A second client attached to the build learns its floating output only
