@@ -480,9 +480,9 @@ void testMachinesStatedAnew()
     assert(out.size() == 5);
 }
 
-// A build that only machines taking no builds can run is unplaceable, as
-// with a worker that has no slots. Builds no machine can run stay placeable
-// and take the worker's slots alone.
+// A build that only machines taking no builds can run waits for them, as
+// the machines' own queue would keep it waiting: it stays placeable. Builds
+// no machine can run take the worker's slots alone.
 void testMachinesThatTakeNoBuilds()
 {
     Core shard;
@@ -493,7 +493,7 @@ void testMachinesThatTakeNoBuilds()
     wantAt(shard, "b2.drv", "x", {"bench"}, 2);
     shard.dispatch(out);
     assert(out.size() == 2 && shard.queued() == 1);
-    assert(!shard.placeable(*shard.findDrv("z.drv")));
+    assert(shard.placeable(*shard.findDrv("z.drv")));
     assert(shard.placeable(*shard.findDrv("b1.drv")));
     // One machine that takes builds is enough: y2 waits for its slot.
     wantAt(shard, "y1.drv", "y", {}, 3);
@@ -543,6 +543,23 @@ void testABuildBeyondTheSlotsEnds()
     wantAt(shard, "x2.drv", "x", {}, 2);
     shard.dispatch(out);
     assert(out.size() == 3);
+}
+
+// A builtin a Hello reports takes no machine slot once its Want says it is
+// a builtin: nix-daemon runs it itself.
+void testMachinesLeaveAReportedBuiltinOut()
+{
+    Core shard;
+    std::vector<Assign> out;
+    std::vector<Core::Superseded> sup;
+    shard.hello(
+        {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
+         .machines = {{.systems = {{"x", {}}}, .jobs = 1}}, .running = {{"f.drv", 7}}},
+        sup);
+    shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
+    wantAt(shard, "p.drv", "x", {}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p.drv");
 }
 
 // A build a Hello reports before anyone says its system is counted on the
@@ -619,19 +636,14 @@ void testMachinesOnAGiveBack()
     shard.giveBack(lease(shard, giver, "d1.drv"), GaveBack::drv);
     shard.dispatch(out);
     assert(out.size() == 2 && shard.queued() == 1);
-    // Its machines then take no builds: nobody else runs the drv, and it
-    // goes back on the giver, as next to a worker without slots.
+    // Its machines then take no builds: the drv still waits for them, as
+    // their own queue would keep it, and goes there once one has a slot.
     shard.setMachines(fwd, {{.systems = {{"x", {}}}, .jobs = 0}});
     shard.dispatch(out);
-    assert(out.size() == 3 && out[2].worker == giver);
-    // Likewise a drv with a feature that only its machines taking no builds offer.
-    shard.setMachines(fwd, {{.systems = {{"x", {}}}, .jobs = 1}, {.systems = {{"x", {"kvm"}}}, .jobs = 0}});
-    wantAt(shard, "k.drv", "x", {"kvm"}, 2);
+    assert(out.size() == 2 && shard.queued() == 1);
+    shard.setMachines(fwd, {{.systems = {{"x", {}}}, .jobs = 2}});
     shard.dispatch(out);
-    assert(out.size() == 4 && out[3].worker == giver);
-    shard.giveBack(lease(shard, giver, "k.drv"), GaveBack::drv);
-    shard.dispatch(out);
-    assert(out.size() == 5 && out[4].worker == giver);
+    assert(out.size() == 3 && out[2].worker == fwd);
 }
 
 // Workers that state no machines are placed as they were before another
@@ -1864,6 +1876,7 @@ try {
     testMachinesShrinkUnderTheirBuilds();
     testABuildBeyondTheSlotsEnds();
     testMachinesCountAReportedBuild();
+    testMachinesLeaveAReportedBuiltinOut();
     testMachinesLoseASupersededBuild();
     testMachinesBeatLocality();
     testMachinesOnAGiveBack();

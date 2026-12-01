@@ -769,7 +769,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
                          ? 0
                          : std::min(static_cast<double>(want.linger_s()) * msPerSecond, config.maxLingerMs),
          .runsElsewhere = !want.running_on().empty(),
-         .leaseId = want.lease_id()},
+         .leaseId = want.lease_id(),
+         .builtin = want.system() == "builtin"},
         nowMs());
     if (res.idleMs) {
         logLine(

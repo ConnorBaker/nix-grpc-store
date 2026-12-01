@@ -568,7 +568,7 @@ struct Entry
     std::vector<PathKey> inputs;       // for locality only
     std::string system;
     std::vector<std::string> features; // required
-    std::string featureKey;            // featureSetKey(features); fixed while queued
+    std::string featureKey;            // classKey(*this); fixed while queued
     std::vector<ClientId> followers;
     // Followers holding a lease on it (at most one each), and which.
     std::vector<std::pair<ClientId, std::string>> holders;
@@ -592,6 +592,8 @@ struct Entry
     // Clients whose build of it runs where another scheduler placed it
     // (Want.running_on). Not queued while every follower is one of them.
     std::vector<ClientId> elsewhere;
+    // Its system was "builtin": nix-daemon runs it itself, on no machine.
+    bool builtin = false;
 };
 
 // One machine a worker's nix-daemon hands builds on to (Hello.machines):
@@ -640,14 +642,6 @@ public:
     {
         auto const can = canBuild(key.first, features);
         return can.empty() || path(can).has_value();
-    }
-
-    // Whether a build of the class ever fits: not while every machine that
-    // builds it takes no builds.
-    [[nodiscard]] auto takes(const std::string & system, const std::vector<std::string> & features) const -> bool
-    {
-        auto const can = canBuild(system, features);
-        return can.empty() || std::ranges::any_of(can, [&](size_t mach) -> bool { return machines.at(mach).jobs > 0; });
     }
 
     void add(const Key & key, const std::vector<std::string> & features)
@@ -918,6 +912,7 @@ public:
         double lingerMs = 0;      // see Want.linger_s, capped by the caller
         bool runsElsewhere = false; // see Want.running_on
         std::string_view leaseId; // see Want.lease_id
+        bool builtin = false; // its system was builtin (Entry::builtin)
     };
 
     // Caller handled the cache-hit case already.
@@ -931,8 +926,9 @@ public:
                 .drvPath = std::string(info.drvPath),
                 .system = std::string(info.system),
                 .features = std::move(info.features),
-                .enqMs = nowMs};
-            slot->featureKey = featureSetKey(slot->features);
+                .enqMs = nowMs,
+                .builtin = info.builtin};
+            slot->featureKey = classKey(*slot);
             slot->inputs.reserve(info.inputs.size());
             for (auto const input : info.inputs) {
                 slot->inputs.emplace_back(input);
@@ -941,7 +937,8 @@ public:
             // Known only from a worker's Hello so far.
             slot->system = std::string(info.system);
             slot->features = std::move(info.features);
-            slot->featureKey = featureSetKey(slot->features);
+            slot->builtin = info.builtin;
+            slot->featureKey = classKey(*slot);
             if (slot->worker != noWorker) {
                 machinesAdd(workers.at(slot->worker), drv); // its class is known now
             }
@@ -1407,9 +1404,7 @@ public:
     // Some worker that takes work could ever run it.
     [[nodiscard]] auto placeable(const Entry & ent) const -> bool
     {
-        return std::ranges::any_of(workers, [&](const Worker & wkr) -> bool {
-            return wkr.serves() && offers(wkr, ent) && wkr.machines.takes(ent.system, ent.features);
-        });
+        return std::ranges::any_of(workers, [&](const Worker & wkr) -> bool { return wkr.serves() && offers(wkr, ent); });
     }
 
     // Features of the workers that take work and serve the system.
@@ -1493,6 +1488,15 @@ public:
             key += std::to_string(feat.size()) + ":" + feat;
         }
         return key;
+    }
+
+    // A build's class within its system: its feature set, and apart for a
+    // builtin, which no machine counts, so that a pass that finds the
+    // machines full for the one (Pass.stuck) still places the other. No
+    // featureSetKey starts with a letter.
+    [[nodiscard]] static auto classKey(const Entry & ent) -> std::string
+    {
+        return (ent.builtin ? "builtin" : "") + featureSetKey(ent.features);
     }
 
     [[nodiscard]] static auto featureKey(std::vector<std::string> feats) -> std::string
@@ -2072,11 +2076,12 @@ private:
         return iter == systems.end() ? 0 : iter->second.free.get(wid);
     }
 
-    // What a worker's machines count a drv as: nothing while its system is
-    // not known yet (reported by a Hello, wanted by nobody so far).
+    // What a worker's machines count a drv as: nothing for one nix-daemon
+    // runs itself (builtin), or one whose system is not known yet (reported
+    // by a Hello, wanted by nobody so far).
     [[nodiscard]] static auto machinesKey(const Entry & ent) -> std::optional<MachineSlots::Key>
     {
-        if (ent.system.empty()) {
+        if (ent.builtin || ent.system.empty()) {
             return std::nullopt;
         }
         return MachineSlots::Key{ent.system, ent.featureKey};
@@ -2198,7 +2203,7 @@ private:
         bool others = false;
         for (WorkerId wid = 0; wid < workers.size(); wid++) {
             const auto & wkr = workers.at(wid);
-            if (wid == latest || !wkr.takesWork() || !offers(wkr, ent) || !wkr.machines.takes(ent.system, ent.features)) {
+            if (wid == latest || !wkr.takesWork() || !offers(wkr, ent)) {
                 continue;
             }
             others = true;
