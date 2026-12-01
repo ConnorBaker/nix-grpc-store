@@ -82,6 +82,10 @@ void retriesEndWithinTheBudget()
     assert(attemptsMade(true, cut) == 5);
     // What the server answers counts as before, a failed publish too.
     assert(attemptsMade(true, unavailable("publish failed: niks3 push exited with 1")) == 2);
+    // Even when the cache client's message after it quotes a broken stream.
+    assert(attemptsMade(true, unavailable("node: publish failed: niks3 push: Stream removed")) == 2);
+    // A worker that leaves cuts the upload it took: the same as a broken stream.
+    assert(attemptsMade(true, unavailable("Cancelling all calls")) == 5);
     // A stream that broke before the server accepted is not retried.
     assert(attemptsMade(false, cut) == 1);
 }

@@ -78,6 +78,15 @@ inline auto streamBroken(const grpc::Status & status) -> bool
     return !credentialsFailed(status) && status.error_message().contains("Stream removed");
 }
 
+// A call the server had taken that broke or whose server left, as a worker
+// leaving cuts the uploads it still serves ("Cancelling all calls"), as
+// opposed to the server answering with an error. A failed publish is an
+// answer, whatever the cache client's message after it quotes.
+inline auto cutOff(const grpc::Status & status) -> bool
+{
+    return !status.error_message().contains("publish failed") && (streamBroken(status) || goneAway(status));
+}
+
 // The pauses of one retry loop, under a deadline.
 class Backoff
 {
@@ -115,12 +124,12 @@ struct RetryPolicy
     }
 };
 
-// Calls `attempt` again while it fails with goneAway(), or with a stream that
-// broke after the server accepted the call (`attempt` sets its argument
-// then), and returns the last status. `pause` waits before each retry. The
+// Calls `attempt` again while it fails with goneAway(), or is cut off after
+// the server accepted the call (`attempt` sets its argument then), and
+// returns the last status. `pause` waits before each retry. The
 // budget runs from the first failure, not the call's start, so a long upload
 // cut off late still gets all of it. The time of a later attempt that was
-// accepted and then broke does not count either. The pauses always count,
+// accepted and then cut off does not count either. The pauses always count,
 // so the retries end. `now` and `pause` are the caller's: tests have a clock.
 template<typename Budget, typename Attempt, typename Now, typename Pause>
 auto retryWithin(const Budget & budget, const Attempt & attempt, const Now & now, const Pause & pause)
@@ -131,7 +140,7 @@ auto retryWithin(const Budget & budget, const Attempt & attempt, const Now & now
         bool accepted = false;
         auto const began = now();
         auto const status = attempt(accepted);
-        bool const cut = accepted && streamBroken(status);
+        bool const cut = accepted && cutOff(status);
         if (!goneAway(status) && !cut) {
             return status;
         }
