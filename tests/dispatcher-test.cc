@@ -499,13 +499,16 @@ void aBuildOnlyAwayMachinesRunWaits()
     nix::remote::Machine away;
     away.mutable_systems()->emplace("x", nix::remote::MachineFeatures{});
     away.set_jobs(0);
-    *hel->mutable_machines()->add_machines() = away;
+    *hel->add_machines() = away;
     farm.disp.workerMsgs(worker.conn, msgs);
     farm.want("a.drv");
     assert(worker.expected.empty() && !farm.unplaceable);
 
     nix::remote::WorkerMsgs back;
-    auto * machine = back.add_msgs()->mutable_load()->mutable_machines()->add_machines();
+    // Machines travel with max_jobs (Load.machines).
+    auto * load = back.add_msgs()->mutable_load();
+    load->set_max_jobs(3);
+    auto * machine = load->add_machines();
     *machine = away;
     machine->set_jobs(1);
     farm.disp.workerMsgs(worker.conn, back);
@@ -525,7 +528,7 @@ void aBuiltinTakesNoMachineSlot()
     hel->set_addr("w:1");
     hel->add_systems("x");
     hel->set_max_jobs(3);
-    auto * machine = hel->mutable_machines()->add_machines();
+    auto * machine = hel->add_machines();
     machine->mutable_systems()->emplace("x", nix::remote::MachineFeatures{});
     machine->set_jobs(1);
     farm.disp.workerMsgs(worker.conn, msgs);

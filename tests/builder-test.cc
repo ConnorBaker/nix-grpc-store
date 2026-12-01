@@ -528,31 +528,7 @@ auto aChangeOfPublishingIsLogged() -> bool
 
 constexpr auto past = std::chrono::seconds(61); // Builder's expectTimeout is 60 s
 
-// A builder on a clock the test moves, and the Dones it sends.
-struct Quiet
-{
-    nixgrpc::Metrics metrics{""};
-    Clock::time_point now = Clock::now();
-    Builder builder{
-        {.advertise = "w:0",
-         .systems = {"x86_64-linux"},
-         .features = {},
-         .maxJobs = 2,
-         .now = [this] -> Clock::time_point { return now; }},
-        metrics};
-    std::vector<Done> dones;
-
-    Quiet()
-    {
-        builder.setSend([this](const nix::remote::WorkerMsg & msg) -> bool {
-            if (msg.has_done()) {
-                dones.push_back(msg.done());
-            }
-            return true;
-        });
-        builder.greet();
-    }
-};
+// Quiet: above (the probe tests'), the same builder and Dones in the batched form.
 
 // A client that reached the builder for a drv and went away without building
 // it (sent elsewhere, or to a successor that took the node over) left a
