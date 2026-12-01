@@ -53,6 +53,15 @@ What happens on a build:
 4. A second client that wants a derivation that is already building
    attaches to the running build.
 
+A builder that cannot get an input names it, and the client builds that
+input too before it asks for the build again. A builder with niks3 and
+`--niks3-cache-url` names an input only if the cache lost it: niks3 says
+it holds the input, but the bucket has no narinfo for it or its NAR
+answers 404. Any other failure to get an input, such as a cache that did
+not answer or an input niks3 does not list, sends the client to the
+scheduler again, up to its `reschedule-retries`, without a build of the
+input.
+
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
 picked for it. Everything else (uploads, queries, downloads) is spread
@@ -485,6 +494,11 @@ systemd stops the unit and the old one's builds go with it. `stop` and
 `restart` still drain first and take no builds meanwhile. So does the
 first reload after an upgrade from a daemon without takeovers: its main
 process offers none, so the reload sends it SIGTERM as it did before.
+
+**Upgrade the module or the chart.** Both pass the daemon
+`--niks3-cache-url` (from `niks3.cacheUrl`, the chart's `niks3.cacheURL`). A
+`nix-grpc-daemon` older than that flag exits on it, so deploy the
+package with the module or chart it came with, not behind it.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until
