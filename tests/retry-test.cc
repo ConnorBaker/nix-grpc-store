@@ -437,6 +437,8 @@ void tellsACutFromAnAnswer()
     assert(!nixgrpc::buildGoesOn(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
                                              "ipv4:127.0.0.1:50051: connection failure"), false));
     assert(!nixgrpc::buildGoesOn({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here"}, true));
+    // Whatever words gRPC puts together: a worker never reached holds nothing.
+    assert(!nixgrpc::buildGoesOn(unavailable("Stream removed (connection failure)"), false));
     // A worker that predates the mark, whose own upload's stream broke
     // (main.cc's "publish failed: ..."): its answer, not a cut.
     assert(!nixgrpc::buildGoesOn(unavailable("node: publish failed: niks3 push: Stream removed"), false));
