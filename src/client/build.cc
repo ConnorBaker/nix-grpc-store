@@ -159,9 +159,12 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
     // The upload goes to the assigned worker, which may leave under it as
     // under BuildDerivation: the same answers below. Its handlers do not
-    // mark their answers.
+    // mark their answers. x-nix-drv keeps the assignment there however long
+    // the upload takes.
+    auto uploadHeaders = headers;
+    uploadHeaders.emplace_back("x-nix-drv", request.drv_path());
     status = nixgrpc::uploadOrLeft<GrpcStatusError>(
-        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
+        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, uploadHeaders); });
     if (status.ok()) {
       status = tryBuildDerivation(request, headers, res, missing, bounce);
     } else {
@@ -412,10 +415,10 @@ struct GrpcStore::Run {
     auto const producer = producerOf(*work.job, path);
     if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>([&] -> void {
-        store.uploadDrvClosure(evalStore, {work.job->drvPath},
-                               store.routingFor(work.job->drv, work.where.addr, work.where.system));
-      });
+      auto headers = store.routingFor(work.job->drv, work.where.addr, work.where.system);
+      headers.emplace_back("x-nix-drv", std::string(work.job->drvPath.to_string()));
+      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+          [&] -> void { store.uploadDrvClosure(evalStore, {work.job->drvPath}, headers); });
       if (!status.ok()) {
         printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
                    GrpcStore::firstLine(status.error_message()));
