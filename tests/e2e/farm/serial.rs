@@ -1835,10 +1835,8 @@ fn an_upload_cut_off_again_and_again_while_it_imports_is_retried() {
 
 /// The same for a job nix's build hook (`--builders`) hands over: one
 /// derivation at a time, so no plan names the producers of its inputs. At
-/// the first miss the job's closure is uploaded again, as for a planned job
-/// without a producer. At the second the producer is found among the job's
-/// input derivations: the one that outputs the input, which sorts between two
-/// that do not. The job reads the input and exits 7, and its derivation sorts
+/// the first miss the producer is found among the job's input derivations:
+/// the one that outputs the input, which sorts between two that do not. The job reads the input and exits 7, and its derivation sorts
 /// after the producer's, which tells the result the hook gets from the
 /// producer's.
 #[test]
@@ -1939,8 +1937,8 @@ rec {{
     let out = built.combined();
     assert_ne!(built.code, 0, "{out}");
     assert!(
-        out.contains(&format!("worker lacks '{input}', uploading it again")),
-        "no upload followed the first miss of {input}: {out}"
+        !out.contains(&format!("worker lacks '{input}', uploading it again")),
+        "an upload, not the producer, followed the first miss of {input}: {out}"
     );
     assert!(
         out.contains(&format!("farm lacks '{input}', building '{producer}' too")),
@@ -1958,11 +1956,11 @@ rec {{
 
 /// A planned job misses the output of a job of its own run, whose NAR the
 /// bucket lost after it was built: no plan names a producer for that. The
-/// first miss uploads the closure again, the second finds the producer among
-/// the input derivations, where it is done already, and each later one gives
-/// the job back to the scheduler, until reschedule-retries ends it. `held`
-/// keeps the job back until the NAR is gone, and the pins send every
-/// placement of the job to worker2, which never had the input.
+/// first miss finds the producer among the input derivations, where it is
+/// done already; each later miss places the job again, until the client's
+/// reschedule-retries run out. `held` keeps the job back until the NAR is
+/// gone, and the pins send every placement of the job to worker2, which
+/// never had the input.
 #[test]
 fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     farm_ready();
@@ -2023,8 +2021,8 @@ fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     let out = built.combined();
     assert_ne!(built.code, 0, "{out}");
     assert!(
-        out.contains(&format!("worker lacks '{input}', uploading it again")),
-        "no upload followed the first miss of {input}: {out}"
+        !out.contains(&format!("worker lacks '{input}', uploading it again")),
+        "an upload, not the producer, followed the first miss of {input}: {out}"
     );
     let lookup = format!("farm lacks '{input}', building '");
     assert_eq!(
@@ -2034,9 +2032,12 @@ fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     );
     assert!(
         out.contains(&format!("input '{input}' is still missing on the farm, asking the scheduler again")),
-        "the third miss of {input} did not give the job back: {out}"
+        "the second miss of {input} did not give the job back: {out}"
     );
-    assert!(out.contains("gave up after"), "reschedule-retries did not end the job: {out}");
+    assert!(
+        out.contains("gave up after 9 reschedules"),
+        "the misses of {input} did not end in the client's reschedule-retries: {out}"
+    );
     // The lookup found the input's job done: no worker built it a second time.
     let builds: usize = WORKERS
         .into_iter()
