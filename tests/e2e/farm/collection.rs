@@ -23,7 +23,7 @@ fn an_input_the_cache_collected_and_got_again_with_other_bytes_reaches_its_user(
     // vip builds the input on worker1; w2 sends each user to worker2.
     let user = |salt: &str| {
         let job = format!(r#"(import {dep} {{ {args} salt = "{salt}"; }}).job"#);
-        run_t(
+        run(
             CLIENT,
             &[
                 "nix",
@@ -38,7 +38,6 @@ fn an_input_the_cache_collected_and_got_again_with_other_bytes_reaches_its_user(
                 "--expr",
                 &job,
             ],
-            300,
         )
     };
     let fetched = || gauge(WORKER2, r#"nix_grpc_build_inputs_total{state="fetched"}"#);
@@ -52,7 +51,7 @@ fn an_input_the_cache_collected_and_got_again_with_other_bytes_reaches_its_user(
     for &w in &held {
         succeed(w, &["systemctl", "restart", "nix-grpc-daemon.service"]);
     }
-    retry(60, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
     for w in held {
         succeed(w, &["nix-store", "--delete", &input]);
     }

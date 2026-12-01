@@ -142,7 +142,7 @@ fn a_derivations_output_map_needs_no_tunnel_unless_trusted() {
     let out = succeed(&["nix", "build", "--store", &admin, "--dry-run", "--json", &target]);
     assert!(out.contains(p), "{out}");
     let connect = "event=rpc method=Connect cn=oidc:mock:output-map-admin ";
-    wait_journal_above(MTLS, connect, 0, 20);
+    wait_journal_above(MTLS, connect, 0, &[MTLS]);
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
             .filter_map(|l| l.rsplit(' ').next().map(str::to_string))
             .collect()
     };
-    let out = run_t(&dry, 300).combined();
+    let out = run(&dry).combined();
     let listed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
     assert!(listed.len() == 8 && listed.is_sorted(), "{out}");
     assert_eq!(queries(), ["1"]);
@@ -517,7 +517,7 @@ fn sorting_paths_the_daemon_lacks_takes_one_path_info_query() {
         &cert_store("client"),
         listed[0].trim(),
     ]);
-    let out = run_t(&dry, 300).combined();
+    let out = run(&dry).combined();
     let mixed: Vec<&str> = out.lines().filter(|l| l.contains("-absent-")).collect();
     assert_eq!(mixed, listed, "{out}");
     assert_eq!(queries(), ["2"]);

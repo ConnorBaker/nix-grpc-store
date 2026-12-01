@@ -18,7 +18,7 @@ fn build_ca(attr: &str, tag: &str) -> Out {
         "{}&system={sys}&restart-grace=5 {sys} - 4 1 ca-derivations",
         envoy()
     );
-    run_t(
+    run(
         CLIENT,
         &[
             "env",
@@ -41,7 +41,6 @@ fn build_ca(attr: &str, tag: &str) -> Out {
             "tag",
             tag,
         ],
-        300,
     )
 }
 
@@ -83,7 +82,7 @@ fn a_floating_derivation_on_another_is_resolved_by_the_client() {
     farm_ready();
     // The farm's own planner needs output paths before the build.
     write_file(CLIENT, EXPR, include_str!("../ca.nix"));
-    let planned = run_t(
+    let planned = run(
         CLIENT,
         &[
             "env",
@@ -101,7 +100,6 @@ fn a_floating_derivation_on_another_is_resolved_by_the_client() {
             "tag",
             "planned",
         ],
-        300,
     );
     assert_ne!(planned.code, 0, "{}", planned.combined());
     assert!(

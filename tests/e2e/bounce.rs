@@ -66,17 +66,12 @@ fn try_release(tag: &str) -> bool {
     let script = r#"p=$(pgrep -f "^sh -c mkfifo release; echo HELD-STARTED-$1 ") && python3 -c '
 import os, sys
 os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"\n")' "/proc/$p/cwd/release""#;
-    run_t(&["sh", "-c", script, "sh", tag], 30).code == 0
+    run(&["sh", "-c", script, "sh", tag]).code == 0
 }
 
 /// The held build of `tag` runs (try_release's pattern).
 fn held_started(tag: &str) -> bool {
-    run_t(
-        &["pgrep", "-f", &format!("^sh -c mkfifo release; echo HELD-STARTED-{tag} ")],
-        30,
-    )
-    .code
-        == 0
+    run(&["pgrep", "-f", &format!("^sh -c mkfifo release; echo HELD-STARTED-{tag} ")]).code == 0
 }
 
 #[test]
@@ -86,13 +81,10 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
     let store = format!("{STORE}{STORE_ARGS}");
     // The input, built through the node first: valid there, so the client
     // plans no job for it; published to the node's niks3.
-    let built = run_t(
-        &[
-            "nix", "build", "--no-link", "--print-out-paths", "--store", &store, "--eval-store", "local",
-            "-f", &expr, "input", "--argstr", "tag", tag,
-        ],
-        300,
-    );
+    let built = run(&[
+        "nix", "build", "--no-link", "--print-out-paths", "--store", &store, "--eval-store", "local",
+        "-f", &expr, "input", "--argstr", "tag", tag,
+    ]);
     assert_eq!(built.code, 0, "the input failed: {}", built.combined());
     let input = built.stdout.trim().to_string();
     let user = instantiate("user", tag);
@@ -104,14 +96,14 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
         "sh", "nix", "build", "-L", "--keep-going", "--no-link", "--print-out-paths", "--store",
         &store, "--eval-store", "local", "-f", &expr, "top", "wanted", "--argstr", "tag", tag,
     ]);
-    retry(120, "the held build started", || held_started(tag));
+    retry(&[(MACHINE, tag)], "the held build started", || held_started(tag));
     // Lost on the node, with no substituter, and held by niks3, so not lost
     // there: the worker gives the user back without naming the input
     // (gatherInputs), so its client bounces it. The sessions of the input's
     // build and of the client's plan still hold it: deleted regardless.
     succeed(&["nix-store", "--delete", "--ignore-liveness", &input]);
     fail(&["nix-store", "--check-validity", &input]);
-    retry(60, "the held build released", || try_release(tag));
+    retry(&[(MACHINE, tag)], "the held build released", || try_release(tag));
 
     let mut polls = 0;
     while !ended(tag) {

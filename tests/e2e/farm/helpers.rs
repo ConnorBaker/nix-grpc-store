@@ -243,10 +243,9 @@ pub fn restart_daemon(w: Node) {
             "-c",
             "systemctl is-active nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
         ],
-        60,
     );
     wait_members(&system(), &WORKERS);
-    retry(90, "scheduler settled", settled);
+    retry(&[], "scheduler settled", settled);
 }
 
 pub fn building() -> Vec<Node> {
@@ -403,8 +402,8 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$2")" = 404"#,
 
 /// `nix build` of DEP's `job` for `tag` through `store`, its input needing
 /// vip and the job `job_features`.
-pub fn build_dep_job(store: &str, tag: &str, job_features: &str, secs: u64) -> Out {
-    run_t(
+pub fn build_dep_job(store: &str, tag: &str, job_features: &str) -> Out {
+    run(
         CLIENT,
         &[
             "nix",
@@ -429,7 +428,6 @@ pub fn build_dep_job(store: &str, tag: &str, job_features: &str, secs: u64) -> O
             "jobFeatures",
             job_features,
         ],
-        secs,
     )
 }
 
@@ -455,7 +453,7 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$nar")" = 404"#,
 /// Runs niks3's own garbage collection: every closure no pin holds goes,
 /// with its narinfo and NAR, before it returns.
 pub fn collect_cache() {
-    let o = run_t(LB, &["sh", "-c", &env("NGS_NIKS3_GC")], 300);
+    let o = run(LB, &["sh", "-c", &env("NGS_NIKS3_GC")]);
     assert_eq!(o.code, 0, "niks3 gc failed: {}", o.combined());
 }
 

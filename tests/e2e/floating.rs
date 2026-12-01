@@ -5,7 +5,7 @@
 //! and a build trace the GC left behind meets a rebuild.
 
 use crate::fixtures::*;
-use crate::harness::{MACHINE, journal, unit_result};
+use crate::harness::{MACHINE, journal, retry, unit_result};
 
 const EXPR: &str = "/tmp/floating.nix";
 /// The client's own store, so that only the builder's /nix/store has what
@@ -69,28 +69,19 @@ fn spawn(unit: &str, store: &str, tag: &str) {
 /// Starts `tag`'s slow build into `store` as `unit` and waits until it runs.
 fn spawn_slow(unit: &str, store: &str, tag: &str) {
     spawn(unit, store, tag);
-    wait_until_succeeds(&["pgrep", "-f", &slow(tag)], 120);
+    retry(&[(MACHINE, unit)], "the slow build runs", || {
+        run(&["pgrep", "-f", &slow(tag)]).code == 0
+    });
 }
 
 /// Lets `tag`'s slow build, built again unless the client gave up or got
 /// it already, end, and checks that `unit`'s client got `out` into `store`.
 fn finish_slow(unit: &str, store: &str, tag: &str, out: &str) {
-    wait_until_succeeds(
-        &[
-            "sh",
-            "-c",
-            r#"pgrep -f "$1" || ! systemctl is-active -q "$2""#,
-            "sh",
-            &slow(tag),
-            unit,
-        ],
-        120,
-    );
-    run_t(&["pkill", "-f", &slow(tag)], 60);
-    wait_until_succeeds(
-        &["sh", "-c", r#"! systemctl is-active -q "$1""#, "sh", unit],
-        120,
-    );
+    retry(&[], &format!("{tag} runs, or {unit} ended"), || {
+        run(&["pgrep", "-f", &slow(tag)]).code == 0 || ended(unit)
+    });
+    run(&["pkill", "-f", &slow(tag)]);
+    retry(&[], &format!("{unit} ended"), || ended(unit));
     assert_eq!(
         unit_result(MACHINE, unit),
         "success",
@@ -180,14 +171,14 @@ impl Stopped {
             "sh",
         ];
         argv.extend(self.0.iter().map(String::as_str));
-        wait_until_succeeds(&argv, 120);
+        wait_until_succeeds(&argv);
     }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
         for pid in &self.0 {
-            run_t(&["kill", "-CONT", pid], 60);
+            run(&["kill", "-CONT", pid]);
         }
     }
 }
@@ -243,7 +234,7 @@ fn a_floating_output_is_rooted_until_it_is_held() {
         let stopped = Stopped::new(connections("gap", "-floating-slow-gap.drv"));
         succeed(&["pkill", "-f", &slow("gap")]);
         stopped.wait_request();
-        let gc = run_t(&["nix", "store", "delete", &out], 60);
+        let gc = run(&["nix", "store", "delete", &out]);
         assert_ne!(gc.code, 0, "the GC took {out}: {}", gc.combined());
         assert!(gc.combined().contains("still alive"), "{}", gc.combined());
     }
@@ -261,7 +252,7 @@ fn a_second_client_attaches_to_a_floating_build() {
     let attached = events("attached");
     spawn_slow("floating-attach-a", CLIENT_STORE, "attach");
     spawn("floating-attach-b", other, "attach");
-    crate::harness::retry(60, "the second client attached", || {
+    retry(&[(MACHINE, "floating-attach-b")], "the second client attached", || {
         events("attached") > attached
     });
     // Both clients have their input by now: what is built from here on is
@@ -286,7 +277,7 @@ fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_agai
     let attached = events("attached");
     spawn_slow("floating-share-a", CLIENT_STORE, "share");
     spawn("floating-share-b", other, "share");
-    crate::harness::retry(60, "the second client attached", || {
+    retry(&[(MACHINE, "floating-share-b")], "the second client attached", || {
         events("attached") > attached
     });
     // Each session's connection, the owner's opened first.
@@ -296,13 +287,10 @@ fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_agai
         let stopped = Stopped::new(vec![sessions[1].clone()]);
         succeed(&["pkill", "-f", &slow("share")]);
         stopped.wait_request();
-        wait_until_succeeds(
-            &["sh", "-c", "! systemctl is-active -q floating-share-a"],
-            120,
-        );
+        retry(&[], "floating-share-a ended", || ended("floating-share-a"));
         assert_eq!(unit_result(MACHINE, "floating-share-a"), "success");
         succeed(&["kill", "-KILL", &sessions[0]]);
-        wait_until_succeeds(&["nix", "store", "delete", &out], 120);
+        wait_until_succeeds(&["nix", "store", "delete", &out]);
     }
     finish_slow("floating-share-b", other, "share", &out);
     assert_journal(
@@ -330,8 +318,8 @@ fn rebuild_replaces_stale_trace() -> bool {
         "probe",
     ];
     let first = succeed(&argv);
-    wait_until_succeeds(&["nix", "store", "delete", first.trim()], 120);
-    let again = run_t(&argv, 300);
+    wait_until_succeeds(&["nix", "store", "delete", first.trim()]);
+    let again = run(&argv);
     if again.code == 0 {
         assert_ne!(again.stdout.trim(), first.trim(), "{}", again.combined());
         return true;
@@ -363,7 +351,7 @@ fn a_rebuild_over_a_stale_build_trace() {
     for pid in connections("stale", "-floating-nondet-stale.drv") {
         succeed(&["kill", "-KILL", &pid]);
     }
-    wait_until_succeeds(&["nix", "store", "delete", first.trim()], 120);
+    wait_until_succeeds(&["nix", "store", "delete", first.trim()]);
     let before = given_back();
     // With one builder, a refused build is given up after asking once more.
     let again = build_argv(
@@ -372,7 +360,7 @@ fn a_rebuild_over_a_stale_build_trace() {
         "stale",
         "&reschedule-retries=0",
     );
-    let o = run_t(&strs(&again), 300);
+    let o = run(&strs(&again));
     if replaces {
         assert_eq!(o.code, 0, "{}", o.combined());
         assert_ne!(o.stdout.trim(), first.trim(), "{}", o.combined());
@@ -433,7 +421,7 @@ fn a_failed_build_that_prints_what_a_stale_build_trace_says_is_not_given_back() 
         "liar",
         "&reschedule-retries=0",
     );
-    let o = run_t(&strs(&argv), 300);
+    let o = run(&strs(&argv));
     assert_ne!(o.code, 0, "{}", o.combined());
     assert!(
         !o.combined().contains("names an output it no longer has"),

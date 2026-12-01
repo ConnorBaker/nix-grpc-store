@@ -1,15 +1,12 @@
 //! tests/handover.nix: a node that is its own scheduler's only builder,
 //! reloaded while a build runs into other configurations (its
-//! specialisations). Every wait has a deadline: `retry`, `run_t`,
-//! `wait_journal_above`, and the 300 s of `succeed`.
+//! specialisations).
 use crate::fixtures::*;
 use crate::harness::{MACHINE, env, journal_count, metrics, query, retry, unit_result};
 
 const UNIT: &str = "nix-grpc-daemon.service";
 const CGROUP_PROCS: &str = "/sys/fs/cgroup/system.slice/nix-grpc-daemon.service/cgroup.procs";
 const METRICS_PORT: u16 = 9464;
-// For one step of the test to follow another.
-const STEP_SECS: u64 = 120;
 
 fn main_pid() -> String {
     query(MACHINE, &["systemctl", "show", "-P", "MainPID", UNIT])
@@ -24,7 +21,7 @@ fn exe(pid: &str) -> String {
 }
 
 fn alive(pid: &str) -> bool {
-    run_t(&["test", "-d", &format!("/proc/{pid}")], STEP_SECS).code == 0
+    run(&["test", "-d", &format!("/proc/{pid}")]).code == 0
 }
 
 // The processes of the unit, main and others.
@@ -88,7 +85,7 @@ fn start_build(tag: &str) {
     ];
     argv.extend(build_argv(&store, &slow, tag, true));
     succeed(&argv);
-    retry(STEP_SECS, "the build started", || starts(tag) > 0);
+    retry(&[(MACHINE, tag)], "the build started", || starts(tag) > 0);
 }
 
 // Lets the running build of `tag` end: its builder reads a line from the
@@ -100,15 +97,15 @@ fn release(tag: &str) {
     let script = r#"p=$(pgrep -f "^sh -c mkfifo release; echo SLOW-STARTED-$1 ") && python3 -c '
 import os, sys
 os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"\n")' "/proc/$p/cwd/release""#;
-    retry(STEP_SECS, &format!("{tag} released"), || {
-        run_t(&["sh", "-c", script, "sh", tag], STEP_SECS).code == 0
+    retry(&[(MACHINE, tag)], &format!("{tag} released"), || {
+        run(&["sh", "-c", script, "sh", tag]).code == 0
     });
 }
 
 // Waits for the build in unit `tag` and checks that it ran once, succeeded
 // and left a valid output.
 fn finished_once(tag: &str) {
-    retry(STEP_SECS, &format!("{tag} ended"), || {
+    retry(&[], &format!("{tag} ended"), || {
         assert_eq!(starts(tag), 1, "build {tag} was started again");
         !matches!(unit_state(tag).as_str(), "active" | "activating")
     });
@@ -130,7 +127,7 @@ fn finished_once(tag: &str) {
 fn quick_build(tag: &str) -> String {
     let slow = env("NGS_SLOW_EXPR");
     let store = store();
-    let out = run_t(&build_argv(&store, &slow, tag, false), STEP_SECS);
+    let out = run(&build_argv(&store, &slow, tag, false));
     assert_eq!(out.code, 0, "build {tag} failed:\n{}", out.combined());
     out.stdout.trim().to_string()
 }
@@ -161,7 +158,7 @@ fn switch_to(config: &str) -> crate::harness::Out {
         "{}/{config}/bin/switch-to-configuration",
         env("NGS_BASE_SYSTEM")
     );
-    run_t(&[&bin, "test"], STEP_SECS)
+    run(&[&bin, "test"])
 }
 
 // The upgrade: a switch to a configuration with another daemon package
@@ -172,7 +169,7 @@ fn hand_over_to(config: &str) -> (String, String) {
     let handed = journal_count(MACHINE, UNIT, "event=handed_over pid=");
     let out = switch_to(config);
     assert_eq!(out.code, 0, "{}", out.combined());
-    wait_journal_above(UNIT, "event=handed_over pid=", handed, STEP_SECS);
+    wait_journal_above(UNIT, "event=handed_over pid=", handed, &[UNIT]);
     let new = main_pid();
     assert_ne!(new, old, "no new main process after the reload");
     (old, new)
@@ -210,7 +207,7 @@ fn logged(pid: &str, event: &str) -> bool {
 // nothing answers there.
 fn sched_clients() -> f64 {
     let url = format!("http://127.0.0.1:{METRICS_PORT}/metrics");
-    let out = run_t(&["curl", "-sf", &url], STEP_SECS);
+    let out = run(&["curl", "-sf", &url]);
     let count = out
         .stdout
         .lines()
@@ -236,7 +233,7 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     // them, and a restart of the unit would bring another main process.
     let pinged = watchdog_ping();
     retry(
-        STEP_SECS,
+        &[(MACHINE, UNIT)],
         "the unit's main process pinged the watchdog",
         || watchdog_ping() > pinged,
     );
@@ -245,7 +242,7 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     // The old scheduler sent its clients over: the new one, which serves
     // the metrics on the port the old one had, has both.
     retry(
-        STEP_SECS,
+        &[(MACHINE, "long"), (MACHINE, "fill")],
         "the clients of the running builds came to the new scheduler",
         || sched_clients() >= 2.0,
     );
@@ -274,13 +271,13 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     }
 
     // The old process goes once its build is over, and the new one sees it go.
-    retry(STEP_SECS, "the old generation exited", || !alive(&old));
+    retry(&[], "the old generation exited", || !alive(&old));
     assert_journal(UNIT, "event=handed_over_exit");
     wait_journal_above(
         UNIT,
         &format!("event=predecessor_exited pid={old}"),
         0,
-        STEP_SECS,
+        &[UNIT],
     );
     assert_eq!(main_pid(), new);
     assert_eq!(unit_state(UNIT), "active");
@@ -300,20 +297,20 @@ fn a_stop_after_a_handover_waits_for_the_old_generation() {
     let (old, new) = hand_over_to(".");
     succeed(&["kill", "-TERM", &new]);
     retry(
-        STEP_SECS,
+        &[(MACHINE, UNIT)],
         "the new generation drains",
         || logged(&new, "event=draining"),
     );
     release("stop-long");
     finished_once("stop-long");
-    retry(STEP_SECS, "the old generation exited", || !alive(&old));
+    retry(&[], "the old generation exited", || !alive(&old));
     wait_journal_above(
         UNIT,
         &format!("event=predecessor_exited pid={old}"),
         0,
-        STEP_SECS,
+        &[UNIT],
     );
-    retry(STEP_SECS, "the stopped generation exited", || !alive(&new));
+    retry(&[], "the stopped generation exited", || !alive(&new));
 }
 
 // A main process from before takeovers offers none: the reload's command
@@ -330,7 +327,7 @@ fn a_main_process_without_an_offer_is_told_to_drain() {
     // The daemon's executable, from the unit once a build has started it.
     quick_build("no-offer-warm");
     let daemon = exe(&main_pid());
-    let out = run_t(&[&daemon, "--take-over", &pid], STEP_SECS);
+    let out = run(&[&daemon, "--take-over", &pid]);
     assert_eq!(
         out.code,
         0,
@@ -344,7 +341,7 @@ fn a_main_process_without_an_offer_is_told_to_drain() {
         out.combined()
     );
     retry(
-        STEP_SECS,
+        &[],
         "the process without an offer was told to drain",
         || !alive(&pid),
     );
@@ -364,7 +361,7 @@ fn a_takeover_that_fails_leaves_the_old_generation_serving() {
         out.code, 0,
         "the reload into a daemon that cannot start succeeded"
     );
-    wait_journal_above(UNIT, "event=takeover_failed", failed, STEP_SECS);
+    wait_journal_above(UNIT, "event=takeover_failed", failed, &[UNIT]);
     assert_eq!(main_pid(), old);
     quick_build("broken-after");
     assert!(!metrics(MACHINE, METRICS_PORT).is_empty());
@@ -386,25 +383,21 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
     let timed_out = query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"])
         .contains("Reload operation timed out");
     let others: Vec<String> = unit_pids().into_iter().filter(|p| *p != old).collect();
-    // Counted, so that the old process goes on before the test fails.
     let mut left = others.clone();
-    for _ in 0..STEP_SECS * 2 {
+    retry(&[], "the successors exited", || {
         left.retain(|p| alive(p));
-        if left.is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+        left.is_empty()
+    });
     // It may be gone: the unit's watchdog ends a main process stopped for
     // longer than its limit, as when the successor outlives the reload.
-    let _ = run_t(&["kill", "-CONT", &old], STEP_SECS);
+    let _ = run(&["kill", "-CONT", &old]);
     assert_ne!(out.code, 0, "the reload succeeded:\n{}", out.combined());
     assert!(timed_out, "systemd did not time the reload out");
     assert!(
         left.is_empty(),
         "the successor outlived the reload: {left:?} of {others:?}"
     );
-    wait_journal_above(UNIT, "systemd gave up on the reload", gave_up, STEP_SECS);
+    wait_journal_above(UNIT, "systemd gave up on the reload", gave_up, &[UNIT]);
     // Not after its own wait for the sockets (30 s), which systemd's 5 s
     // came well before.
     assert_eq!(
@@ -465,7 +458,7 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     quick_build("chain-second");
     let (_, third) = hand_over_to(other());
     quick_build("chain-third");
-    retry(STEP_SECS, "the second generation exited", || !alive(&second));
+    retry(&[], "the second generation exited", || !alive(&second));
     assert_eq!(
         unit_state("chain"),
         "active",
@@ -474,10 +467,10 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     assert!(alive(&first), "the first generation left early");
     release("chain");
     finished_once("chain");
-    retry(STEP_SECS, "the first generation exited", || !alive(&first));
+    retry(&[], "the first generation exited", || !alive(&first));
     assert_eq!(main_pid(), third);
     retry(
-        STEP_SECS,
+        &[(MACHINE, UNIT)],
         "the main process saw the first generation exit",
         || logged(&third, &format!("event=predecessor_exited pid={first}")),
     );
@@ -500,16 +493,16 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     let (first, second) = hand_over_to(other());
     let (_, third) = hand_over_to(other());
     // A generation that waits for its predecessor would not go by itself.
-    let _ = run_t(&["kill", "-KILL", &second], STEP_SECS);
-    retry(STEP_SECS, "the second generation gone", || !alive(&second));
+    let _ = run(&["kill", "-KILL", &second]);
+    retry(&[], "the second generation gone", || !alive(&second));
     retry(
-        STEP_SECS,
+        &[(MACHINE, UNIT)],
         "the main process saw the second generation go",
         || logged(&third, &format!("event=predecessor_exited pid={second}")),
     );
     let kills = journal_count(MACHINE, UNIT, "SIGKILL");
     succeed(&["systemctl", "stop", "--no-block", UNIT]);
-    retry(STEP_SECS, "the main process drains", || {
+    retry(&[(MACHINE, UNIT)], "the main process drains", || {
         logged(&third, "event=draining")
     });
     for _ in 0..STOP_HOLD_STEPS {
@@ -524,7 +517,7 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     }
     release("oldest");
     finished_once("oldest");
-    retry(STEP_SECS, "the stopped daemon ended", || {
+    retry(&[], "the stopped daemon ended", || {
         !matches!(unit_state(UNIT).as_str(), "active" | "deactivating")
     });
     assert_eq!(
@@ -537,12 +530,9 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     quick_build("after-oldest");
 }
 
-// tests/handover.nix's short-sessions: --session-ttl.
-const SESSION_TTL: u64 = 60;
-
 // A generation that handed over and still builds lets its sessions go as one
-// that serves does, SESSION_TTL after their last call, though it lives on
-// for its build. It ends on the configuration the tests after it start from.
+// that serves does, --session-ttl (tests/handover.nix's short-sessions) after
+// their last call, though it lives on for its build. It ends on the configuration the tests after it start from.
 #[test]
 fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     quick_build("warm-sessions");
@@ -555,12 +545,12 @@ fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     start_build("sessions-long");
     let (old, _) = hand_over_to(".");
     // The session's last call was quick_build's.
-    retry(2 * SESSION_TTL, "the old generation's session ended", || {
+    retry(&[], "the old generation's session ended", || {
         holders(&held).is_empty()
     });
     assert!(alive(&old), "the old generation exited, so this proves nothing");
     assert_eq!(unit_state("sessions-long"), "active");
     release("sessions-long");
     finished_once("sessions-long");
-    retry(STEP_SECS, "the old generation exited", || !alive(&old));
+    retry(&[], "the old generation exited", || !alive(&old));
 }

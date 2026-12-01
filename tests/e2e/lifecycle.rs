@@ -159,11 +159,13 @@ in rec {
     build.push("consumer");
     succeed(&build);
     // The plan left the input out as present, and its consumer waits.
-    wait_until_succeeds(&["pgrep", "-f", GATE], 60);
+    retry(&[(MACHINE, "held")], "the gate builds", || {
+        run(&["pgrep", "-f", GATE]).code == 0
+    });
     fail(&["nix-store", "--delete", input.trim()]);
 
-    run_t(&["pkill", "-f", GATE], 60);
-    wait_until_succeeds(&["sh", "-c", "! systemctl is-active held"], 60);
+    run(&["pkill", "-f", GATE]);
+    retry(&[], "held ended", || ended("held"));
     assert_eq!(
         unit_result(MACHINE, "held.service"),
         "success",
@@ -184,7 +186,7 @@ fn an_input_deleted_after_the_plan_is_built_again() {
     let gate = ["pgrep", "-f", "read -t [9]0 x"];
     let built = std::thread::scope(|s| {
         let client = s.spawn(|| {
-            run_t(
+            run(
                 &[
                     "nix",
                     "build",
@@ -198,19 +200,18 @@ fn an_input_deleted_after_the_plan_is_built_again() {
                     "/etc/gc.nix",
                     "consumer",
                 ],
-                240,
             )
         });
         // The consumer waits for the gate: the client has planned, with the
         // input present.
-        retry(60, "the gate builds", || {
-            client.is_finished() || run_t(&gate, 60).code == 0
+        retry(&[], "the gate builds", || {
+            client.is_finished() || run(&gate).code == 0
         });
         // The session that planned holds the input on a nix-daemon
         // connection of its own; that connection ends first, as at the
         // session's expiry.
-        retry(30, "the input is deleted", || {
-            run_t(
+        retry(&[], "the input is deleted", || {
+            run(
                 &[
                     "sh",
                     "-c",
@@ -219,11 +220,10 @@ fn an_input_deleted_after_the_plan_is_built_again() {
                     "sh",
                     &input,
                 ],
-                60,
             );
-            run_t(&["nix-store", "--delete", &input], 60).code == 0
+            run(&["nix-store", "--delete", &input]).code == 0
         });
-        run_t(&["pkill", "-f", "read -t [9]0 x"], 60);
+        run(&["pkill", "-f", "read -t [9]0 x"]);
         client.join().expect("the client")
     });
     let log = built.stderr;
@@ -295,7 +295,7 @@ fn paths_named_in_query_path_infos_are_counted() {
     assert_eq!(paths.len(), 3);
     // An earlier test killed nix-daemon: let the daemon replace its lost
     // connection first, so that no request of the copy is repeated.
-    wait_until_succeeds(&["nix", "path-info", "--store", &store, paths[0]], 30);
+    wait_until_succeeds(&["nix", "path-info", "--store", &store, paths[0]]);
     let mut copy = vec![
         "nix",
         "copy",
@@ -387,7 +387,7 @@ fn sighup_rereads_nothing_with_max_jobs_or_without_a_builder() {
 #[test]
 fn a_worker_marks_its_build_answers() {
     let proto = env("NGS_PROTO");
-    let out = run_t(
+    let out = run(
         &[
             "grpcurl",
             "-plaintext",
@@ -401,7 +401,6 @@ fn a_worker_marks_its_build_answers() {
             "127.0.0.1:50051",
             "nix.remote.NixRemote/BuildDerivation",
         ],
-        60,
     );
     let text = out.combined();
     assert!(
