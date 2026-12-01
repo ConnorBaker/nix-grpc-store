@@ -399,6 +399,30 @@ void aBuilderThatGreetsWhileDrainingSaysItCannotPublish()
     farm.disp.workerGone(session.conn);
 }
 
+// A builder whose publishes fail stays failing when it tells its capacity or
+// its machines: the scheduler takes publish_failing from those Loads too.
+void aCapacityLoadKeepsAFailingBuilderFailing()
+{
+    Farm farm;
+    Session session;
+    nixgrpc::Builder builder({.advertise = "w:1", .systems = {"x"}, .features = {}, .maxJobs = 1}, farm.metrics);
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        nix::remote::WorkerMsgs msgs;
+        *msgs.add_msgs() = msg;
+        farm.disp.workerMsgs(session.conn, msgs);
+        return true;
+    });
+    auto const left = [&] -> bool { return farm.disp.membership()->at("x").front().draining; };
+    builder.published(false);
+    builder.greet();
+    assert(left());
+    builder.setMaxJobs(2);
+    assert(left());
+    builder.setMachines({{.systems = {{"x", {}}}, .jobs = 1}});
+    assert(left());
+    farm.disp.workerGone(session.conn);
+}
+
 // One worker gives a build back while the other is busy. True if the build
 // goes back to the giver.
 auto backOnGiverWhileOtherBusy(nix::remote::Done::Reason reason) -> bool
@@ -504,6 +528,7 @@ try {
     aLoadSaysPublishFailingInFieldTwo();
     aBuilderThatCannotPublishIsKeptOutOfTheWay();
     aBuilderThatGreetsWhileDrainingSaysItCannotPublish();
+    aCapacityLoadKeepsAFailingBuilderFailing();
     aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther();
     aBuildGivenBackForAMissingInputDoesNotWaitForABusyWorker();
     loopbackWorkerMayAnswerACommand();
