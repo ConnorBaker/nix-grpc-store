@@ -19,6 +19,8 @@
 #include <variant>
 #include <vector>
 
+#include <google/protobuf/unknown_field_set.h>
+
 #include "builder.hh"
 #include "dispatcher.hh"
 #include "executor.hh"
@@ -60,13 +62,23 @@ struct Farm
         disp.workerMsgs(session, msgs);
     }
 
-    void want(const std::string & drv, uint64_t refused = 0)
+    // `older`: as a client that names the refused assignment in field 8,
+    // read from the wire as the scheduler's stream reads it.
+    void want(const std::string & drv, uint64_t refused = 0, bool older = false)
     {
         nix::remote::ClientMsgs msgs;
         auto * wnt = msgs.add_msgs()->mutable_want();
         wnt->set_drv_path(drv);
         wnt->set_system("x");
-        wnt->set_refused(refused);
+        if (older) {
+            constexpr int olderRefusedField = 8;
+            nix::remote::Want sent = *wnt;
+            sent.mutable_unknown_fields()->AddVarint(olderRefusedField, refused);
+            bool const parsed = wnt->ParseFromString(sent.SerializeAsString());
+            assert(parsed);
+        } else {
+            wnt->set_refused(refused);
+        }
         disp.clientMsgs(client, msgs);
     }
 
@@ -561,8 +573,9 @@ void aBuildGivenBackForAFailureOfItsWorkerWaitsForTheOther()
     assert(!backOnGiverWhileOtherBusy(nix::remote::Done::TRANSIENT_FAILURE));
 }
 
-// A client that cannot reach the worker it was sent to is sent to another.
-void aClientThatCannotReachItsWorkerIsSentElsewhere()
+// A client that cannot reach the worker it was sent to is sent to another,
+// also one that says so the older way.
+void aClientThatCannotReachItsWorkerIsSentElsewhere(bool older)
 {
     Farm farm;
     Session unreachable;
@@ -573,7 +586,7 @@ void aClientThatCannotReachItsWorkerIsSentElsewhere()
     farm.want("a.drv");
     assert(farm.sentTo == std::vector<std::string>{"w:1"});
 
-    farm.want("a.drv", unreachable.lastAssignId);
+    farm.want("a.drv", unreachable.lastAssignId, older);
     assert((farm.sentTo == std::vector<std::string>{"w:1", "w:2"}));
     assert(unreachable.revoked == std::vector<std::string>{"a.drv"});
     assert(other.expected == std::vector<std::string>{"a.drv"});
@@ -1426,7 +1439,8 @@ try {
     aClientAfterTheKeptTimeIsToldUnplaceable();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
-    aClientThatCannotReachItsWorkerIsSentElsewhere();
+    aClientThatCannotReachItsWorkerIsSentElsewhere(false);
+    aClientThatCannotReachItsWorkerIsSentElsewhere(true);
     aBounceOffTheOnlyWorkerLeavesNoSlotTaken();
     aWorkerThatRestedGetsItsDerivationBack();
     aLoadWithMaxJobsChangesTheSlots();
