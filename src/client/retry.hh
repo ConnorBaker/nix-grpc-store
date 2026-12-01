@@ -80,11 +80,13 @@ inline auto streamBroken(const grpc::Status & status) -> bool
 
 // A call the server had taken that broke or whose server left, as a worker
 // leaving cuts the uploads it still serves ("Cancelling all calls"), as
-// opposed to the server answering with an error. A failed publish is an
-// answer, whatever the cache client's message after it quotes.
+// opposed to the server answering with an error. A failed publish, or a
+// worker out of space, is an answer, whatever the cache client's message
+// after it quotes.
 inline auto cutOff(const grpc::Status & status) -> bool
 {
-    return !status.error_message().contains("publish failed") && (streamBroken(status) || goneAway(status));
+    auto const & msg = status.error_message();
+    return !msg.contains("publish failed") && !msg.contains("out of space: ") && (streamBroken(status) || goneAway(status));
 }
 
 // The pauses of one retry loop, under a deadline.
