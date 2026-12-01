@@ -343,7 +343,7 @@ public:
           [&](bool & accepted) -> grpc::Status {
             auto status = attempt(accepted);
             checkInterrupt();
-            if (status.ok()) {
+            if (nixgrpc::reached(status, accepted)) {
               everConnected = true;
             }
             return status;
