@@ -43,6 +43,8 @@ struct Bounce
     // does not build it for us, as after a refusal, a give-back or the
     // upload of an input it lacked.
     bool held = false;
+    // And the worker had sent the build's log: it had the call.
+    bool took = false;
 };
 
 enum class Outcome : uint8_t {
@@ -414,9 +416,11 @@ public:
             unfollow(jid);
         }
         bool const free = why.left && job.leftBy.insert(run->at.addr).second;
-        // Refunded if the scheduler sends us back to that very placement.
+        // Refunded if the scheduler sends us back to that very placement. A
+        // build that goes on only once the worker had the call: one that never
+        // reached it keeps the placement, and would be refunded again and again.
         job.refundable.reset();
-        if (!free && !why.refused) {
+        if (!free && !why.refused && (!why.held || why.took)) {
             job.refundable = run->at;
         }
         if (!free && ++job.bounced > cfg.rescheduleRetries) {
