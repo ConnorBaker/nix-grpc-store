@@ -56,6 +56,8 @@ pkgs.testers.runNixOSTest {
         # The RPC counts the test asserts on.
         metricsListen = "127.0.0.1:9464";
         trustClients = true;
+        # Test VM disk is ~1 GiB.
+        minFree = "0";
         package = config.programs.nix-grpc-store.package;
       };
 

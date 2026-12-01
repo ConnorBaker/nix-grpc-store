@@ -111,17 +111,19 @@ workerDefaults:
   # nix counts without regard to the pod's CPU limit.
   maxJobs: auto
   cores: 0
+  # Below this the worker tells the scheduler to stop assigning to it.
+  minFree: 20G
   store:
     sizeLimit: null # emptyDir sizeLimit for /nix
     # A volume of this class and size for /nix, in place of the emptyDir:
-    # the store then has its own filesystem, and gc.ensureFree measures
-    # the store alone. The volume lives and dies with the pod.
+    # the store then has its own filesystem, and minFree and gc.ensureFree
+    # measure the store alone. The volume lives and dies with the pod.
     storageClass: null
     size: null # e.g. 100Gi
     # A directory on the node for /nix, in place of the emptyDir: each group
     # keeps its store in <hostPath>/<namespace>/<release>/<group>, which
-    # outlives the pod. One pod of the group per node. gc.ensureFree
-    # measures the disk that holds it.
+    # outlives the pod. One pod of the group per node. minFree and
+    # gc.ensureFree measure the disk that holds it.
     hostPath: null # e.g. /mnt/local/nix-grpc-farm
   spool:
     sizeLimit: null # emptyDir sizeLimit for uploads waiting to be imported
@@ -177,6 +179,7 @@ scheduler:
   extraArgs: []
 
 gc:
+  # Keep this above every group's minFree so workers do not flap unhealthy.
   ensureFree: 40G
   interval: 300
   keepRecent: null # e.g. 1d

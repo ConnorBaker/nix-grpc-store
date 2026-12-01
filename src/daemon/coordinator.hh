@@ -103,6 +103,7 @@ private:
     bool daemonAnswered = true;
     std::optional<Elector> elector;
     grpc::HealthCheckServiceInterface * health = nullptr;
+    std::atomic<bool> lastHealthy{true};
     // Options::farmFile as last looked at.
     struct FarmSeen
     {

@@ -149,6 +149,7 @@ in
           idleTimeout = null;
           trustClients = true;
           workerName = "hub";
+          minFree = "0";
           maxJobs = lib.mkIf (scenario == "queue") 1;
           # event=want: the test waits for a build to be in its queue.
           logLevel = lib.mkIf (scenario == "queue") "debug";

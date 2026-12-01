@@ -93,6 +93,8 @@ pkgs.testers.runNixOSTest {
         enable = true;
         listen = "[::]:50051";
         trustClients = true;
+        # The VM disk is small.
+        minFree = "0";
         package = config.programs.nix-grpc-store.package;
       };
 
@@ -125,7 +127,16 @@ pkgs.testers.runNixOSTest {
       }
       // lib.optionalAttrs (oldDaemon != null) {
         # A rollback to a daemon that predates the links between generations.
-        old.configuration.services.nix-grpc-daemon.package = lib.mkForce oldDaemon;
+        # It predates --min-free, which the module passes: drop the flag.
+        old.configuration.services.nix-grpc-daemon.package = lib.mkForce (
+          pkgs.writeShellScriptBin "nix-grpc-daemon" ''
+            args=()
+            while [ $# -gt 0 ]; do
+              if [ "$1" = --min-free ]; then shift 2; else args+=("$1"); shift; fi
+            done
+            exec ${lib.getExe' oldDaemon "nix-grpc-daemon"} "''${args[@]}"
+          ''
+        );
       };
     };
 

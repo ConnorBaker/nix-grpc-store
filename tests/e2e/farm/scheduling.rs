@@ -1026,6 +1026,41 @@ fn required_system_features_are_placed_or_refused() {
     retry(&[], "no unplaceable build", || gauge(leader(), &unplaceable) == 0);
 }
 
+#[test]
+fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
+    // The fill below lives in RAM; a fresh daemon holds no nix-daemon
+    // connections left by earlier tests, as after upstream's restarts.
+    succeed(WORKER1, &["systemctl", "restart", "nix-grpc-daemon.service"]);
+    restart_daemon(WORKER1);
+    farm_ready();
+    let count = |p: &str| journal_count(WORKER1, UNIT, p);
+    let (down, up) = (
+        "event=unhealthy reason=low_disk",
+        "event=healthy reason=low_disk",
+    );
+    let (down0, up0) = (count(down), count(up));
+    let slots = || gauge_sum(leader(), r#"kind="slots""#);
+    let slots0 = slots();
+    let avail = succeed(WORKER1, &["df", "--output=avail", "-B1", "/nix/store"]);
+    let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
+    succeed(
+        WORKER1,
+        &[
+            "fallocate",
+            "-l",
+            &(avail - 100 * 1024 * 1024).to_string(),
+            "/nix/.rw-store/fill",
+        ],
+    );
+    wait_journal_above(WORKER1, UNIT, down, down0, &[]);
+    let top = build(&envoy(), "drain", &[]);
+    assert_eq!(holders(&top), [WORKER2]);
+    succeed(WORKER1, &["rm", "/nix/.rw-store/fill"]);
+    wait_journal_above(WORKER1, UNIT, up, up0, &[]);
+    // The scheduler hears of it a moment after the worker logs it.
+    retry(&[], "the scheduler counts the worker's slots again", || slots() == slots0);
+}
+
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
 /// for a system both workers build for and for one that nobody builds for.
 /// Any other worker would refuse the build as "not scheduled here".
@@ -1759,22 +1794,4 @@ fn a_drv_the_cache_lost_fails_as_missing() {
     let out = o.combined();
     assert!(o.code != 0 && out.contains("missing: ") && !out.contains("gave up"), "{out}");
     retry(&[], "the lease ended", || done() > before);
-}
-
-/// Both workers low on disk but not out of it, and the cache lost the drv:
-/// "missing" at once, as with disk to spare.
-#[test]
-fn a_drv_the_cache_lost_fails_as_missing_on_workers_low_on_disk() {
-    farm_ready();
-    let drv = instantiate("input", "lostdrvlow", &[]);
-    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &drv]);
-    succeed(WORKER1, &["nix-store", "--delete", &drv]);
-    lose_nar(&drv);
-    let _low = [LowDisk::leaving(WORKER1, 100 << 20), LowDisk::leaving(WORKER2, 100 << 20)];
-    let o = run(
-        CLIENT,
-        &["nix", "build", "--store", &envoy(), "--eval-store", "auto", &format!("{drv}^*")],
-    );
-    let out = o.combined();
-    assert!(o.code != 0 && out.contains("missing: ") && !out.contains("gave up"), "{out}");
 }
