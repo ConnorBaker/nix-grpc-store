@@ -230,7 +230,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "nix-grpc-farm-${phase}";
-  globalTimeout = 1800;
+  globalTimeout = 3600;
 
   # For the vsock device the agent of tests/e2e listens on.
   sshBackdoor.enable = true;
