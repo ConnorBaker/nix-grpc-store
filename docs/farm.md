@@ -60,7 +60,9 @@ it holds the input, but the bucket has no narinfo for it or its NAR
 answers 404. Any other failure to get an input, such as a cache that did
 not answer or an input niks3 does not list, sends the client to the
 scheduler again, up to its `reschedule-retries`, without a build of the
-input.
+input. A builder whose own disk is full gives the build back unnamed,
+as another builder may have room; it still names an input the cache
+lost, which no builder can get.
 
 The balancer (envoy) routes these requests. Scheduler traffic goes to
 the active scheduler. Each build goes to the builder the scheduler
