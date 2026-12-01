@@ -469,6 +469,16 @@ void tellsACutFromAnAnswer()
     }
 }
 
+// The store's retry budget is restart-grace once the server was reached
+// (store.hh retryBudget): an accepted call that then broke reached it.
+void anAcceptedCallReachedTheServer()
+{
+    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"};
+    assert(nixgrpc::reached(grpc::Status::OK, false));
+    assert(nixgrpc::reached(cut, true));
+    assert(!nixgrpc::reached(cut, false));
+}
+
 } // namespace
 
 auto main() -> int
@@ -484,6 +494,7 @@ try {
     retriesEndWithinTheBudget();
     ownCancelReadsAsGoneAway();
     tellsACutFromAnAnswer();
+    anAcceptedCallReachedTheServer();
     return 0;
 } catch (...) {
     return 1;

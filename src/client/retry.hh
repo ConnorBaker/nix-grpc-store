@@ -170,6 +170,13 @@ struct RetryPolicy
     }
 };
 
+// The server was there: it answered, or it accepted the call before the
+// call broke. From then on a failure is a restart, not being offline.
+inline auto reached(const grpc::Status & status, bool accepted) -> bool
+{
+    return status.ok() || accepted;
+}
+
 // Calls `attempt` again while it fails with goneAway(), or is cut off after
 // the server accepted the call (`attempt` sets its argument then), and
 // returns the last status. `pause` waits before each retry. The
