@@ -57,6 +57,14 @@ auto settingValue(const nix::AbstractConfig & config, const std::string & name) 
     return settings.contains(name) ? settings.at(name).value : "<unknown>";
 }
 
+// nixgrpc::lingerSeconds as the scope of the loaded `object` binds it.
+auto lingerSecondsOf(const std::string & object) -> void *
+{
+    void * handle = dlopen(object.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    assert(handle != nullptr);
+    return dlsym(handle, "_ZN7nixgrpc13lingerSecondsEv");
+}
+
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -119,6 +127,15 @@ auto main(int argc, char ** argv) -> int
         return 1;
     }
     assert(settingValue(nix::openStore("grpc://127.0.0.1:1?insecure=true&max-builds=3")->config, "max-builds") == "3");
+    // The client reads grpc-linger from the plugin Nix loaded, not from a
+    // copy of its own that nix.conf and --option never reached.
+    auto const plugin = mapped("/nix-grpc-store.so");
+    auto const client = mapped("nix-grpc-store-impl");
+    assert(!plugin.empty() && !client.empty());
+    if (lingerSecondsOf(client) != lingerSecondsOf(plugin)) {
+        std::cerr << "lazy-plugin-test: the client binds another copy of nixgrpc::lingerSeconds\n";
+        return 1;
+    }
     std::cout << "lazy-plugin-test: ok\n";
     return 0;
 }
