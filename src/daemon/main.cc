@@ -884,7 +884,6 @@ public:
         std::function<bool()> gone; // it no longer waits for the result
         nixgrpc::BuildEventSink log;
         bool cacheLost = false;   // it builds again because the cache lost the NAR
-        bool keeps = false;       // it cancels at the scheduler: `gone` alone does not end the build
         std::string missingInput; // out: the input that could not be fetched
         std::function<void(const std::vector<nix::StorePath> &)> hold; // holds paths for its session
     };
@@ -1101,7 +1100,7 @@ public:
         if (auto status = ensureDrv(localStore, drvPath, builder, expected); !status.ok()) {
             return status;
         }
-        auto adm = builder.admit(drvName, caller.keeps);
+        auto adm = builder.admit(drvName);
         if (!adm) {
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
@@ -1314,7 +1313,6 @@ public:
                 .gone = [context] -> bool { return context->IsCancelled(); },
                 .log = sendLogLine,
                 .cacheLost = context->client_metadata().contains("x-nix-cache-lost"),
-                .keeps = request->cancels_at_scheduler(),
                 .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths); },
             };
             if (auto const status =
