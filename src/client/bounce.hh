@@ -6,6 +6,7 @@
 #include <grpcpp/support/status.h>
 
 #include "build-answer.hh"
+#include "executor.hh"
 #include "retry.hh"
 
 namespace nixgrpc {
@@ -36,21 +37,19 @@ inline auto buildGoesOn(const grpc::Status & status, bool answered) -> bool
 }
 
 // A build call to the assigned worker that ended without a result.
-struct Bounce
-{
-    bool refused = false; // the worker cannot serve builds now, or was not reachable
-    bool cut = false;     // the build may go on there for us (buildGoesOn)
-    bool took = false;    // and the worker had sent the build's log: it held the build for this call
-};
+using Bounce = exec::Bounce;
 
 // How the call with context `ctx` that ended with `status` bounces;
-// `logged`: the worker sent the build's log on it.
+// `logged`: the worker sent the build's log on it. Whether the worker left
+// (a first such bounce per worker is free) is read off the status alone
+// (retry.hh bounceOf).
 inline auto bounceOf(const grpc::Status & status, const grpc::ClientContext & ctx, bool logged) -> Bounce
 {
+    auto const why = bounceOf(status);
     if (buildGoesOn(status, answered(ctx))) {
-        return {.cut = true, .took = logged};
+        return {.left = why.left, .cut = true, .took = logged};
     }
-    return {.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    return why;
 }
 
 } // namespace nixgrpc

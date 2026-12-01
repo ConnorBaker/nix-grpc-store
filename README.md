@@ -401,6 +401,8 @@ access rules, set `trustClients` (see above).
     retry is immediate, the next ones follow after 0.5 s, 1 s and 2 s,
     and all later ones after 4 s. A broken stream after which the
     scheduler sends the client back to the same build does not count.
+    The first time each worker goes away or does not take the build is
+    not counted and not waited for.
   * `max-builds` (default 64) limits concurrent `BuildDerivation`
     streams.
   * `release-lease` (default false) makes connecting (`nix store info`)
