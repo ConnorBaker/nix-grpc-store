@@ -206,6 +206,8 @@ void classifiesFarmErrors()
     // A call that reached a daemon as it exited idle, before any handler took it.
     assert(nixgrpc::goneAway({grpc::StatusCode::CANCELLED, ""}));
     assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "Cancelled by build hook"}));
+    // The NAR fetcher's own status once it shut down (nar-fetcher.hh).
+    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "NAR fetcher shut down"}));
     assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
     assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
 }
@@ -422,6 +424,10 @@ void retriesEndWithinTheBudget()
     assert(attemptsMade(true, unavailable("publish failed: niks3 push exited with 1")) == 2);
     // Even when the cache client's message after it quotes a broken stream.
     assert(attemptsMade(true, unavailable("node: publish failed: niks3 push: Stream removed")) == 2);
+    // As the daemon answers for a worker's full disk: an answer as well.
+    auto const noSpace = unavailable("out of space: cannot add path: No space left on device");
+    assert(nixgrpc::goneAway(noSpace) && !nixgrpc::cutOff(noSpace));
+    assert(attemptsMade(true, noSpace) == 2);
     // A worker that leaves cuts the upload it took: the same as a broken stream.
     assert(attemptsMade(true, unavailable("Cancelling all calls")) == 5);
     // A stream that broke before the server accepted is not retried.
