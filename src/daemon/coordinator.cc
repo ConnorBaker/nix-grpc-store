@@ -196,6 +196,8 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         // features imply, such as ca-derivations.
         self.features.append_range(nix::StoreConfig::getDefaultSystemFeatures());
         builder.emplace(std::move(self), metrics);
+        // The scheduler hears whether this builder can publish.
+        cache.onPublished([this](bool works) -> void { builder->published(works); });
         metrics.buildSlots(builder->maxJobs());
     }
     if (options.scheduler) {

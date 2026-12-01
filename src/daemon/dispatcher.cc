@@ -289,7 +289,9 @@ void Dispatcher::membershipChangedLocked()
             continue;
         }
         for (const auto & system : wkr.systems) {
-            (*next)[system].push_back({.addr = wkr.addr, .draining = !wkr.takesWork()});
+            // A worker that cannot publish fails uploads and queries too. Builds
+            // still reach it, the balancer routes those by name.
+            (*next)[system].push_back({.addr = wkr.addr, .draining = !wkr.takesWork() || wkr.faulty});
         }
     }
     {
@@ -769,7 +771,8 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .systems = std::move(systems),
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
-         .running = std::move(running)},
+         .running = std::move(running),
+         .faulty = hel.publish_failing()},
         superseded);
     workers[*worker.id] = &worker;
     membershipChangedLocked();
@@ -865,6 +868,12 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
         core.setDraining(*worker.id, msg.load().draining());
         if (msg.load().has_max_jobs()) {
             core.setMaxJobs(*worker.id, msg.load().max_jobs());
+        }
+        if (msg.load().has_publish_failing() && core.setFaulty(*worker.id, msg.load().publish_failing())) {
+            log(
+                LogLevel::info,
+                {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},
+                 {"addr", core.worker(*worker.id).addr}});
         }
         membershipChangedLocked();
         placeabilityChangedLocked();
