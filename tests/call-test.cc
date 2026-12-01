@@ -21,6 +21,7 @@
 #include "channel.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
+#include "store.hh"
 
 namespace {
 
@@ -210,6 +211,20 @@ void theWorkersMarkReachesTheClient()
     server->Shutdown();
 }
 
+// What buildAssigned reads as the worker having had the call (Bounce.took):
+// it sent the build's log (a line or a phase), not just its result.
+void onlyTheBuildsLogCountsAsLogged()
+{
+    nix::GrpcStore::BuildLogActivity act("building 'a.drv'", {});
+    nix::remote::BuildDerivationChunk chunk;
+    chunk.mutable_done();
+    assert(!act.relay(chunk));
+    assert(!act.opened());
+    chunk.set_phase("buildPhase");
+    assert(act.relay(chunk));
+    assert(act.opened());
+}
+
 } // namespace
 
 auto main() -> int
@@ -219,6 +234,7 @@ try {
     interruptRunsTheFunctionOfACallMadeWithOne();
     interruptRacingTheEndOfACallIsHarmless();
     theWorkersMarkReachesTheClient();
+    onlyTheBuildsLogCountsAsLogged();
     return 0;
 } catch (...) {
     return 1;

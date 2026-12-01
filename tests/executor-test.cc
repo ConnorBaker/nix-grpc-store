@@ -334,6 +334,25 @@ void aHeldBounceBeforeTheLogCounts()
     assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
 }
 
+// A free bounce is not refunded too, though the build went on and the
+// worker had logged it: it was never counted, so the next bounce is the
+// first that counts.
+void aFreeCutIsNotRefunded()
+{
+    Executor exe({.threads = 1, .rescheduleRetries = 0, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    exe.takeWants();
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), {.left = true, .held = true, .took = true});
+    assert((exe.takeWants() == std::vector<JobId>{job}));
+    exe.onAssigned(job, place("a"));
+    exe.next();
+    exe.bounced(job, Clock::now(), {});
+    assert(std::holds_alternative<st::Done>(exe.at(job)) && outcome(exe, job) == Outcome::gaveUp);
+}
+
 // A job not wanted again after a give-back the worker did not refuse is
 // cancelled too: `bounce` as the worker answers (UNAVAILABLE, draining or
 // out of space: left, not refused), or as Run::recover reports the upload
@@ -513,6 +532,7 @@ auto main() -> int
         refundsABrokenStream();
         brokenStreamKeepsTheBuild();
         aHeldBounceBeforeTheLogCounts();
+        aFreeCutIsNotRefunded();
         givenBackNotWantedAgainCancels({.refused = false, .left = true, .held = false}); // draining
         givenBackNotWantedAgainCancels({});                                              // re-upload
         disconnectForgetsFollows();
