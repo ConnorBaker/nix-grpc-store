@@ -243,5 +243,14 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
   # The daemon the images carry, built against nixpkgs' Nix, without
   # building the images or booting k3s.
   image-daemon = packages.image-daemon;
+
+  farm-restarts = import ../tests/farm.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs niks3;
+    mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+    phase = "restarts";
+  };
 }
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") { inherit k3s; }
