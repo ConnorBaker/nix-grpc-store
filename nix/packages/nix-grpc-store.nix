@@ -71,6 +71,8 @@ stdenv.mkDerivation {
         ../../tests/takeover-test.cc
         ../../tests/take-over-option-test.cc
         ../../tests/log-spill-test.cc
+        ../../tests/logfmt-test.cc
+        ../../tests/stalled-stderr-test.py
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc
         ../../tests/drain-pass-test.cc

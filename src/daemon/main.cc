@@ -1856,6 +1856,11 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
+    // How long Shutdown() waits for handlers stuck in nix, and a crash for
+    // the log writer.
+    static constexpr std::chrono::seconds shutdownGrace{5};
+    // Not before the sandbox, which refuses to apply once a second thread runs.
+    nixgrpc::startLogWriter(shutdownGrace);
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
@@ -1977,10 +1982,10 @@ try {
     }
     coord.restarting();
     // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
-    static constexpr std::chrono::seconds shutdownGrace{5};
     std::thread([] -> void {
         std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
+        nixgrpc::flushLog();
         std::_Exit(0);
     }).detach();
     if (gen.goaway.joinable()) {

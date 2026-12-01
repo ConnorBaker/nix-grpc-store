@@ -256,6 +256,12 @@ if build_server
 
   # --- tests ------------------------------------------------------------------
 
+  # The daemon itself, told to stop while its stderr is a full pipe.
+  test('stalled-stderr', find_program('python3'),
+    args : [files('tests/stalled-stderr-test.py'), daemon_exe],
+    timeout : 120,
+  )
+
   test('plugin-loader', executable('plugin-loader-test',
     sources : ['tests/plugin-loader-test.cc'],
     include_directories : [src_inc],
@@ -382,6 +388,16 @@ if build_server
     dependencies : [grpc_dep],
     cpp_args : ['-UNDEBUG'],
   ))
+
+  # It reads its children's states from /proc.
+  if host_machine.system() == 'linux'
+    test('logfmt', executable('logfmt-test',
+      sources : ['tests/logfmt-test.cc'],
+      include_directories : [include_directories('src/client')],
+      dependencies : [dispatcher_dep, jemalloc_dep],
+      cpp_args : ['-UNDEBUG'],
+    ), timeout : 120)
+  endif
 
   test('log-spill', executable('log-spill-test',
     sources : ['tests/log-spill-test.cc'],
