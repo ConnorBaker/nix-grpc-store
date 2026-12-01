@@ -69,9 +69,14 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
     request.add_paths(std::string(path.to_string()));
   }
   remote::QueryValidPathsReply reply;
+  // The farm holds what it answers present for our session, so its garbage
+  // collector cannot take an input we leave out of the build before the
+  // build that uses it starts. Routed calls carry it already
+  // (routingFor), with the same value, so both copies are our session.
   retrying("QueryValidPaths", [&] -> grpc::Status {
     nixgrpc::Call call;
     addHeaders(call.ctx(), headers);
+    call.ctx().AddMetadata("x-nix-session", session);
     reply.Clear();
     return stub->QueryValidPaths(&call.ctx(), request, &reply);
   });
@@ -187,11 +192,8 @@ private:
 } // namespace
 
 auto GrpcStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute) -> StorePathSet {
-  // For our session: a worker keeps what it answers present, such as
-  // the inputs a build's plan leaves out.
-  Metadata const ours{{"x-nix-session", session}};
   if (askedAhead.store != this || maybeSubstitute != NoSubstitute) {
-    return queryValidPathsRouted(paths, maybeSubstitute, ours);
+    return queryValidPathsRouted(paths, maybeSubstitute, {});
   }
   if (auto * ask = askedAhead.ask; ask != nullptr && *ask) {
     std::exchange(*ask, nullptr)();
@@ -206,7 +208,7 @@ auto GrpcStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybe
     }
   }
   if (!unasked.empty()) {
-    held.merge(queryValidPathsRouted(unasked, NoSubstitute, ours));
+    held.merge(queryValidPathsRouted(unasked, NoSubstitute, {}));
   }
   return held;
 }
