@@ -209,7 +209,9 @@ experimental features add to them: `ca-derivations`, `recursive-nix`,
 and with Nix master `builder-rpc-v0` for `dynamic-derivations`. Run
 nix-daemon from the Nix that nix-grpc-daemon is built with, which
 decides these. Impure derivations require `ca-derivations` too, but
-builders turn them down, so they stay unplaceable: keep
+builders turn them down, so they stay unplaceable and are counted so
+if the builders enable the `impure-derivations` experimental feature;
+without it the CI host's upload of one fails first. Keep
 `impure-derivations` out of `system-features`, or the scheduler hands
 them to a builder that turns them down. A builder also accepts the
 systems in `nix.settings.extra-platforms` (binfmt, Rosetta) and in

@@ -67,7 +67,15 @@ let
     ];
     testCerts.trusted = [ "public-ca" ];
     nix.package = nixPkgs.nix-everything;
-    nix.settings.experimental-features = [ "nix-command" ];
+    # farm::ca's hook uploads an impure derivation to the builders, whose
+    # daemons must accept it. Like integration's ca part, every node
+    # enables these.
+    nix.settings.experimental-features = [
+      "nix-command"
+      "ca-derivations"
+      "dynamic-derivations"
+      "impure-derivations"
+    ];
   };
 
   worker =
