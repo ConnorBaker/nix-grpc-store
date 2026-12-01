@@ -184,7 +184,10 @@ config. `nix.settings.system-features` decides which
 experimental features add to them: `ca-derivations`, `recursive-nix`,
 and with Nix master `builder-rpc-v0` for `dynamic-derivations`. Run
 nix-daemon from the Nix that nix-grpc-daemon is built with, which
-decides these. A builder also accepts the
+decides these. Impure derivations require `ca-derivations` too, but
+builders turn them down, so they stay unplaceable: keep
+`impure-derivations` out of `system-features`, or the scheduler hands
+them to a builder that turns them down. A builder also accepts the
 systems in `nix.settings.extra-platforms` (binfmt, Rosetta) and in
 `extraSystems` (e.g. ones the nix-daemon hands to `external-builders`).
 Add each of them to the balancer's `systems`. A scheduler-only node uses
@@ -310,8 +313,7 @@ before the build, and which ones serve `builders-use-substitutes`
 downloads.
 
 The CI certificate needs the `trusted` role, since the hook uploads
-locally built, unsigned store paths. The farm does not build impure
-derivations: the hook refuses them.
+locally built, unsigned store paths.
 
 Floating content-addressed derivations, and dynamic derivations, build
 on the farm through the build hook only: `nix build --store grpc://…`
@@ -398,7 +400,9 @@ builds as soon as it has connected.
 **Autoscale builders.** `nix_grpc_sched_system` has one series per
 system and feature set. `queued` and `unplaceable` are labelled with
 what the derivations require (`features=""` for none, otherwise sorted
-and comma-joined like `features="big-parallel,kvm"`). `running`,
+and comma-joined like `features="big-parallel,kvm"`), where an impure
+derivation counts as requiring `impure-derivations` too, which no
+builder offers (Step 1). `running`,
 `workers`, `slots` and `free` are labelled with what the builders offer,
 under their native system. So a plain x86_64 group scales on
 `{system="x86_64-linux",features=""}` and a kvm group on

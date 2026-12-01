@@ -83,17 +83,17 @@ fn build_info_shows_the_features_a_builder_offers() {
     }
 }
 
-/// nix requires ca-derivations of an impure derivation too, which the
-/// hook's machine supports. Builders would turn it down, so the hook
-/// refuses it.
+/// nix requires ca-derivations of an impure derivation too, which these
+/// builders offer for floating ones. They turn impure ones down, so it
+/// finds no builder.
 #[test]
-fn the_hook_refuses_an_impure_derivation() {
+fn an_impure_derivation_finds_no_builder() {
     farm_ready();
     let o = build_ca("impure", "impure");
     let out = o.combined();
     assert_ne!(o.code, 0, "{out}");
     assert!(
-        out.contains("the farm does not build impure derivations"),
+        out.contains("offers features {ca-derivations,impure-derivations}"),
         "{out}"
     );
 }
