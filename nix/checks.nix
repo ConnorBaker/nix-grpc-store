@@ -5,6 +5,7 @@
   nixToolsWithPlugin,
   nixosModule,
   niks3,
+  tribuchet,
   flakeletDaemon,
 }:
 let
@@ -303,4 +304,16 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     phase = "restarts";
   };
 }
-// lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") { inherit k3s; }
+// lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+  inherit k3s;
+  # contrib/build-client.sh's chains through this scheduler to a Tribuchet
+  # hub, in Tribuchet's package set, against this tree.
+  lease-queue = tribuchet.inputs.nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest (
+    import ../tests/lease-test.nix {
+      tribuchet = tribuchet.packages.x86_64-linux.default;
+      nixosModule = tribuchet.nixosModules.default;
+      slowBuild = "${tribuchet}/nix/tests/cancel.nix";
+      nixGrpcStore = ../.;
+    }
+  );
+}
