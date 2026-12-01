@@ -164,6 +164,26 @@ package.stdenv.mkDerivation {
     refs=$(nix-store --store "local?root=$TMPDIR/other" --query --references "$first")
     [ -z "$refs" ]
 
+    # A derivation the copy lists as absent, which another client uploads
+    # before this one would: the copy builds it and reads it from the daemon.
+    # The evaluation store's program holds the copy, once it has listed what
+    # it will build, until the other upload is done.
+    drv2=$(nix-instantiate --store "local?root=$TMPDIR/eval" --expr 'derivation {
+      name = "uploaded-elsewhere"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo > $out" ]; }')
+    printf '#!%s\necho > %s\nread -r _ < %s\nexec nix daemon --stdio --store "local?root=%s"\n' \
+      "$SHELL" "$PWD/walked" "$PWD/go" "$TMPDIR/eval" > evalgate
+    chmod +x evalgate
+    client copy --no-check-sigs --no-recursive --from "$store" --to "local?root=$TMPDIR/dst3" \
+      --eval-store "ssh-ng://localhost?remote-program=$PWD/evalgate" "$drv2^*" 2> elsewhere.log &
+    build_pid=$!
+    read -r -t 120 _ <&3
+    client copy --no-check-sigs --from "local?root=$TMPDIR/eval" --to "$store" "$drv2"
+    echo >&4
+    wait "$build_pid" && built=0 || built=$?
+    cat elsewhere.log
+    echo "copy of a derivation uploaded elsewhere: exit $built"
+    [ "$built" = 0 ]
+
     kill "$daemon_pid"
     wait "$daemon_pid" || [ $? = 143 ] # SIGTERM is the expected exit
     if grep -E 'AddressSanitizer|runtime error' daemon.log; then

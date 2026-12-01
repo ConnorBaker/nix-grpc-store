@@ -79,6 +79,13 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
   for (const auto &path : reply.paths()) {
     res.insert(StorePath(path));
   }
+  // A path this process found absent (a sort's answer) and another client
+  // has since uploaded: forget the absence.
+  for (const auto & path : res) {
+    if (auto const cached = queryPathInfoFromClientCache(path); cached && *cached == nullptr) {
+      invalidatePathInfoCacheFor(path);
+    }
+  }
   return res;
 }
 
