@@ -126,10 +126,12 @@ void Dispatcher::tickLocked()
         dispatchLocked();
         placeabilityChangedLocked();
     }
-    // A scheduler that handed its clients over lets their builds run on:
-    // each call still waits at its builder, which ends a build nobody calls.
-    if (!lettingGo) {
-        for (const auto & [wid, drvPath] : revokes) {
+    for (const auto & [wid, drvPath] : revokes) {
+        // Its client's hold is over, as a lease's linger (linger_expired).
+        logLine(LogLevel::info, {{"event", "hold_expired"}, {"drv", drvPath}});
+        // A scheduler that handed its clients over lets their builds run on:
+        // each call still waits at its builder, which ends a build nobody calls.
+        if (!lettingGo) {
             revokeOn(wid, drvPath);
         }
     }

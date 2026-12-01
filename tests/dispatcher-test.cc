@@ -1,11 +1,13 @@
 // The Dispatcher driven through the calls its transports make, without gRPC.
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <future>
 #include <initializer_list>
@@ -22,6 +24,9 @@
 #include <vector>
 
 #include <google/protobuf/unknown_field_set.h>
+
+#include <sys/types.h>
+#include <unistd.h>
 
 #include "builder.hh"
 #include "dispatcher.hh"
@@ -1640,6 +1645,53 @@ void aLingerIsCappedByMaxLinger()
     disp.workerGone(worker.conn);
 }
 
+// What the dispatcher logs (on stderr) while `run` runs.
+// Through a pipe: the few lines a tick logs fit in its buffer.
+template<typename F>
+auto logged(const F & run) -> std::string
+{
+    constexpr size_t chunk = 256;
+    static_cast<void>(std::fflush(stderr));
+    std::array<int, 2> fds{};
+    int const piped = ::pipe(fds.data());
+    int const saved = ::dup(STDERR_FILENO);
+    assert(piped == 0 && saved >= 0);
+    static_cast<void>(::dup2(fds.at(1), STDERR_FILENO));
+    run();
+    static_cast<void>(std::fflush(stderr));
+    static_cast<void>(::dup2(saved, STDERR_FILENO));
+    static_cast<void>(::close(saved));
+    static_cast<void>(::close(fds.at(1)));
+    std::string out;
+    std::array<char, chunk> buf{};
+    for (ssize_t got = ::read(fds.at(0), buf.data(), buf.size()); got > 0;
+         got = ::read(fds.at(0), buf.data(), buf.size())) {
+        out.append(buf.data(), static_cast<size_t>(got));
+    }
+    static_cast<void>(::close(fds.at(0)));
+    return out;
+}
+
+// A client's stream breaks while its build runs: the build is held for its
+// return and revoked once the hold is over, and that end is logged as
+// event=hold_expired, as a lease's end is as linger_expired.
+void aHoldsEndIsLogged()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.want("h.drv");
+    farm.disp.clientGone(farm.client);
+    farm.nowMs = holdMs - 1;
+    auto const before = logged([&farm] -> void { farm.disp.tick(); });
+    assert(!before.contains("event=hold_expired") && worker.revoked.empty());
+    farm.nowMs = holdMs;
+    auto const after = logged([&farm] -> void { farm.disp.tick(); });
+    assert(after.contains("event=hold_expired drv=h.drv"));
+    assert(worker.revoked == std::vector<std::string>{"h.drv"});
+    farm.disp.workerGone(worker.conn);
+}
+
 } // namespace
 
 auto main() -> int
@@ -1658,6 +1710,7 @@ try {
     aReleaseEndsItsLeaseAndIsAnswered();
     aLingerOutlivesTheHoldUpToMaxLinger();
     aLingerIsCappedByMaxLinger();
+    aHoldsEndIsLogged();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere(false);
