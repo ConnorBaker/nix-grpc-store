@@ -59,6 +59,24 @@ fn build_argv<'a>(store: &'a str, slow: &'a str, tag: &'a str, hold: bool) -> Ve
     ]
 }
 
+// Re-checks `cond` until it holds, failing the test once it has been
+// checked for `secs` in steps of 500 ms: for what follows another event at
+// once, which a fault would otherwise have the test wait for until its
+// globalTimeout. A build left running by a fault keeps its generation
+// alive, and with it every later wait for that generation's exit in this
+// module. Counted, not timed: a pause of the whole sandbox pauses the nodes
+// too, and spends at most one step of it, the sleep that spans it ending at
+// the thaw.
+fn within(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..secs * 2 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(cond(), "not within {secs}s: {what}");
+}
+
 fn starts(tag: &str) -> usize {
     query(MACHINE, &["journalctl", "-u", tag])
         .lines()
@@ -458,7 +476,7 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     quick_build("chain-second");
     let (_, third) = hand_over_to(other());
     quick_build("chain-third");
-    retry(&[], "the second generation exited", || !alive(&second));
+    within(120, "the second generation exited", || !alive(&second));
     assert_eq!(
         unit_state("chain"),
         "active",
@@ -467,10 +485,10 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     assert!(alive(&first), "the first generation left early");
     release("chain");
     finished_once("chain");
-    retry(&[], "the first generation exited", || !alive(&first));
+    within(120, "the first generation exited", || !alive(&first));
     assert_eq!(main_pid(), third);
-    retry(
-        &[(MACHINE, UNIT)],
+    within(
+        10,
         "the main process saw the first generation exit",
         || logged(&third, &format!("event=predecessor_exited pid={first}")),
     );
@@ -494,15 +512,15 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     let (_, third) = hand_over_to(other());
     // A generation that waits for its predecessor would not go by itself.
     let _ = run(&["kill", "-KILL", &second]);
-    retry(&[], "the second generation gone", || !alive(&second));
-    retry(
-        &[(MACHINE, UNIT)],
+    within(120, "the second generation gone", || !alive(&second));
+    within(
+        10,
         "the main process saw the second generation go",
         || logged(&third, &format!("event=predecessor_exited pid={second}")),
     );
     let kills = journal_count(MACHINE, UNIT, "SIGKILL");
     succeed(&["systemctl", "stop", "--no-block", UNIT]);
-    retry(&[(MACHINE, UNIT)], "the main process drains", || {
+    within(10, "the main process drains", || {
         logged(&third, "event=draining")
     });
     for _ in 0..STOP_HOLD_STEPS {
@@ -517,7 +535,7 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     }
     release("oldest");
     finished_once("oldest");
-    retry(&[], "the stopped daemon ended", || {
+    within(120, "the stopped daemon ended", || {
         !matches!(unit_state(UNIT).as_str(), "active" | "deactivating")
     });
     assert_eq!(
@@ -545,12 +563,17 @@ fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     start_build("sessions-long");
     let (old, _) = hand_over_to(".");
     // The session's last call was quick_build's.
-    retry(&[], "the old generation's session ended", || {
+    // The session's last call was quick_build's; the bound is twice the
+    // TTL, in steps.
+    within(2 * SESSION_TTL, "the old generation's session ended", || {
         holders(&held).is_empty()
     });
     assert!(alive(&old), "the old generation exited, so this proves nothing");
     assert_eq!(unit_state("sessions-long"), "active");
     release("sessions-long");
     finished_once("sessions-long");
-    retry(&[], "the old generation exited", || !alive(&old));
+    within(120, "the old generation exited", || !alive(&old));
 }
+
+// tests/handover.nix's short-sessions: --session-ttl.
+const SESSION_TTL: u64 = 60;
