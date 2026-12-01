@@ -88,6 +88,8 @@ struct Task
     std::string syscall;
 };
 
+#endif
+
 // The first line of a /proc file, or nothing where it cannot be read. Opened
 // close-on-exec, as anything open while startProcess forks goes to niks3.
 auto firstLine(const std::string & path) -> std::string
@@ -102,6 +104,18 @@ auto firstLine(const std::string & path) -> std::string
     std::string const text(bytes.data(), static_cast<size_t>(got));
     return text.substr(0, text.find('\n'));
 }
+
+auto threads() -> std::vector<std::string>
+{
+    std::vector<std::string> tids;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it("/proc/self/task", error), end; !error && it != end; it.increment(error)) {
+        tids.push_back(it->path().filename());
+    }
+    return tids;
+}
+
+#ifdef __linux__
 
 auto task(const std::string & tid) -> Task
 {
@@ -125,16 +139,6 @@ auto sleepsWritingTo(const Task & task) -> std::optional<long>
         return std::nullopt;
     }
     return descriptor;
-}
-
-auto threads() -> std::vector<std::string>
-{
-    std::vector<std::string> tids;
-    std::error_code error;
-    for (std::filesystem::directory_iterator it("/proc/self/task", error), end; !error && it != end; it.increment(error)) {
-        tids.push_back(it->path().filename());
-    }
-    return tids;
 }
 
 // A thread of ours sleeps in a write above stderr: only the log writer
@@ -525,30 +529,7 @@ void aLineLoggedWithNoWriterIsWrittenWhole()
     assert(count >= 0 && std::string_view(got.data(), static_cast<size_t>(count)) == line && "a line logged with no writer was cut at its NUL byte");
 }
 
-// The first line of a /proc file, or nothing where it cannot be read. Opened
-// close-on-exec, as anything open while startProcess forks goes to niks3.
-auto firstLine(const std::string & path) -> std::string
-{
-    constexpr size_t lineBytes = 1024;
-    nix::AutoCloseFD const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)}; // NOLINT(cppcoreguidelines-pro-type-vararg)
-    std::array<char, lineBytes> bytes{};
-    ssize_t const got = file ? ::read(file.get(), bytes.data(), bytes.size()) : -1;
-    if (got <= 0) {
-        return {};
-    }
-    std::string const text(bytes.data(), static_cast<size_t>(got));
-    return text.substr(0, text.find('\n'));
-}
-
-auto threads() -> std::vector<std::string>
-{
-    std::vector<std::string> tids;
-    std::error_code error;
-    for (std::filesystem::directory_iterator it("/proc/self/task", error), end; !error && it != end; it.increment(error)) {
-        tids.push_back(it->path().filename());
-    }
-    return tids;
-}
+// firstLine and threads: above (#446's, the same text), outside its Linux block.
 
 // All of a file, or nothing where it cannot be opened. Opened close-on-exec,
 // as firstLine is.
