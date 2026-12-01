@@ -200,6 +200,10 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         // The scheduler hears whether this builder can publish.
         cache.onPublished([this](bool works) -> void { builder->published(works); });
         metrics.buildSlots(builder->maxJobs());
+        if (!options.machinesFile.empty()) {
+            machinesFile.emplace(options.machinesFile);
+            readMachines(*builder);
+        }
     }
     if (options.scheduler) {
         Dispatcher::PresentFn present;
@@ -406,7 +410,9 @@ void Coordinator::tick()
     if (!builder) {
         return;
     }
-    builder->tick();
+    auto & bld = *builder;
+    readMachines(bld);
+    bld.tick();
     struct statvfs vfs{};
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
         return;
@@ -414,8 +420,22 @@ void Coordinator::tick()
     const bool healthy = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize >= options.minFree;
     if (lastHealthy.exchange(healthy) != healthy) {
         logLine(LogLevel::info, {{"event", healthy ? "healthy" : "unhealthy"}, {"reason", std::string(Builder::name(Builder::Unavailable::lowDisk))}});
-        builder->setUnavailable(Builder::Unavailable::lowDisk, !healthy);
+        bld.setUnavailable(Builder::Unavailable::lowDisk, !healthy);
     }
+}
+
+void Coordinator::readMachines(Builder & bld)
+{
+    if (!machinesFile) {
+        return;
+    }
+    auto read = machinesFile->changed();
+    if (!read) {
+        return;
+    }
+    bld.setMachines(std::move(read->machines));
+    // The count is what the builder states now.
+    logLine(LogLevel::info, {{"event", "machines"}, {"count", std::to_string(bld.machineCount())}, {"error", read->error}});
 }
 
 void Coordinator::reloadNixConfig()

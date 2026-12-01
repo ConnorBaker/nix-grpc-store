@@ -15,6 +15,7 @@
 #include "builder.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
+#include "scheduler.hh"
 
 namespace {
 
@@ -147,6 +148,39 @@ auto claimedAssignmentIsKept() -> bool
     return givenBack == std::vector<std::string>{"b.drv"} && builder.holding() == 1;
 }
 
+// The scheduler hears of the builder's machines in the Hello, and of a
+// change in a Load that states them all, an empty list too. Before a
+// session there is nothing to send, and a builder without machines says
+// nothing of them.
+auto tellsItsMachines() -> bool
+{
+    std::vector<nixgrpc::sched::Machine> const one{{.systems = {{"x86_64-linux", {"kvm"}}}, .jobs = 1}};
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 4}, metrics);
+    std::vector<nix::remote::WorkerMsg> sent;
+    builder.setSend([&](const nix::remote::WorkerMsg & msg) -> bool {
+        sent.push_back(msg);
+        return true;
+    });
+    builder.setMachines(one);
+    builder.greet();
+    builder.setMachines(one);
+    builder.setMachines({});
+    builder.setMaxJobs(3);
+    builder.greet();
+    if (sent.size() != 4 || builder.machineCount() != 0) {
+        return false;
+    }
+    // A Load always states the drain: the one with the machines repeats it.
+    builder.setUnavailable(Builder::Unavailable::lowDisk, true);
+    builder.setMachines(one);
+    const auto & said = sent.at(0).hello().machines().machines();
+    return said.size() == 1 && said.Get(0).jobs() == 1 && said.Get(0).systems().at("x86_64-linux").features().Get(0) == "kvm"
+           && sent.at(1).load().has_machines() && sent.at(1).load().machines().machines().empty()
+           && !sent.at(2).load().has_machines() && !sent.at(3).hello().has_machines() && builder.machineCount() == 1
+           && sent.back().load().machines().machines().size() == 1 && sent.back().load().draining();
+}
+
 auto run() -> int
 {
     if (!attacherTakes(nix::remote::Done::BUILT, {0, 0, otherSilent})) {
@@ -167,6 +201,10 @@ auto run() -> int
     }
     if (attacherTakes(nix::remote::Done::BUILT, {check, 0, otherSilent}, check)) {
         std::println("FAIL a caller asking for a check with other limits takes another caller's check");
+        return EXIT_FAILURE;
+    }
+    if (!tellsItsMachines()) {
+        std::println("FAIL a builder does not tell the scheduler of its machines, once per change");
         return EXIT_FAILURE;
     }
     if (!slotCountChangeIsSentOnce()) {
