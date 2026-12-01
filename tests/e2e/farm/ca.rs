@@ -131,6 +131,27 @@ fn a_dynamic_derivation_is_built_on_the_farm() {
         &["nix", "store", "cat", "--store", STORE, o.stdout.trim()],
     );
     assert_eq!(out.trim(), "dynamic-inner-dyn");
+    assert_eq!(realised("dynamic", "dyn"), o.stdout.trim());
+    // The farm built the producer, a derivation byte for byte, and then
+    // that floating derivation.
+    let inner = succeed(
+        CLIENT,
+        &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
+            "nix",
+            "eval",
+            "--raw",
+            "-f",
+            EXPR,
+            "inner.drvPath",
+            "--argstr",
+            "tag",
+            "dyn",
+        ],
+    );
+    assert_eq!(realised("producer", "dyn"), inner);
+    assert_eq!(content(&realised("inner", "dyn")), "inner-dyn");
 }
 
 /// A builder offers its `system-features` and those its experimental

@@ -43,7 +43,7 @@ let
       builder = "/bin/sh";
       args = [
         "-c"
-        "echo STARTED-''${tag} >&2; ''${if hold then "/bin/sh -c 'read -t 300 x < /dev/zero'" else ":"}; echo ''${tag} > $out"
+        "echo STARTED-''${tag} >&2; ''${if hold then "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' takeover-''${tag}-holding" else ":"}; echo ''${tag} > $out"
       ];
     }
   '';
@@ -239,7 +239,7 @@ pkgs.testers.runNixOSTest {
         assert delta["cluster.tunnelled-system.upstream_rq_5xx"] == 0, delta
 
     with subtest("the old process finishes its build and leaves"):
-        single.succeed("pkill -f '^/bin/sh -c read -t 300 x'")
+        single.succeed("pkill -f 'takeover-long-holdin[g]$'")
         wait_until("long ended", lambda: ended(client, "long"))
         journal = client.succeed("journalctl -u long")
         assert client.succeed("systemctl show -P Result long").strip() == "success", journal

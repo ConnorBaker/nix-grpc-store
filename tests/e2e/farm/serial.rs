@@ -192,13 +192,16 @@ fn a_client_with_other_limits_takes_the_outputs_of_the_build_it_attached_to() {
     other.extend_from_slice(&["--store", &store, "--eval-store", "auto", "-f", &slow]);
     other.extend_from_slice(&["--argstr", "tag", "limits", "--max-silent-time", "1200"]);
     succeed(CLIENT, &other);
-    wait_attached(before);
+    retry(&[(CLIENT, "limits2")], "the second client attached", || {
+        attached() > before
+    });
     release_slow();
     wait_unit_done("limits1 limits2");
     for unit in ["limits1", "limits2"] {
         assert_unit_success(unit);
         assert_no_journal(CLIENT, unit, "asking the scheduler again");
     }
+    assert_eq!(attached() - before, 1);
 }
 
 #[test]
@@ -506,7 +509,7 @@ fn a_builder_serves_the_build_the_cache_published() {
         &["systemd-run", "--unit", "twice-local", "nix-store", "--realise", &drv],
     );
     wait_until_succeeds(winner, BUILDER);
-    run(winner, &["pkill", "-f", "read -t [9]0 x"]);
+    run(winner, &["pkill", "-f", BUILDER[2]]);
     wait_until_succeeds(
         winner,
         &["sh", "-c", "systemctl is-active twice-local | grep -qxE 'inactive|failed'"],
@@ -518,7 +521,7 @@ fn a_builder_serves_the_build_the_cache_published() {
     let push = format!("{} {out}", env("NGS_NIKS3_PUSH"));
     succeed(winner, &["sh", "-c", &push]);
 
-    run(loser, &["pkill", "-f", "read -t [9]0 x"]);
+    run(loser, &["pkill", "-f", BUILDER[2]]);
     wait_unit_done("twice");
     assert_unit_success("twice");
     let hash = |w| succeed(w, &["nix-store", "--query", "--hash", &out]);
@@ -766,8 +769,7 @@ fn a_builder_that_can_publish_again_gets_a_build_once_the_other_is_full() {
     retry(&[(CLIENT, "full")], "the builder takes the build the other has no slot for", || {
         building().contains(&broken)
     });
-    release_slow();
-    wait_unit_done("full");
+    release_until_done("full");
     assert_unit_success("full");
     assert_eq!(built() - built_before, 1);
     retry(&[], "its publish brings the builder back", || members(&sys).contains(&broken));
@@ -782,8 +784,8 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     wait_building("intr");
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
     // Not cancelled: the scheduler holds the build for a minute
-    // (Core::holdMs) as a client's that left, then revokes it, before the
-    // slow build would end by itself (90 s, tests/farm.nix).
+    // (Core::holdMs) as a client's that left, then revokes it: the slow
+    // build never ends by itself (tests/farm.nix).
     sleep(10);
     assert!(!building().is_empty(), "the interrupt ended the build: a Cancel reached the scheduler");
     retry(&[], "the build stopped", || building().is_empty());
@@ -911,7 +913,7 @@ fn a_builder_the_balancer_cannot_reach_hands_its_builds_to_another() {
     // No `$` or `%`: systemd-run expands both in the command line.
     let feature = if ldr == WORKER1 { "vip" } else { "w2" };
     let fill = format!(
-        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c 'read -t 90 x < /dev/zero'; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
+        r#"map (i: derivation {{ name = "unreach-fill-" + toString i; system = builtins.currentSystem; requiredSystemFeatures = [ "{feature}" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; echo " + toString i + " > " + builtins.placeholder "out") ]; }}) (builtins.genList (i: i) {n})"#,
         n = gauge_sum(ldr, r#"kind="slots""#) + 1
     );
     let farm = |unit: &str, store: &str, e: &str| {
@@ -955,6 +957,28 @@ fn has_vip_build_info(line: &str) -> bool {
 #[test]
 fn required_system_features_are_placed_or_refused() {
     farm_ready();
+    // A builder offers its `system-features`, and what its experimental
+    // features add to them (docs/farm.md).
+    let mut offered = Vec::new();
+    for w in WORKERS {
+        let mut set = succeed(w, &["nix", "config", "show", "system-features"])
+            .split_whitespace()
+            .map(String::from)
+            .collect::<std::collections::BTreeSet<_>>();
+        let xp = succeed(w, &["nix", "config", "show", "experimental-features"]);
+        for (feature, adds) in [
+            ("ca-derivations", "ca-derivations"),
+            ("recursive-nix", "recursive-nix"),
+            ("dynamic-derivations", "builder-rpc-v0"),
+        ] {
+            if xp.split_whitespace().any(|f| f == feature) {
+                set.insert(adds.to_string());
+            }
+        }
+        offered.extend(set);
+    }
+    offered.sort();
+    offered.dedup();
     let job = expr("JOB");
     let vip = format!(
         r#"map (tag: import {job} {{ inherit tag; features = ["vip"]; }}) ["f1" "f2" "f3"]"#
@@ -1024,6 +1048,8 @@ fn required_system_features_are_placed_or_refused() {
     });
     let out = query(CLIENT, &["journalctl", "-u", "gpu", "-o", "cat"]);
     assert!(out.contains("features {gpu}"), "{out}");
+    let why = format!("features {{gpu}}, the workers offer {{{}}}", offered.join(","));
+    assert!(out.contains(&why), "{out}");
     retry(&[], "no unplaceable build", || {
         gauge(leader(), &unplaceable) == 0
     });
@@ -1138,7 +1164,7 @@ fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: imp
     }
     let (busy, unit) = (format!("busy-{tag}"), format!("build-{tag}"));
     let slow = format!(
-        r#"derivation {{ name = "{busy}"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; echo {tag} > $out" ]; }}"#
+        r#"derivation {{ name = "{busy}"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" "/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; echo {tag} > $out" ]; }}"#
     );
     spawn_nix_build(&busy, &["--impure", "--expr", &slow]);
     let _release = Release(format!("{busy} {unit}"));
@@ -1232,6 +1258,27 @@ fn an_upload_its_worker_has_no_disk_for_is_retried() {
     );
 }
 
+/// A full worker answers an upload that needs a path only the cache has as
+/// unavailable, which the client retries, not as an error. A fetch of that
+/// path it serves from the cache, which needs no disk.
+#[test]
+fn an_upload_a_full_worker_has_no_disk_for_is_retried_and_a_fetch_is_served() {
+    farm_ready();
+    let src = random_source("noroomref");
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
+    let drv = instantiate("job", "noroomref", &["--argstr", "inputPath", &src]);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let _full = NoInodes::new();
+    let upload = run(CLIENT, &["nix", "copy", "--to", &store, &drv]);
+    let fetch = run(
+        CLIENT,
+        &["sh", "-c", r#"nix store dump-path --store "$1" "$2" > /dev/null"#, "sh", &store, &src],
+    );
+    assert!(upload.code != 0 && upload.combined().contains("retrying"), "{}", upload.combined());
+    assert_eq!(fetch.code, 0, "{}", fetch.combined());
+    fail(WORKER2, &["test", "-e", &src]);
+}
+
 /// The balancer sends a request to the worker in its `x-nix-worker` header,
 /// for a system both workers build for and for one that nobody builds for.
 /// Any other worker would refuse the build as "not scheduled here".
@@ -1265,8 +1312,21 @@ fn x_nix_worker_picks_the_worker_on_every_system() {
 /// free, or one user starts after the rebuild.
 #[test]
 fn an_input_whose_nar_the_cache_lost_is_built_again() {
+    users_of_a_lost_input("lostnar", false);
+}
+
+/// As above, but the input has other bytes on every build, so niks3 puts up
+/// a narinfo for the rebuild's NAR. worker2's nix-daemon, which kept the old
+/// narinfo when it missed the input, looks the input up again.
+#[test]
+fn an_input_whose_nar_the_cache_lost_is_built_again_with_other_bytes() {
+    users_of_a_lost_input("lostnondet", true);
+}
+
+fn users_of_a_lost_input(tag: &str, nondet: bool) {
     farm_ready();
-    let (tag, dep) = ("lostnar", expr("DEP"));
+    let dep = expr("DEP");
+    let nondet = if nondet { "true" } else { "false" };
     // vip pins it to worker1; copying it there publishes it to niks3.
     let input = succeed(
         CLIENT,
@@ -1285,6 +1345,9 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
             "--arg",
             "features",
             r#"["vip"]"#,
+            "--arg",
+            "nondet",
+            nondet,
         ],
     )
     .trim()
@@ -1308,7 +1371,7 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     let lost = |w| events(w, "input_lost");
     let (lost1, lost2) = (lost(WORKER1), lost(WORKER2));
     let users = format!(
-        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; }}).job) [ "vip" "w2" ]"#
+        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; nondet = {nondet}; }}).job) [ "vip" "w2" ]"#
     );
     let o = run(
         CLIENT,
@@ -1341,17 +1404,322 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     );
 }
 
+fn farm_gives(path: &str) {
+    let got = run(CLIENT, &["nix", "path-info", "--store", &envoy(), path]);
+    assert_eq!(
+        got.code,
+        0,
+        "the farm cannot give {path}: {}",
+        got.combined()
+    );
+}
+
+/// An input the farm counts as held whose NAR the cache lost: the dependant
+/// below `tag`'s job cannot get it anywhere. Returns its path and NAR.
+fn lost_input(tag: &str, nondet: bool, held: bool) -> (String, String) {
+    let inp = input_only_in_the_cache(tag, nondet, held);
+    let nar = nar_of(&inp);
+    lose(&nar);
+    // The farm still counts it as held: niks3 lists it as a closure root.
+    succeed(
+        CLIENT,
+        &["nix-store", "--store", &envoy(), "--check-validity", &inp],
+    );
+    (inp, nar)
+}
+
+#[test]
+fn lost_input_is_built_for_its_user_on_the_same_worker() {
+    farm_ready();
+    let (inp, nar) = lost_input("lostsame", false, false);
+    // Nothing drains here, so a give-back of worker1's own is a placement
+    // that expired unclaimed (Builder::tick).
+    let no_shows = || events(WORKER1, "give_back");
+    let no_shows0 = no_shows();
+    let built = build_dep_job(&envoy(), "lostsame", r#"["vip"]"#, false);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    assert_eq!(holders(&inp), [WORKER1]);
+    // Published with niks3 checking the bucket, which took the NAR again.
+    assert_eq!(cache_status(&nar), "200");
+    // Worker1, the only vip builder, has one slot. Its user, given back and
+    // placed again while it waited, was cancelled: the input's build did not
+    // wait for that placement to expire.
+    assert_eq!(no_shows() - no_shows0, 0, "a placement expired unused");
+    farm_gives(built.stdout.trim());
+}
+
+#[test]
+fn lost_input_rebuilt_on_one_worker_reaches_its_user_on_another() {
+    farm_ready();
+    let (inp, nar) = lost_input("lostcross", false, false);
+    // The input builds on worker1 alone (vip), its user on worker2 alone (w2).
+    let built = build_dep_job(&envoy(), "lostcross", r#"["w2"]"#, false);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    assert_eq!(cache_status(&nar), "200");
+    // Built on worker1, fetched from the cache by worker2.
+    assert_eq!(holders(&inp), WORKERS);
+    farm_gives(built.stdout.trim());
+}
+
+#[test]
+fn lost_input_rebuilt_with_other_bytes_reaches_its_user_on_another() {
+    farm_ready();
+    // As the test above, but the input has other bytes on every build, so
+    // its rebuild's NAR is another object than the one the cache lost.
+    let (inp, nar) = lost_input("lostbytes", true, false);
+    let built = build_dep_job(&envoy(), "lostbytes", r#"["w2"]"#, true);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    // The cache's narinfo names the rebuild's NAR now, which it has.
+    let rebuilt = nar_of(&inp);
+    assert_ne!(rebuilt, nar, "the rebuild has the same bytes");
+    assert_eq!(cache_status(&rebuilt), "200");
+    assert_eq!(holders(&inp), WORKERS);
+    farm_gives(built.stdout.trim());
+}
+
+/// From the last of a run's builds to its client's exit, which has only
+/// its outputs to fetch then (about 0.6 s, from its last BuildDerivation to
+/// its disconnect), counted in the polls of `retry` (harness.rs POLL,
+/// 100 ms apart): 120 s at the least. Counted, not timed: a pause of the
+/// whole sandbox (a farm freezing it) pauses the client too, and spends at
+/// most one poll of it, the sleep that spans it ending at the thaw.
+const LAST_BUILD_TO_EXIT_POLLS: u32 = 1200;
+
+/// From the input's rebuild running to both its users having missed it
+/// (the second miss came about 1.5 s after the rebuild was placed), counted
+/// in the same polls: 120 s at the least.
+const BOTH_MISSED_POLLS: u32 = 1200;
+
+#[test]
+fn lost_input_missed_by_two_users_at_once_is_built_once() {
+    farm_ready();
+    // Held: its rebuild runs until both users missed it. A user that comes
+    // to the input once its rebuild is in the cache gets it on the retry
+    // without cached narinfos (gatherInputs), and misses nothing.
+    let (inp, nar) = lost_input("losttwo", false, true);
+    let lost = |w| events(w, "input_lost");
+    let (lost1, lost2) = (lost(WORKER1), lost(WORKER2));
+    let builds = || events(WORKER1, "built") + events(WORKER2, "built");
+    let builds0 = builds();
+    // One user per worker, so both try the input at once.
+    let users = format!(
+        r#"map (u: (import {} {{ tag = "losttwo"; salt = u.salt; features = [ "vip" ]; jobFeatures = u.features; held = true; }}).job) [ {{ salt = "1"; features = [ "vip" ]; }} {{ salt = "2"; features = [ "w2" ]; }} ]"#,
+        expr("DEP")
+    );
+    let built = std::thread::scope(|s| {
+        let built = s.spawn(|| {
+            run(
+                CLIENT,
+                &[
+                    "nix",
+                    "build",
+                    "-L",
+                    "--no-link",
+                    "--print-out-paths",
+                    "--store",
+                    &envoy(),
+                    "--eval-store",
+                    "auto",
+                    "--impure",
+                    "--expr",
+                    &users,
+                ],
+            )
+        });
+        // The rebuild, on worker1 alone (vip), is released once it runs and
+        // both users missed the input. A user that never names it leaves the
+        // rebuild held, and the client with it: once the rebuild has run for
+        // `BOTH_MISSED_POLLS`, it is released, the client stopped, and the
+        // test failed. Polls count only while the rebuild runs: a rebuild
+        // that never starts still waits here.
+        let mut fault = None;
+        let mut polls = 0;
+        retry(&[], "both users missed the input, its rebuild running", || {
+            if built.is_finished() {
+                return true;
+            }
+            if fault.is_none() {
+                let running = run(WORKER1, BUILDER).code == 0;
+                if running && lost(WORKER1) > lost1 && lost(WORKER2) > lost2 {
+                    return true;
+                }
+                polls += u32::from(running);
+                if polls > BOTH_MISSED_POLLS {
+                    fault = Some(format!(
+                        "not both users missed the input {BOTH_MISSED_POLLS} polls into its rebuild"
+                    ));
+                }
+            }
+            if fault.is_some() {
+                release_slow();
+                run(CLIENT, &["pkill", "-f", "nix buil[d] -L --no-link"]);
+            }
+            false
+        });
+        // Released until the users' build is over. Once the input and its
+        // two users are built, a client waiting on a job nobody answers, or
+        // on a further build, gives no event: it fails the test once it
+        // outlives them by `LAST_BUILD_TO_EXIT_POLLS`, and is stopped, so
+        // the test ends instead of holding its VM. A run that hangs before
+        // its third build still waits here.
+        let mut polls = 0;
+        retry(&[], "the users' build over, its held builds released", || {
+            if built.is_finished() {
+                return true;
+            }
+            if fault.is_none() {
+                release_slow();
+                if builds() - builds0 >= 3 {
+                    polls += 1;
+                }
+                if polls > LAST_BUILD_TO_EXIT_POLLS && !built.is_finished() {
+                    fault = Some(format!(
+                        "the client still running {LAST_BUILD_TO_EXIT_POLLS} polls after its last build"
+                    ));
+                }
+            }
+            if fault.is_some() {
+                run(CLIENT, &["pkill", "-f", "nix buil[d] -L --no-link"]);
+            }
+            false
+        });
+        // A client stopped here panics its thread (its command killed),
+        // with its output: the fault is the test's failure.
+        let built = built.join();
+        if let Some(fault) = fault {
+            panic!("{fault}");
+        }
+        built.expect("the users' build")
+    });
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        lost(WORKER1) > lost1 && lost(WORKER2) > lost2,
+        "not both users missed {inp}"
+    );
+    // Each user that missed it says so, but the run builds it once: the
+    // input and the two users are the only builds.
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    let anew = builds() - builds0;
+    assert_eq!(anew, 3, "{anew} builds for the input and its two users: {}", built.stderr);
+    assert_eq!(cache_status(&nar), "200");
+    let outs: Vec<&str> = built.stdout.split_whitespace().collect();
+    assert_eq!(outs.len(), 2, "{}", built.stdout);
+    for out in outs {
+        farm_gives(out);
+    }
+}
+
+#[test]
+fn an_input_a_substituter_offers_unsigned_is_built() {
+    farm_ready();
+    let dep = expr("DEP");
+    let offer = env("NGS_OFFER_URL");
+    let tag = "offered2";
+    // The input, built on the client only, then offered unsigned and deleted there.
+    let inp = succeed(
+        CLIENT,
+        &[
+            "nix-build",
+            "--no-out-link",
+            &dep,
+            "-A",
+            "input",
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    let inp = inp.trim();
+    succeed(CLIENT, &["nix", "copy", "--to", &offer, inp]);
+    succeed(CLIENT, &["nix-store", "--delete", inp]);
+    for w in WORKERS {
+        fail(w, &["test", "-e", inp]);
+        let dry = succeed(
+            w,
+            &[
+                "sh",
+                "-c",
+                r#"NIX_REMOTE=daemon nix-store --realise --dry-run "$1" 2>&1"#,
+                "sh",
+                inp,
+            ],
+        );
+        assert!(
+            dry.contains("will be fetched"),
+            "{} is not offered {inp}: {dry}",
+            w.0
+        );
+    }
+    // No builder can fetch the input, so the build must make it first.
+    let built = run(
+        CLIENT,
+        &[
+            "nix",
+            "build",
+            "-L",
+            "--no-link",
+            "--print-out-paths",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &dep,
+            "job",
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    assert_eq!(
+        built.code, 0,
+        "the build on an input offered unsigned failed: {}",
+        built.stderr
+    );
+    for path in [inp, built.stdout.trim()] {
+        let got = run(
+            CLIENT,
+            &["nix", "path-info", "--store", &envoy(), path],
+        );
+        assert_eq!(
+            got.code,
+            0,
+            "the farm cannot give {path}: {}",
+            got.combined()
+        );
+    }
+}
+
 /// An input whose narinfo the bucket lost, while niks3 still holds it, is
 /// named and built anew.
 #[test]
 fn an_input_whose_narinfo_the_cache_lost_is_built_again() {
     farm_ready();
     let tag = "lostinfo";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
     let lost = || events(WORKER1, "input_lost");
     let lost0 = lost();
-    let built = build_dep_job(&envoy(), tag, r#"["vip"]"#);
+    let built = build_dep_job(&envoy(), tag, r#"["vip"]"#, false);
     assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
     assert!(
         built.stderr.contains(&format!("farm lacks '{inp}'")),
@@ -1371,7 +1739,7 @@ fn an_input_whose_narinfo_the_cache_lost_is_built_again() {
 fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
     farm_ready();
     let tag = "dropped";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     let narinfo = format!("{}.narinfo", &inp["/nix/store/".len()..][..32]);
     let nar = nar_of(&inp);
     // Offered by the other substituter too, signed with the cache's key,
@@ -1550,13 +1918,13 @@ impl Drop for NarRefused {
 fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     farm_ready();
     let tag = "fetchfail";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     let store = format!("{}&reschedule-retries=2", envoy());
     let count = |kind| events(WORKER1, kind);
     let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
     let failed = {
         let _refused = NarRefused::new(&nar_of(&inp));
-        build_dep_job(&store, tag, r#"["vip"]"#)
+        build_dep_job(&store, tag, r#"["vip"]"#, false)
     };
     let failed_at = Instant::now();
     assert!(
@@ -1588,7 +1956,7 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     // connection of its own while the ones that failed still shun the cache.
     let mut last = String::new();
     retry(&[], "the build gets the input again", || {
-        let o = build_dep_job(&store, tag, r#"["vip"]"#);
+        let o = build_dep_job(&store, tag, r#"["vip"]"#, false);
         last = o.stderr;
         o.code == 0
     });
@@ -1598,6 +1966,55 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     // on, and worker1's daemon keeps those connections: their queries fail
     // until then. Leave the farm as the next tests expect it.
     std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(failed_at.elapsed()));
+}
+
+#[test]
+fn an_upload_slower_than_the_expect_timeout_keeps_the_assignment() {
+    farm_ready();
+    let big = succeed(
+        CLIENT,
+        &[
+            "sh",
+            "-c",
+            "head -c 24M /dev/urandom > /tmp/slow && nix-store --add /tmp/slow",
+        ],
+    )
+    .trim()
+    .to_string();
+    // ~96 s for the upload, longer than a builder keeps an Expect nobody claimed (60 s).
+    succeed(
+        CLIENT,
+        &[
+            "tc", "qdisc", "add", "dev", "eth1", "root", "tbf", "rate", "2mbit", "burst", "32kbit",
+            "latency", "400ms",
+        ],
+    );
+    let o = run(
+        CLIENT,
+        &[
+            "nix",
+            "build",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &expr("DEP"),
+            "job",
+            "--argstr",
+            "tag",
+            "slow-upload",
+            "--argstr",
+            "inputPath",
+            &big,
+        ],
+    );
+    succeed(CLIENT, &["tc", "qdisc", "del", "dev", "eth1", "root"]);
+    let out = o.combined();
+    assert_eq!(o.code, 0, "{out}");
+    // Before, the Expect ran out mid-upload: "not scheduled here", and the
+    // next worker got the same upload.
+    assert!(!out.contains("asking the scheduler again"), "{out}");
 }
 
 #[test]
@@ -1920,6 +2337,7 @@ rec {{
         ],
     );
     succeed(WORKER1, &["nix-store", "--delete", &input]);
+    let nar = nar_of(&input);
     lose_nar(&input);
     let hook = hook();
     let mut cmd = vec![
@@ -1952,6 +2370,7 @@ rec {{
         out.contains("exit code 7"),
         "the hook did not get the job's own result: {out}"
     );
+    assert_eq!(cache_status(&nar), "200");
 }
 
 /// A planned job misses the output of a job of its own run, whose NAR the
@@ -1976,7 +2395,7 @@ fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     system = builtins.currentSystem;
     requiredSystemFeatures = [ "vip" ];
     builder = "/bin/sh";
-    args = [ "-c" "/bin/sh -c 'read -t 90 x < /dev/zero'; : ${{input}}; echo held > $out" ];
+    args = [ "-c" "/bin/sh -c ': | {{ exec 3<>/proc/self/fd/0; read x <&3; }}' slow-holding; : ${{input}}; echo held > $out" ];
   }};
   job = derivation {{
     name = "reads-lostagain";
@@ -2551,6 +2970,18 @@ fn a_fetch_bigger_than_what_its_worker_has_left_is_served_from_the_cache() {
     );
     assert_eq!(fetch.code, 0, "{}", fetch.combined());
     fail(WORKER2, &["test", "-e", &src]);
+}
+
+/// Worker2 is low on disk but not out of it, and a client pinned to it asks
+/// for a path nobody has: absent at once, as with disk to spare.
+#[test]
+fn a_path_nobody_has_is_absent_on_a_worker_low_on_disk() {
+    farm_ready();
+    let _low = LowDisk::leaving(WORKER2, 100 << 20);
+    let store = format!("{}&restart-grace=1", direct(WORKER2));
+    let absent = "/nix/store/00000000000000000000000000000000-absent";
+    let o = run(CLIENT, &["nix", "path-info", "--store", &store, absent]);
+    assert!(o.code != 0 && o.combined().contains("is not valid"), "{}", o.combined());
 }
 
 /// A client that names its lease (`grpc-lease`) is killed while its build

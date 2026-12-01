@@ -172,7 +172,7 @@ let
     mk' top "farm-top" [ a b ]
   '';
   depExpr = pkgs.writeText "dep.nix" ''
-    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features, nondet ? false }:
+    { tag, salt ? "", inputPath ? null, features ? [ ], jobFeatures ? features, nondet ? false, held ? false }:
     rec {
       input = if inputPath != null then builtins.storePath inputPath else derivation {
         name = "local-input-''${tag}";
@@ -180,7 +180,9 @@ let
         requiredSystemFeatures = features;
         builder = "/bin/sh";
         # nondet: other bytes on every build, as many real builds have.
-        args = [ "-c" (if nondet then "read u < /proc/sys/kernel/random/uuid; echo ''${tag} $u > $out" else "echo ''${tag} > $out") ];
+        # held: runs until a test releases it, as slow.nix does; the same
+        # bytes either way.
+        args = [ "-c" ((if held then "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-holding; " else "") + (if nondet then "read u < /proc/sys/kernel/random/uuid; echo ''${tag} $u > $out" else "echo ''${tag} > $out")) ];
       };
       referrer = derivation {
         name = "refers-to-input-''${tag}";
@@ -193,7 +195,8 @@ let
         system = builtins.currentSystem;
         requiredSystemFeatures = jobFeatures;
         builder = "/bin/sh";
-        args = [ "-c" "read x < ''${input}; echo $x > $out" ];
+        # Other bytes than the input's, so its NAR is another object.
+        args = [ "-c" "read x < ''${input}; echo used-$x > $out" ];
       };
     }
   '';
@@ -213,10 +216,12 @@ let
       system = builtins.currentSystem;
       requiredSystemFeatures = features;
       builder = "/bin/sh";
-      # Inner sh so a test can pkill it to let the build succeed early.
+      # Runs until a test pkills the inner sh, which lets the build succeed:
+      # a read of a pipe it also holds open for writing, which never ends
+      # nor spins.
       args = [
         "-c"
-        "/bin/sh -c 'read -t 90 x < /dev/zero'; ''${
+        "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-holding; ''${
           if unique then "read tag < /proc/sys/kernel/random/uuid" else "tag=''${tag}"
         }; echo $tag > $out"
       ];
@@ -225,7 +230,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "nix-grpc-farm-${phase}";
-  globalTimeout = 1800;
+  globalTimeout = 3600;
 
   # For the vsock device the agent of tests/e2e listens on.
   sshBackdoor.enable = true;

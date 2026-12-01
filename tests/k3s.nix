@@ -79,7 +79,9 @@ let
       name = "slow-''${tag}";
       system = builtins.currentSystem;
       builder = "/bin/sh";
-      args = [ "-c" "read -t 20 x < /dev/zero; echo > $out" ];
+      # Runs until the test kills its inner sh: a read of a pipe it also
+      # holds open for writing, which never ends nor spins.
+      args = [ "-c" "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-''${tag}-holding; echo > $out" ];
     }
   '';
   groupName = lib.replaceStrings [ "_" ] [ "-" ] system;
@@ -222,8 +224,6 @@ let
       };
     };
     logLevel = "debug";
-    # Above the slow build (20 s) so a pod delete can drain it.
-    terminationGracePeriodSeconds = 60;
   };
 in
 pkgs.testers.runNixOSTest {
@@ -350,6 +350,14 @@ pkgs.testers.runNixOSTest {
     ${import ./lib/waits.nix}
     def kubectl(args: str) -> str:
         return machine.succeed("kubectl -n farm " + args)
+    def release(tag: str, in_pods: list[str], unit: str) -> None:
+        # Kills the held build's inner sh in whichever of in_pods runs it
+        # (pgrep and the shell's kill: the image need not have pkill), until
+        # one does; unit, the client, ending first fails the wait.
+        kill = shlex.quote(f"kill $(pgrep -f '{tag}-holdin[g]$')")
+        def released() -> bool:
+            return any(machine.execute(f"kubectl -n farm exec {p} -c nix-daemon -- sh -c {kill}", timeout=None)[0] == 0 for p in in_pods)
+        wait_until(f"the held build {tag} released", released, clients=[(machine, unit)])
     def pod_ip(selector: str) -> str:
         return kubectl(f"get pod {selector} -o jsonpath='{{.items[0].status.podIP}}{{.status.podIP}}'").strip()
     def rollout(deployment: str) -> None:
@@ -475,16 +483,20 @@ pkgs.testers.runNixOSTest {
     with subtest("losing the balancer mid-build: the client reconnects and the build succeeds"):
         machine.succeed(f"systemd-run --unit vialb nix build -L --store '{store}' --eval-store auto -f ${slowExpr} --argstr tag lb1")
         wait_succeeds(machine, "journalctl -u vialb | grep -q \"building '/nix/store/.*-slow-lb1.drv'\"", clients=[(machine, "vialb")])
-        kubectl("delete pod -l app.kubernetes.io/component=lb --wait=false")
+        lb_pod = kubectl("get pods -l app.kubernetes.io/component=lb -o jsonpath='{.items[0].metadata.name}'")
+        kubectl(f"delete pod {lb_pod} --wait=false")
+        # the balancer gone and back while the build runs; then it may end
+        wait_succeeds(machine, f"! kubectl -n farm get pod {lb_pod}")
+        rollout("nix-grpc-farm-lb")
+        release("lb1", pods, "vialb")
         wait_until("vialb ended", lambda: ended(machine, "vialb"))
         machine.succeed("systemctl show -p Result --value vialb | grep -qx success || { journalctl -u vialb >&2; false; }")
-        rollout("nix-grpc-farm-lb")
 
     with subtest("deleting a worker pod mid-build drains it: the build finishes there and publishes"):
         machine.succeed(f"systemd-run --unit slow nix build -L --store '{store}' --eval-store auto -f ${slowExpr} --argstr tag s1")
         def holder() -> str | None:
-            # [2] keeps the probe from matching itself.
-            return next((p for p in pods if machine.execute(f"kubectl -n farm exec {p} -c nix-daemon -- pgrep -f 'read -t [2]0 x'", timeout=None)[0] == 0), None)
+            # [g] keeps the probe from matching itself, $ the build's outer sh.
+            return next((p for p in pods if machine.execute(f"kubectl -n farm exec {p} -c nix-daemon -- pgrep -f 'slow-s1-holdin[g]$'", timeout=None)[0] == 0), None)
         wait_until("a worker pod to run the slow build", lambda: holder() is not None, clients=[(machine, "slow")])
         busy = holder()
         assert busy is not None
@@ -497,6 +509,7 @@ pkgs.testers.runNixOSTest {
         # The worker has its SIGTERM and drains; its build still runs after.
         wait_stream(machine, f"kubectl -n farm logs -f {busy} -c nix-grpc-daemon", "event=draining( |$)")
         assert holder() == busy, "pod delete killed the build instead of draining"
+        release("s1", [busy], "slow")
         wait_until("slow ended", lambda: ended(machine, "slow"))
         machine.succeed("systemctl show -p Result --value slow | grep -qx success || { journalctl -u slow >&2; false; }")
         assert bounces() == before, machine.succeed("journalctl -u slow")
