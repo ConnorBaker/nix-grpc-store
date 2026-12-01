@@ -1050,3 +1050,73 @@ fn an_upload_cut_off_again_and_again_while_it_imports_is_retried() {
     wait_unit_done("held-import", 180);
     assert_unit_success("held-import");
 }
+
+/// A builder whose upload call was cut off goes on publishing the paths.
+/// The client's retry asks the farm which paths it has by now and sends
+/// only the rest: here nothing.
+#[test]
+fn an_upload_that_landed_after_its_call_was_cut_is_not_sent_again() {
+    farm_ready();
+    // Uploads to garage hang, so a builder publishes only once this is lifted.
+    fn block(op: &str) {
+        for ipt in ["iptables", "ip6tables"] {
+            succeed(
+                LB,
+                &[ipt, op, "INPUT", "-i", "eth1", "-p", "tcp", "--dport", "9000", "-j", "DROP"],
+            );
+        }
+    }
+    struct Unblock;
+    impl Drop for Unblock {
+        fn drop(&mut self) {
+            block("-D");
+        }
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            run_t(CLIENT, &["systemctl", "kill", "--signal=SIGCONT", "landed"], 60);
+        }
+    }
+    let src = succeed(
+        CLIENT,
+        &["sh", "-c", "head -c 1M /dev/urandom > /tmp/landed && nix store add-file /tmp/landed"],
+    )
+    .trim()
+    .to_string();
+    let pattern = "event=rpc_start method=AddMultipleToStore";
+    let started = || WORKERS.map(|w| journal_count(w, UNIT, pattern)).iter().sum::<u64>();
+    block("-I");
+    let unblock = Unblock;
+    succeed(
+        CLIENT,
+        &[
+            "systemd-run",
+            "--unit",
+            "landed",
+            "nix",
+            "copy",
+            "--to",
+            &format!("{}&restart-grace=120", envoy()),
+            &src,
+        ],
+    );
+    // Imported: the builder is publishing and has not answered.
+    retry(60, "a builder imported the upload", || {
+        WORKERS.into_iter().any(|w| run_t(w, &["nix-store", "--check-validity", &src], 60).code == 0)
+    });
+    succeed(CLIENT, &["systemctl", "kill", "--signal=SIGSTOP", "landed"]);
+    let release = Release;
+    drop(unblock);
+    let cache = env("NGS_NIKS3_URL");
+    let query: [&str; 8] =
+        ["nix", "path-info", "--store", &cache, "--option", "narinfo-cache-negative-ttl", "0", &src];
+    wait_until_succeeds(CLIENT, &query, 120);
+    // The builder's answer is not read: the call is cut off.
+    succeed(CLIENT, &["ss", "-tK", "dport", "=", ":50051"]);
+    let calls = started();
+    drop(release);
+    wait_unit_done("landed", 180);
+    assert_unit_success("landed");
+    assert_eq!(started(), calls, "the retry sent the paths again");
+}

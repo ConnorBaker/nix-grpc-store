@@ -258,7 +258,21 @@ void GrpcStore::addMultipleToStoreRouted(
     }
     // A builder that took the paths can be cut off before they reach the
     // cache, which may take minutes: that time is not counted.
+    bool again = false;
     retryingAccepted("AddMultipleToStore", [&](bool & accepted) -> grpc::Status {
+      // A builder whose call was cut off goes on importing and publishing,
+      // so some of the paths may be in the farm by now.
+      if (std::exchange(again, true) && repair == NoRepair) {
+        StorePathSet names;
+        for (auto & [pathInfo, nar] : paths) {
+          names.insert(pathInfo.path);
+        }
+        auto const landed = queryValidPathsRouted(names, NoSubstitute, headers);
+        std::erase_if(paths, [&](const auto & item) -> bool { return landed.contains(item.first.path); });
+        if (paths.empty()) {
+          return grpc::Status::OK;
+        }
+      }
       nixgrpc::Call call;
       auto status = addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, call);
       // Read here, so whatever way the attempt left.
