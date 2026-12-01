@@ -723,7 +723,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .system = system,
          .features = {want.required_features().begin(), want.required_features().end()},
          .cpHintMs = static_cast<double>(want.cp_hint_ms()),
-         .lingerMs = static_cast<double>(want.linger_s()) * msPerSecond},
+         .lingerMs = static_cast<double>(want.linger_s()) * msPerSecond,
+         .runsElsewhere = !want.running_on().empty()},
         nowMs());
     if (res.assigned) {
         client.send(assignedMsg(res.drv));

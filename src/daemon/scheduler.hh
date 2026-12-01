@@ -570,6 +570,9 @@ struct Entry
     // Not 0: its last follower's stream ended and it is not forgotten before
     // then: it waits in no queue (its place is enqMs), or is assigned.
     double keptUntilMs = 0;
+    // Clients whose build of it runs where another scheduler placed it
+    // (Want.running_on). Not queued while every follower is one of them.
+    std::vector<ClientId> elsewhere;
 };
 
 // What a give-back says: the worker takes no builds at all right now, or it
@@ -698,6 +701,7 @@ public:
         std::vector<std::string> features;
         double cpHintMs = 0;
         double lingerMs = 0; // see Want.linger_s
+        bool runsElsewhere = false; // see Want.running_on
     };
 
     // Caller handled the cache-hit case already.
@@ -739,8 +743,14 @@ public:
         // No longer than an assignment is held for a client anyway.
         slot->lingerMs = std::max(slot->lingerMs, std::min(info.lingerMs, holdMs));
         slot->cpHint = std::max(slot->cpHint, cpHintMs);
+        // What the client said in an earlier Want is over.
+        std::erase(slot->elsewhere, client);
         if (slot->worker != noWorker) {
             return {.drv = drv, .assigned = std::pair(slot->worker, slot->assignId)};
+        }
+        // Its build runs on a worker that another scheduler placed it on.
+        if (info.runsElsewhere) {
+            slot->elsewhere.push_back(client);
         }
         enqueue(drv);
         return {.drv = drv};
@@ -1479,8 +1489,17 @@ private:
     void enqueue(DrvId drv)
     {
         if (const auto & slot = entries.at(drv)) {
-            sys(slot->system).queue.set(drv, prio(*slot), slot->featureKey, slot->followers,
-                                        [this](ClientId client) -> Share { return shareOf(client); });
+            auto & queue = sys(slot->system).queue;
+            // Every follower's build of it runs elsewhere: in no queue until
+            // one of them, or another client, Wants it placed.
+            if (std::ranges::all_of(slot->followers, [&](ClientId client) -> bool {
+                    return std::ranges::contains(slot->elsewhere, client);
+                })) {
+                queue.erase(drv, slot->featureKey);
+                return;
+            }
+            queue.set(drv, prio(*slot), slot->featureKey, slot->followers,
+                      [this](ClientId client) -> Share { return shareOf(client); });
         }
     }
 

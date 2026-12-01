@@ -196,6 +196,14 @@ message Want {
   // follower still ends it at once. 0, the default: this client asks for
   // nothing.
   uint32 linger_s = 9;
+  // The worker this client's build of the drv runs on already, Wanted
+  // again because the client's stream ended (empty: none). A scheduler
+  // that has not placed the drv itself, such as one that took over from the
+  // one that did, does not place it for this client: it would not call the
+  // new placement. Another client's Want for the drv is placed as any
+  // other. Once the client gives that build up, it Wants the drv without
+  // this, and the drv is placed for it too.
+  string running_on = 12;
 }
 
 message Cancel {
