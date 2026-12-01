@@ -34,9 +34,10 @@
 #include <linux/prctl.h>
 #include <poll.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): sigaction is POSIX, not in <csignal>.
-#include <stdio.h> // NOLINT(modernize-deprecated-headers): flockfile is POSIX, not in <cstdio>.
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkdtemp is POSIX, not in <cstdlib>.
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -126,44 +127,23 @@ auto stateOf(int pid) -> char
     return end == std::string::npos ? '\0' : line.at(end + 2);
 }
 
-// What holds the child's log writer up.
+// What holds the child's log writer up: a line the pipe cannot hold.
 enum class Held : std::uint8_t {
-    untilAsleep, // stderr's lock, kept by a thread until the first thread sleeps in `leave`
-    byTheLeaver, // stderr's lock, kept by the first thread itself: for good
-    byAFullPipe, // a line the pipe cannot hold: for good, nobody reads the pipe
+    untilAsleep, // the pipe is read once the first thread sleeps in `leave`
+    byAFullPipe, // for good, nobody reads the pipe
 };
 
 // In the child, once its writer runs and before it logs its three lines.
-void holdUp(Held held, const std::atomic<bool> & leaving)
+void holdUp()
 {
-    if (held == Held::byAFullPipe) {
-        logLine(LogLevel::info, {{"fill", std::string(fillBytes, 'x')}});
-        return;
-    }
-    if (held == Held::byTheLeaver) {
-        flockfile(stderr);
-        return;
-    }
-    static std::atomic<bool> holds = false;
-    std::thread([self = getpid(), &leaving] -> void {
-        flockfile(stderr);
-        holds = true;
-        holds.notify_one();
-        while (!leaving || stateOf(self) != 'S') {
-            std::this_thread::yield();
-        }
-        funlockfile(stderr);
-    }).detach();
-    holds.wait(false);
+    logLine(LogLevel::info, {{"fill", std::string(fillBytes, 'x')}});
 }
 
 // The child. It starts the log writer with `grace`, holds it up, logs three
 // lines, the second through a scheduler's lock, says on `toldWrite` that
 // each of them returned, and leaves by `leave`.
-[[noreturn]] void logsAndLeaves(
-    Held held, std::chrono::milliseconds grace, int toldWrite, const std::function<void()> & leave)
+[[noreturn]] void logsAndLeaves(std::chrono::milliseconds grace, int toldWrite, const std::function<void()> & leave)
 {
-    static std::atomic<bool> leaving = false;
     // Runs after the writer's exit handler: a line logged once the writer
     // is gone is written by its caller, after the others, and what is then
     // written straight to stderr comes after them all.
@@ -194,12 +174,11 @@ void holdUp(Held held, const std::atomic<bool> & leaving)
     hel->set_max_jobs(2);
     disp.workerMsgs(worker, msgs);
     nixgrpc::startLogWriter(grace);
-    holdUp(held, leaving);
+    holdUp();
     logLine(LogLevel::info, {{"n", "1"}});
     disp.workerGone(worker);
     logLine(LogLevel::info, {{"n", "2"}});
     static_cast<void>(write(toldWrite, "", 1));
-    leaving = true;
     leave();
     _exit(notLeft);
 }
@@ -212,9 +191,10 @@ struct Left
     int status = 0; // as waitpid gave it
 };
 
-// A child of the test (logsAndLeaves) whose stderr is a pipe that nobody
-// reads before the child is gone. Only a child that is held up is waited
-// for `heldUpMs`, and then killed.
+// A child of the test (logsAndLeaves) whose stderr is a pipe. Held
+// untilAsleep, the pipe is read once the child's first thread is found
+// asleep after its lines; byAFullPipe, only once the child is gone. Only a child that is held up is
+// waited for `heldUpMs`, and then killed.
 auto leavesBy(const std::function<void()> & leave, Held held, std::chrono::milliseconds grace) -> Left
 {
     constexpr int heldUpMs = 60'000;
@@ -228,22 +208,41 @@ auto leavesBy(const std::function<void()> & leave, Held held, std::chrono::milli
     assert(child >= 0);
     if (child == 0) {
         dup2(errWrite, STDERR_FILENO);
-        logsAndLeaves(held, grace, toldWrite, leave);
+        logsAndLeaves(grace, toldWrite, leave);
     }
     close(errWrite);
     close(toldWrite);
     Left left;
+    std::array<char, chunkBytes> chunk{};
     // NOLINTBEGIN(misc-include-cleaner): <poll.h> has them.
     pollfd waits{.fd = toldRead, .events = POLLIN, .revents = 0};
     char byte = 0;
     left.returned = poll(&waits, 1, heldUpMs) == 1 && read(toldRead, &byte, 1) == 1;
-    // The child's end of this pipe closes when the child is gone.
-    left.gone = left.returned && poll(&waits, 1, heldUpMs) == 1;
+    if (left.returned && held == Held::untilAsleep) {
+        for (int i = 0; i < steps && !std::string_view("SZX").contains(stateOf(child)) && stateOf(child) != '\0'; i++) {
+            std::this_thread::yield();
+        }
+        // Read until the child is gone and the pipe ends.
+        pollfd data{.fd = errRead, .events = POLLIN, .revents = 0};
+        for (;;) {
+            if (poll(&data, 1, heldUpMs) != 1) {
+                break;
+            }
+            auto const got = read(errRead, chunk.data(), chunk.size());
+            if (got <= 0) {
+                left.gone = got == 0;
+                break;
+            }
+            left.said.append(chunk.data(), static_cast<size_t>(got));
+        }
+    } else {
+        // The child's end of this pipe closes when the child is gone.
+        left.gone = left.returned && poll(&waits, 1, heldUpMs) == 1;
+    }
     // NOLINTEND(misc-include-cleaner)
     if (!left.gone) {
         kill(child, SIGKILL);
     }
-    std::array<char, chunkBytes> chunk{};
     for (auto got = read(errRead, chunk.data(), chunk.size()); got > 0; got = read(errRead, chunk.data(), chunk.size())) {
         left.said.append(chunk.data(), static_cast<size_t>(got));
     }
@@ -472,6 +471,203 @@ void aForkedChildLogsOnlyItsOwn()
     std::filesystem::remove_all(dir);
 }
 
+// With no thread for the writer (EAGAIN, at a limit of threads), lines are
+// written by their callers: starting the writer does not throw. A child at
+// a limit of no processes of its user starts the writer, logs to a file of
+// its own, flushes and exits 0; the line must be in the file. Skipped where
+// a thread starts anyway (CAP_SYS_RESOURCE, CAP_SYS_ADMIN or root).
+void aLineWithNoThreadForItsWriterIsWritten()
+{
+    constexpr int skipped = 77;
+    std::string dir = (std::filesystem::temp_directory_path() / "logfmt-test-XXXXXX").string();
+    assert(mkdtemp(dir.data()) != nullptr);
+    auto const file = std::filesystem::path(dir) / "stderr";
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    pid_t const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        int const out = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600); // NOLINT(cppcoreguidelines-pro-type-vararg)
+        if (out < 0 || dup2(out, STDERR_FILENO) < 0) {
+            std::_Exit(2);
+        }
+        rlimit const none{.rlim_cur = 0, .rlim_max = 0};
+        static_cast<void>(setrlimit(RLIMIT_NPROC, &none));
+        bool started = true;
+        try {
+            std::thread([] -> void {}).join();
+        } catch (std::system_error &) {
+            started = false;
+        }
+        if (started) {
+            std::_Exit(skipped);
+        }
+        nixgrpc::startLogWriter(longGrace);
+        logLine(LogLevel::info, {{"event", "nothread"}});
+        nixgrpc::flushLog();
+        std::_Exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    std::ifstream stream(file);
+    std::string const text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    std::filesystem::remove_all(dir);
+    std::println("logfmt-test: no thread for the writer: status={:#x} logged={}", status, text.contains("event=nothread"));
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    if (WIFEXITED(status) && WEXITSTATUS(status) == skipped) {
+        return;
+    }
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0 && "starting the writer with no thread for it did not return");
+    assert(text.contains("event=nothread") && "a line logged with no thread for its writer is missing");
+}
+
+// How a child of crashesBy ended: its exit status.
+constexpr int kernelSent = 11; // the previous action ran with the kernel's siginfo
+constexpr int raisedAnew = 12; // the previous action ran with a raise's
+constexpr int wentOn = 13; // the signal had no effect
+
+// A child: the previous action of SIGSEGV and SIGBUS is the default, or one
+// that tells which siginfo it ran with; the writer starts, and `crash`
+// crashes it.
+auto crashesBy(void (*crash)(), bool byDefault) -> int
+{
+    static_cast<void>(std::fflush(stdout)); // a child that exits would write it again
+    pid_t const child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        struct sigaction own{};
+        own.sa_flags = SA_SIGINFO;
+        // NOLINTNEXTLINE(misc-include-cleaner): <signal.h> has siginfo_t.
+        own.sa_sigaction = [](int, siginfo_t * info, void *) -> void { _exit(info->si_code > 0 ? kernelSent : raisedAnew); };
+        struct sigaction byDefaultAction{};
+        byDefaultAction.sa_handler = SIG_DFL;
+        for (int const sig : {SIGSEGV, SIGBUS}) {
+            sigaction(sig, byDefault ? &byDefaultAction : &own, nullptr);
+        }
+        // No core dump: writing one, the process lingers after its crash.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl(2) is variadic.
+        static_cast<void>(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
+        nixgrpc::startLogWriter(longGrace);
+        crash();
+        _exit(wentOn);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return status;
+}
+
+// A fault the kernel raised recurs once the crash handler returns, with its
+// own siginfo for the previous action (and a core): it is not raised anew.
+// A memory error that needs no action (SIGBUS, BUS_MCEERR_AO) does not recur,
+// so it is raised anew, and the process dies of it as with no handler.
+void aKernelFaultTakesItsCourse()
+{
+    auto const fault = crashesBy(
+        [] -> void {
+            auto const page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            void * const where = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (where != MAP_FAILED) {
+                *static_cast<volatile char *>(where) = 1;
+            }
+        },
+        false);
+    auto const memoryError = crashesBy(
+        [] -> void {
+            siginfo_t info{}; // NOLINT(misc-include-cleaner): <signal.h> has it.
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_MCEERR_AO;
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): syscall(2) is variadic.
+            static_cast<void>(syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), SIGBUS, &info));
+        },
+        true);
+    std::println("logfmt-test: kernel fault: status={:#x}; memory error: status={:#x}", fault, memoryError);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFEXITED(fault) && WEXITSTATUS(fault) == kernelSent && "a fault the kernel raised was raised anew");
+    // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
+    assert(WIFSIGNALED(memoryError) && WTERMSIG(memoryError) == SIGBUS && "a memory error that needs no action left the process going");
+}
+
+// The writer is a thread of ours named log-writer, so that /proc tells it
+// from the threads that log.
+void theWriterIsNamed()
+{
+    bool named = false;
+    for (int i = 0; i < steps && !named; i++) {
+        named = std::ranges::any_of(
+            tasks(getpid()), [](const std::string & task) -> bool { return firstLine(task + "/comm") == "log-writer"; });
+        std::this_thread::yield();
+    }
+    assert(named && "no thread of ours is named log-writer");
+}
+
+// The log writer holds no lock while our stderr's reader holds up its
+// write: a thread that writes to stderr itself (Nix's logger, gRPC's) then
+// waits in a write of its own, not on a lock behind the writer. With our
+// stderr a full pipe and the writer found asleep writing a line, another
+// thread writes with stdio: it must be found asleep writing, not on a
+// futex three readings running.
+void aStalledWriterHoldsNoLock()
+{
+    constexpr size_t chunkBytes = 65536;
+    std::array<int, 2> err{};
+    assert(pipe2(err.data(), O_CLOEXEC) == 0);
+    auto const [errRead, errWrite] = err;
+    std::string const room(static_cast<size_t>(fcntl(errWrite, F_GETPIPE_SZ)), '\0'); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(misc-include-cleaner): ssize_t comes from <sys/types.h>.
+    assert(write(errWrite, room.data(), room.size()) == static_cast<ssize_t>(room.size()));
+    nixgrpc::flushLog();
+    int const ourStderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    assert(ourStderr >= 0 && dup2(errWrite, STDERR_FILENO) >= 0);
+    // No assertion may fail while our stderr is the pipe.
+    logLine(LogLevel::info, {{"event", "held"}});
+    auto const writerWrites = [] -> bool {
+        return std::ranges::any_of(tasks(getpid()), [](const std::string & task) -> bool {
+            return firstLine(task + "/comm") == "log-writer" && writesToStderr(task);
+        });
+    };
+    bool writerHeld = false;
+    for (int i = 0; i < steps && !writerHeld; i++) {
+        writerHeld = writerWrites();
+        std::this_thread::yield();
+    }
+    std::atomic<int> otherTid = 0;
+    std::thread other([&] -> void {
+        otherTid = gettid();
+        static_cast<void>(std::fputs("logfmt-test: direct\n", stderr));
+    });
+    bool writes = false;
+    bool locked = false;
+    int onAFutex = 0;
+    for (int i = 0; writerHeld && i < steps && !writes && !locked; i++) {
+        auto const task = "/proc/self/task/" + std::to_string(otherTid);
+        writes = otherTid != 0 && writesToStderr(task);
+        onAFutex = otherTid != 0 && waitsOnAFutex(task) ? onAFutex + 1 : 0;
+        locked = onAFutex == 3;
+        std::this_thread::yield();
+    }
+    std::string stalled;
+    std::thread reader([&] -> void {
+        std::array<char, chunkBytes> chunk{};
+        for (ssize_t got = 0; (got = read(errRead, chunk.data(), chunk.size())) > 0;) {
+            stalled.append(chunk.data(), static_cast<size_t>(got));
+        }
+    });
+    other.join();
+    nixgrpc::flushLog();
+    dup2(ourStderr, STDERR_FILENO);
+    close(ourStderr);
+    close(errWrite);
+    reader.join();
+    close(errRead);
+    std::println("logfmt-test: no lock: writerHeld={} writes={} locked={}", writerHeld, writes, locked);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(writerHeld && "the log writer was never found writing to the full pipe");
+    assert(writes && !locked && "a thread writing to stderr waited on a lock behind the log writer");
+    assert(stalled.contains("event=held") && stalled.contains("logfmt-test: direct"));
+}
+
 } // namespace
 
 auto main() -> int
@@ -496,11 +692,9 @@ try {
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         leavesWithItsLines([sig] -> void { static_cast<void>(::raise(sig)); }, sig, " n=2\n");
     }
-    // Its stderr is full and nobody reads it, or the thread that crashes
-    // holds the lock the writer needs: the crash waits out its grace with
-    // no line written, or somewhat longer, and ends.
+    // Its stderr is full and nobody reads it: the crash waits out its grace
+    // with no line written, or somewhat longer, and ends.
     aCrashEnds(Held::byAFullPipe, shortGrace);
-    aCrashEnds(Held::byTheLeaver, shortGrace);
     aCrashWaitsForAWriterThatWrites();
     // The writer has written every line and sleeps when the exit begins:
     // the exit must wake it.
@@ -511,8 +705,12 @@ try {
         },
         0,
         " n=3\nleft\n");
+    aLineWithNoThreadForItsWriterIsWritten();
+    aKernelFaultTakesItsCourse();
     // Last: it starts our own writer.
     nixgrpc::startLogWriter(longGrace);
+    theWriterIsNamed();
+    aStalledWriterHoldsNoLock();
     aForkedChildLogsOnlyItsOwn();
     return 0;
 } catch (std::exception &) {

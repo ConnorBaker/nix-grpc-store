@@ -12,13 +12,14 @@
 #include <optional>
 #include <span>
 #include <cstdint>
-#include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <format>
 #include <initializer_list>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -105,7 +106,7 @@ public:
         if (!running) {
             // No writer, not yet or no more: written by its caller, one
             // write at a time, after every line queued before.
-            static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
+            put(text);
             return;
         }
         lines.push_back(std::move(text));
@@ -127,7 +128,13 @@ public:
     void start(std::chrono::milliseconds crashGrace)
     {
         std::scoped_lock const lock(mutex);
-        writer = std::thread([this] -> void { write(); });
+        try {
+            writer = std::thread([this] -> void { write(); });
+        } catch (std::system_error &) {
+            // No thread for a writer (EAGAIN, at a limit of threads): each
+            // line is written by its caller, as before the writer starts.
+            return;
+        }
         running = true;
         crashTicks = crashGrace.count();
         static_cast<void>(std::atexit([] -> void { get().close(); }));
@@ -173,8 +180,29 @@ private:
     bool closed = false;
     std::thread writer;
 
+    // With write(2), not stdio: while our stderr's reader holds this up, it
+    // holds no lock another writer of stderr would wait for, so a thread that
+    // waits for stderr sleeps in a write of its own. A line that cannot be
+    // written is lost, as fwrite loses it.
+    static void put(std::string_view text) noexcept
+    {
+        while (!text.empty()) {
+            auto const wrote = ::write(STDERR_FILENO, text.data(), text.size());
+            if (wrote < 0 && errno == EINTR) {
+                continue;
+            }
+            if (wrote <= 0) {
+                return;
+            }
+            text.remove_prefix(static_cast<size_t>(wrote));
+        }
+    }
+
     void write()
     {
+#ifdef __linux__ // macOS names only the calling thread, with one argument
+        static_cast<void>(::pthread_setname_np(::pthread_self(), "log-writer"));
+#endif
         std::unique_lock lock(mutex);
         for (;;) {
             queued.wait(lock, [this] -> bool { return !lines.empty() || closed; });
@@ -185,7 +213,7 @@ private:
             std::string const text = std::move(lines.front());
             lines.pop_front();
             lock.unlock();
-            static_cast<void>(std::fwrite(text.data(), 1, text.size(), stderr));
+            put(text);
             lock.lock();
             ++written;
             drained.notify_all();
@@ -258,19 +286,32 @@ inline void flushLog()
 // each is written by its caller. From now on a normal exit writes the lines
 // logged before it goes on, and so does one of five fatal signals, while
 // they are written: until `crashGrace` or somewhat longer passes with no
-// line written; it then takes its previous action, raised again. Call it once, where a thread may
-// start: the sandbox refuses to apply once a second thread runs.
+// line written. The signal then takes its previous action: raised anew,
+// unless the fault itself recurs, with its own siginfo, once the handler
+// returns, as one the kernel raised (si_code > 0) does but for a memory
+// error that needs no action (BUS_MCEERR_AO). Call it once, where a thread
+// may start: the sandbox refuses to apply once a second thread runs.
 inline void startLogWriter(std::chrono::milliseconds crashGrace)
 {
     StderrLines::get().start(crashGrace);
     static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         struct sigaction act{};
-        act.sa_handler = [](int signo) -> void {
+        act.sa_flags = SA_SIGINFO;
+        act.sa_sigaction = [](int signo, siginfo_t * info, void *) -> void {
             StderrLines::flushOnCrash();
             sigaction(signo, &previous.at(static_cast<size_t>(signo)), nullptr);
-            static_cast<void>(::raise(signo));
+            bool const recurs = info != nullptr && info->si_code > 0;
+#ifdef __linux__ // macOS has no memory error that needs no action
+            bool const needsNoAction = signo == SIGBUS && info != nullptr && info->si_code == BUS_MCEERR_AO;
+#else
+            bool const needsNoAction = false;
+#endif
+            if (!recurs || needsNoAction) {
+                static_cast<void>(::raise(signo));
+            }
         };
+        sigemptyset(&act.sa_mask);
         sigaction(sig, &act, &previous.at(static_cast<size_t>(sig)));
     }
 }
