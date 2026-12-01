@@ -1893,11 +1893,12 @@ rec {{
 /// A planned job misses the output of a job of its own run, whose NAR the
 /// bucket lost after it was built: no plan names a producer for that. The
 /// first miss uploads the closure again, the second finds the producer among
-/// the input derivations, where it is done already, and the third fails the
-/// job. `held` keeps the job back until the NAR is gone, and the pins send
-/// every placement of the job to worker2, which never had the input.
+/// the input derivations, where it is done already, and each later one gives
+/// the job back to the scheduler, until reschedule-retries ends it. `held`
+/// keeps the job back until the NAR is gone, and the pins send every
+/// placement of the job to worker2, which never had the input.
 #[test]
-fn an_input_that_stays_lost_fails_its_user_at_the_third_miss() {
+fn an_input_that_stays_lost_fails_its_user_after_reschedule_retries() {
     farm_ready();
     let file = "/root/lostagain.nix";
     write_file(
@@ -1964,9 +1965,10 @@ fn an_input_that_stays_lost_fails_its_user_at_the_third_miss() {
         "not one lookup for {input}: {out}"
     );
     assert!(
-        out.contains(&format!("input '{input}' is missing on the farm")),
-        "the third miss of {input} did not fail the job: {out}"
+        out.contains(&format!("input '{input}' is still missing on the farm, asking the scheduler again")),
+        "the third miss of {input} did not give the job back: {out}"
     );
+    assert!(out.contains("gave up after"), "reschedule-retries did not end the job: {out}");
     // The lookup found the input's job done: no worker built it a second time.
     let builds: usize = WORKERS
         .into_iter()
