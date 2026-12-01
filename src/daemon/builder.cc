@@ -47,7 +47,7 @@ Builder::Builder(Config config, Metrics & metrics)
     , maxJobs_(this->config.maxJobs)
     , farm_(this->config.farm)
 {
-    for (auto const why : {Unavailable::stopping, Unavailable::localDaemonDown}) {
+    for (auto const why : {Unavailable::stopping, Unavailable::lowDisk, Unavailable::localDaemonDown}) {
         metrics.unavailable(name(why), false);
     }
 }
