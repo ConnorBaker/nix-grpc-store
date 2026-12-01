@@ -98,6 +98,7 @@ stdenv.mkDerivation {
         ../../tests/retry-test.cc
         ../../tests/scheduler-test.cc
         ../../tests/machines-test.cc
+        ../../tests/lease-invariants-test.cc
         ../../tests/dispatcher-test.cc
         ../../tests/http-test.cc
         ../../tests/max-jobs-test.cc

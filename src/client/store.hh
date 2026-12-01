@@ -179,7 +179,28 @@ public:
     // answers it and caches the trust flag, no tunnel needed. TCP-level
     // failures are retried for connect-timeout so a balancer or worker
     // restart does not fail the build; TLS rejections fail at once.
-    void connect() override { isTrustedClient(); }
+    // With release-lease, `nix store info` ends the grpc-lease setting's
+    // lease first: the id comes from the settings (NIX_CONFIG, say), not
+    // from the store URL on the command line, where any user can read it.
+    void connect() override {
+      if (config->releaseLease.get()) {
+        auto const lease = nixgrpc::leaseId();
+        if (lease.empty()) {
+          throw Error("release-lease: no lease to end, the grpc-lease setting is empty");
+        }
+        auto const builds = releaseLease(lease);
+        notice(
+            "released lease %s on %s: %d builds",
+            lease.substr(0, nixgrpc::leaseIdShown),
+            config->authority.to_string(),
+            builds);
+      }
+      isTrustedClient();
+    }
+
+    // Release (proto/nix_remote.proto) on a Schedule stream of its own: the
+    // number of builds the lease held, once the scheduler answers.
+    auto releaseLease(const std::string & lease) -> uint32_t;
 
     // The tunnel is for trusted callers only, `nix store info` is for all.
     auto getVersion() -> std::optional<std::string> override {

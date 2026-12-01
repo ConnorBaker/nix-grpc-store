@@ -28,6 +28,12 @@ namespace nixgrpc {
 // The `grpc-linger` setting (store-config.cc): seconds every Want asks the
 // scheduler to keep its build once this client leaves (Want.linger_s).
 auto lingerSeconds() -> unsigned;
+// The `grpc-lease` setting (store-config.cc): whose promise that is (Want.lease_id).
+auto leaseId() -> std::string;
+// How much of a lease id a notice shows: whoever knows the id can end that
+// lease, and a notice ends up in logs others read (the scheduler's journal
+// shows as much, dispatcher.cc's leaseIdLogged).
+constexpr size_t leaseIdShown = 8;
 } // namespace nixgrpc
 
 // The one way into nix-grpc-store-impl: defined there (store.cc), looked up
@@ -112,6 +118,11 @@ private:
         4,
         "nar-connections",
         "Number of parallel TCP connections used for NAR downloads."};
+
+    Setting<bool> releaseLease{this, false, "release-lease",
+        "End the lease the `grpc-lease` setting names on the scheduler when the store connects, as "
+        "`nix store info` does: builds kept only for it are let go. Fails unless `grpc-lease` is set "
+        "and the scheduler answers."};
 
 public:
     explicit GrpcStoreConfig(const Params & params)
