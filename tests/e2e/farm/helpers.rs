@@ -1,4 +1,5 @@
 use std::sync::Once;
+use std::thread;
 
 use crate::harness::*;
 
@@ -327,33 +328,55 @@ pub fn wait_building(unit: &str) {
     });
 }
 
-/// DEP's `input` for `tag`, needing vip: built on the client (which offers
-/// vip for that build only), uploaded to worker1 alone, which publishes it
-/// to niks3, then deleted from the client and worker1. Worker1 never asked
-/// a substituter for it. Returns its store path.
-pub fn input_only_in_the_cache(tag: &str) -> String {
+/// DEP's `input` for `tag`, needing vip, with other bytes on every build if
+/// `nondet`: built on the client (which offers vip for that build only),
+/// uploaded to worker1 alone, which publishes it to niks3, then deleted from
+/// the client and worker1. Worker1 never asked a substituter for it. Returns
+/// its store path. A `held` input runs until released (release_slow), on
+/// the client too, which this releases.
+pub fn input_only_in_the_cache(tag: &str, nondet: bool, held: bool) -> String {
     let dep = expr("DEP");
-    let inp = succeed(
-        CLIENT,
-        &[
-            "nix-build",
-            "--no-out-link",
-            "--option",
-            "extra-system-features",
-            "vip",
-            &dep,
-            "-A",
-            "input",
-            "--argstr",
-            "tag",
-            tag,
-            "--arg",
-            "features",
-            r#"["vip"]"#,
-        ],
-    )
-    .trim()
-    .to_string();
+    let build = || {
+        succeed(
+            CLIENT,
+            &[
+                "nix-build",
+                "--no-out-link",
+                "--option",
+                "extra-system-features",
+                "vip",
+                &dep,
+                "-A",
+                "input",
+                "--argstr",
+                "tag",
+                tag,
+                "--arg",
+                "features",
+                r#"["vip"]"#,
+                "--arg",
+                "nondet",
+                if nondet { "true" } else { "false" },
+                "--arg",
+                "held",
+                if held { "true" } else { "false" },
+            ],
+        )
+        .trim()
+        .to_string()
+    };
+    let inp = if held {
+        thread::scope(|s| {
+            let built = s.spawn(build);
+            retry(&[], "the held input building on the client", || {
+                built.is_finished() || run(CLIENT, BUILDER).code == 0
+            });
+            run(CLIENT, &["pkill", "-f", BUILDER[2]]);
+            built.join().expect("the build of the held input")
+        })
+    } else {
+        build()
+    };
     succeed(
         CLIENT,
         &[
@@ -404,8 +427,9 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$2")" = 404"#,
 }
 
 /// `nix build` of DEP's `job` for `tag` through `store`, its input needing
-/// vip and the job `job_features`.
-pub fn build_dep_job(store: &str, tag: &str, job_features: &str) -> Out {
+/// vip (and `nondet` as in input_only_in_the_cache) and the job
+/// `job_features`.
+pub fn build_dep_job(store: &str, tag: &str, job_features: &str, nondet: bool) -> Out {
     run(
         CLIENT,
         &[
@@ -430,6 +454,9 @@ pub fn build_dep_job(store: &str, tag: &str, job_features: &str) -> Out {
             "--arg",
             "jobFeatures",
             job_features,
+            "--arg",
+            "nondet",
+            if nondet { "true" } else { "false" },
         ],
     )
 }

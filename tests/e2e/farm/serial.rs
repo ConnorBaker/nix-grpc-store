@@ -1264,8 +1264,21 @@ fn x_nix_worker_picks_the_worker_on_every_system() {
 /// free, or one user starts after the rebuild.
 #[test]
 fn an_input_whose_nar_the_cache_lost_is_built_again() {
+    users_of_a_lost_input("lostnar", false);
+}
+
+/// As above, but the input has other bytes on every build, so niks3 puts up
+/// a narinfo for the rebuild's NAR. worker2's nix-daemon, which kept the old
+/// narinfo when it missed the input, looks the input up again.
+#[test]
+fn an_input_whose_nar_the_cache_lost_is_built_again_with_other_bytes() {
+    users_of_a_lost_input("lostnondet", true);
+}
+
+fn users_of_a_lost_input(tag: &str, nondet: bool) {
     farm_ready();
-    let (tag, dep) = ("lostnar", expr("DEP"));
+    let dep = expr("DEP");
+    let nondet = if nondet { "true" } else { "false" };
     // vip pins it to worker1; copying it there publishes it to niks3.
     let input = succeed(
         CLIENT,
@@ -1284,6 +1297,9 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
             "--arg",
             "features",
             r#"["vip"]"#,
+            "--arg",
+            "nondet",
+            nondet,
         ],
     )
     .trim()
@@ -1307,7 +1323,7 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     let lost = |w| events(w, "input_lost");
     let (lost1, lost2) = (lost(WORKER1), lost(WORKER2));
     let users = format!(
-        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; }}).job) [ "vip" "w2" ]"#
+        r#"map (f: (import {dep} {{ tag = "{tag}"; salt = f; features = [ "vip" ]; jobFeatures = [ f ]; nondet = {nondet}; }}).job) [ "vip" "w2" ]"#
     );
     let o = run(
         CLIENT,
@@ -1340,17 +1356,322 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
     );
 }
 
+fn farm_gives(path: &str) {
+    let got = run(CLIENT, &["nix", "path-info", "--store", &envoy(), path]);
+    assert_eq!(
+        got.code,
+        0,
+        "the farm cannot give {path}: {}",
+        got.combined()
+    );
+}
+
+/// An input the farm counts as held whose NAR the cache lost: the dependant
+/// below `tag`'s job cannot get it anywhere. Returns its path and NAR.
+fn lost_input(tag: &str, nondet: bool, held: bool) -> (String, String) {
+    let inp = input_only_in_the_cache(tag, nondet, held);
+    let nar = nar_of(&inp);
+    lose(&nar);
+    // The farm still counts it as held: niks3 lists it as a closure root.
+    succeed(
+        CLIENT,
+        &["nix-store", "--store", &envoy(), "--check-validity", &inp],
+    );
+    (inp, nar)
+}
+
+#[test]
+fn lost_input_is_built_for_its_user_on_the_same_worker() {
+    farm_ready();
+    let (inp, nar) = lost_input("lostsame", false, false);
+    // Nothing drains here, so a give-back of worker1's own is a placement
+    // that expired unclaimed (Builder::tick).
+    let no_shows = || events(WORKER1, "give_back");
+    let no_shows0 = no_shows();
+    let built = build_dep_job(&envoy(), "lostsame", r#"["vip"]"#, false);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    assert_eq!(holders(&inp), [WORKER1]);
+    // Published with niks3 checking the bucket, which took the NAR again.
+    assert_eq!(cache_status(&nar), "200");
+    // Worker1, the only vip builder, has one slot. Its user, given back and
+    // placed again while it waited, was cancelled: the input's build did not
+    // wait for that placement to expire.
+    assert_eq!(no_shows() - no_shows0, 0, "a placement expired unused");
+    farm_gives(built.stdout.trim());
+}
+
+#[test]
+fn lost_input_rebuilt_on_one_worker_reaches_its_user_on_another() {
+    farm_ready();
+    let (inp, nar) = lost_input("lostcross", false, false);
+    // The input builds on worker1 alone (vip), its user on worker2 alone (w2).
+    let built = build_dep_job(&envoy(), "lostcross", r#"["w2"]"#, false);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    assert_eq!(cache_status(&nar), "200");
+    // Built on worker1, fetched from the cache by worker2.
+    assert_eq!(holders(&inp), WORKERS);
+    farm_gives(built.stdout.trim());
+}
+
+#[test]
+fn lost_input_rebuilt_with_other_bytes_reaches_its_user_on_another() {
+    farm_ready();
+    // As the test above, but the input has other bytes on every build, so
+    // its rebuild's NAR is another object than the one the cache lost.
+    let (inp, nar) = lost_input("lostbytes", true, false);
+    let built = build_dep_job(&envoy(), "lostbytes", r#"["w2"]"#, true);
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    // The cache's narinfo names the rebuild's NAR now, which it has.
+    let rebuilt = nar_of(&inp);
+    assert_ne!(rebuilt, nar, "the rebuild has the same bytes");
+    assert_eq!(cache_status(&rebuilt), "200");
+    assert_eq!(holders(&inp), WORKERS);
+    farm_gives(built.stdout.trim());
+}
+
+/// From the last of a run's builds to its client's exit, which has only
+/// its outputs to fetch then (about 0.6 s, from its last BuildDerivation to
+/// its disconnect), counted in the polls of `retry` (harness.rs POLL,
+/// 100 ms apart): 120 s at the least. Counted, not timed: a pause of the
+/// whole sandbox (a farm freezing it) pauses the client too, and spends at
+/// most one poll of it, the sleep that spans it ending at the thaw.
+const LAST_BUILD_TO_EXIT_POLLS: u32 = 1200;
+
+/// From the input's rebuild running to both its users having missed it
+/// (the second miss came about 1.5 s after the rebuild was placed), counted
+/// in the same polls: 120 s at the least.
+const BOTH_MISSED_POLLS: u32 = 1200;
+
+#[test]
+fn lost_input_missed_by_two_users_at_once_is_built_once() {
+    farm_ready();
+    // Held: its rebuild runs until both users missed it. A user that comes
+    // to the input once its rebuild is in the cache gets it on the retry
+    // without cached narinfos (gatherInputs), and misses nothing.
+    let (inp, nar) = lost_input("losttwo", false, true);
+    let lost = |w| events(w, "input_lost");
+    let (lost1, lost2) = (lost(WORKER1), lost(WORKER2));
+    let builds = || events(WORKER1, "built") + events(WORKER2, "built");
+    let builds0 = builds();
+    // One user per worker, so both try the input at once.
+    let users = format!(
+        r#"map (u: (import {} {{ tag = "losttwo"; salt = u.salt; features = [ "vip" ]; jobFeatures = u.features; held = true; }}).job) [ {{ salt = "1"; features = [ "vip" ]; }} {{ salt = "2"; features = [ "w2" ]; }} ]"#,
+        expr("DEP")
+    );
+    let built = std::thread::scope(|s| {
+        let built = s.spawn(|| {
+            run(
+                CLIENT,
+                &[
+                    "nix",
+                    "build",
+                    "-L",
+                    "--no-link",
+                    "--print-out-paths",
+                    "--store",
+                    &envoy(),
+                    "--eval-store",
+                    "auto",
+                    "--impure",
+                    "--expr",
+                    &users,
+                ],
+            )
+        });
+        // The rebuild, on worker1 alone (vip), is released once it runs and
+        // both users missed the input. A user that never names it leaves the
+        // rebuild held, and the client with it: once the rebuild has run for
+        // `BOTH_MISSED_POLLS`, it is released, the client stopped, and the
+        // test failed. Polls count only while the rebuild runs: a rebuild
+        // that never starts still waits here.
+        let mut fault = None;
+        let mut polls = 0;
+        retry(&[], "both users missed the input, its rebuild running", || {
+            if built.is_finished() {
+                return true;
+            }
+            if fault.is_none() {
+                let running = run(WORKER1, BUILDER).code == 0;
+                if running && lost(WORKER1) > lost1 && lost(WORKER2) > lost2 {
+                    return true;
+                }
+                polls += u32::from(running);
+                if polls > BOTH_MISSED_POLLS {
+                    fault = Some(format!(
+                        "not both users missed the input {BOTH_MISSED_POLLS} polls into its rebuild"
+                    ));
+                }
+            }
+            if fault.is_some() {
+                release_slow();
+                run(CLIENT, &["pkill", "-f", "nix buil[d] -L --no-link"]);
+            }
+            false
+        });
+        // Released until the users' build is over. Once the input and its
+        // two users are built, a client waiting on a job nobody answers, or
+        // on a further build, gives no event: it fails the test once it
+        // outlives them by `LAST_BUILD_TO_EXIT_POLLS`, and is stopped, so
+        // the test ends instead of holding its VM. A run that hangs before
+        // its third build still waits here.
+        let mut polls = 0;
+        retry(&[], "the users' build over, its held builds released", || {
+            if built.is_finished() {
+                return true;
+            }
+            if fault.is_none() {
+                release_slow();
+                if builds() - builds0 >= 3 {
+                    polls += 1;
+                }
+                if polls > LAST_BUILD_TO_EXIT_POLLS && !built.is_finished() {
+                    fault = Some(format!(
+                        "the client still running {LAST_BUILD_TO_EXIT_POLLS} polls after its last build"
+                    ));
+                }
+            }
+            if fault.is_some() {
+                run(CLIENT, &["pkill", "-f", "nix buil[d] -L --no-link"]);
+            }
+            false
+        });
+        // A client stopped here panics its thread (its command killed),
+        // with its output: the fault is the test's failure.
+        let built = built.join();
+        if let Some(fault) = fault {
+            panic!("{fault}");
+        }
+        built.expect("the users' build")
+    });
+    assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
+    assert!(
+        lost(WORKER1) > lost1 && lost(WORKER2) > lost2,
+        "not both users missed {inp}"
+    );
+    // Each user that missed it says so, but the run builds it once: the
+    // input and the two users are the only builds.
+    assert!(
+        built.stderr.contains(&format!("farm lacks '{inp}'")),
+        "{inp} was not built anew: {}",
+        built.stderr
+    );
+    let anew = builds() - builds0;
+    assert_eq!(anew, 3, "{anew} builds for the input and its two users: {}", built.stderr);
+    assert_eq!(cache_status(&nar), "200");
+    let outs: Vec<&str> = built.stdout.split_whitespace().collect();
+    assert_eq!(outs.len(), 2, "{}", built.stdout);
+    for out in outs {
+        farm_gives(out);
+    }
+}
+
+#[test]
+fn an_input_a_substituter_offers_unsigned_is_built() {
+    farm_ready();
+    let dep = expr("DEP");
+    let offer = env("NGS_OFFER_URL");
+    let tag = "offered2";
+    // The input, built on the client only, then offered unsigned and deleted there.
+    let inp = succeed(
+        CLIENT,
+        &[
+            "nix-build",
+            "--no-out-link",
+            &dep,
+            "-A",
+            "input",
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    let inp = inp.trim();
+    succeed(CLIENT, &["nix", "copy", "--to", &offer, inp]);
+    succeed(CLIENT, &["nix-store", "--delete", inp]);
+    for w in WORKERS {
+        fail(w, &["test", "-e", inp]);
+        let dry = succeed(
+            w,
+            &[
+                "sh",
+                "-c",
+                r#"NIX_REMOTE=daemon nix-store --realise --dry-run "$1" 2>&1"#,
+                "sh",
+                inp,
+            ],
+        );
+        assert!(
+            dry.contains("will be fetched"),
+            "{} is not offered {inp}: {dry}",
+            w.0
+        );
+    }
+    // No builder can fetch the input, so the build must make it first.
+    let built = run(
+        CLIENT,
+        &[
+            "nix",
+            "build",
+            "-L",
+            "--no-link",
+            "--print-out-paths",
+            "--store",
+            &envoy(),
+            "--eval-store",
+            "auto",
+            "-f",
+            &dep,
+            "job",
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    );
+    assert_eq!(
+        built.code, 0,
+        "the build on an input offered unsigned failed: {}",
+        built.stderr
+    );
+    for path in [inp, built.stdout.trim()] {
+        let got = run(
+            CLIENT,
+            &["nix", "path-info", "--store", &envoy(), path],
+        );
+        assert_eq!(
+            got.code,
+            0,
+            "the farm cannot give {path}: {}",
+            got.combined()
+        );
+    }
+}
+
 /// An input whose narinfo the bucket lost, while niks3 still holds it, is
 /// named and built anew.
 #[test]
 fn an_input_whose_narinfo_the_cache_lost_is_built_again() {
     farm_ready();
     let tag = "lostinfo";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
     let lost = || events(WORKER1, "input_lost");
     let lost0 = lost();
-    let built = build_dep_job(&envoy(), tag, r#"["vip"]"#);
+    let built = build_dep_job(&envoy(), tag, r#"["vip"]"#, false);
     assert_eq!(built.code, 0, "the build failed: {}", built.stderr);
     assert!(
         built.stderr.contains(&format!("farm lacks '{inp}'")),
@@ -1370,7 +1691,7 @@ fn an_input_whose_narinfo_the_cache_lost_is_built_again() {
 fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
     farm_ready();
     let tag = "dropped";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     let narinfo = format!("{}.narinfo", &inp["/nix/store/".len()..][..32]);
     let nar = nar_of(&inp);
     // Offered by the other substituter too, signed with the cache's key,
@@ -1549,13 +1870,13 @@ impl Drop for NarRefused {
 fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     farm_ready();
     let tag = "fetchfail";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     let store = format!("{}&reschedule-retries=2", envoy());
     let count = |kind| events(WORKER1, kind);
     let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
     let failed = {
         let _refused = NarRefused::new(&nar_of(&inp));
-        build_dep_job(&store, tag, r#"["vip"]"#)
+        build_dep_job(&store, tag, r#"["vip"]"#, false)
     };
     let failed_at = Instant::now();
     assert!(
@@ -1587,7 +1908,7 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     // connection of its own while the ones that failed still shun the cache.
     let mut last = String::new();
     retry(&[], "the build gets the input again", || {
-        let o = build_dep_job(&store, tag, r#"["vip"]"#);
+        let o = build_dep_job(&store, tag, r#"["vip"]"#, false);
         last = o.stderr;
         o.code == 0
     });
@@ -1919,6 +2240,7 @@ rec {{
         ],
     );
     succeed(WORKER1, &["nix-store", "--delete", &input]);
+    let nar = nar_of(&input);
     lose_nar(&input);
     let hook = hook();
     let mut cmd = vec![
@@ -1951,6 +2273,7 @@ rec {{
         out.contains("exit code 7"),
         "the hook did not get the job's own result: {out}"
     );
+    assert_eq!(cache_status(&nar), "200");
 }
 
 /// A planned job misses the output of a job of its own run, whose NAR the
