@@ -127,6 +127,15 @@ volatile std::sig_atomic_t nixgrpc::stopSignal = 0;
 
 namespace {
 using nixgrpc::stopSignal;
+// A successor took the node over (takeover.hh): the handlers answer as after
+// a SIGTERM.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): read by the RPC handlers.
+std::atomic<bool> nodeHandedOver{false};
+
+auto stopping() -> bool
+{
+    return stopSignal != 0 || nodeHandedOver;
+}
 // SIGHUP count: each one asks the builder to read nix's max-jobs anew.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): signal handler.
 volatile std::sig_atomic_t reloadSignal = 0;
@@ -259,7 +268,7 @@ private:
         } catch (Unavailable & err) {
             return {grpc::StatusCode::UNAVAILABLE, err.what()};
         } catch (std::exception & err) {
-            if (stopSignal != 0) {
+            if (stopping()) {
                 return {grpc::StatusCode::UNAVAILABLE, std::string("worker shutting down: ") + err.what()};
             }
             if (dynamic_cast<const nixgrpc::ClientGone *>(&err) != nullptr
@@ -1741,6 +1750,7 @@ void takeOverStep(
         // Our scheduler's clients reconnect, to the successor's.
         coord.restarting();
         gen.handedOver = true;
+        nodeHandedOver = true;
         logLine(LogLevel::info, {{"event", "handed_over"}, {"pid", peer}});
         try {
             offer.accept(gen.olderFds());
@@ -1818,7 +1828,11 @@ void serve(
                 reloaded = reloadSignal;
                 coord.reloadNixConfig();
             }
-            coord.tick();
+            // While a successor starts, the unavailable builder's tick would
+            // give back what it may still serve if the takeover fails.
+            if (!gen.paused()) {
+                coord.tick();
+            }
             service.tick();
         } else {
             if (!draining) {

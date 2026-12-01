@@ -56,7 +56,8 @@ void applyNotifyEnv(std::string_view env)
         auto const line = env.substr(0, end);
         env.remove_prefix(std::min(end + 1, env.size()));
         auto const sep = line.find('=');
-        if (std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
+        // A line without '=' sets nothing.
+        if (sep == std::string_view::npos || std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
             continue;
         }
         // NOLINTNEXTLINE(concurrency-mt-unsafe): before any thread starts.
@@ -339,8 +340,17 @@ auto Predecessor::ready(std::chrono::milliseconds patience) -> std::vector<Link>
     nix::Pipe token;
     token.create();
     sendFds(sock.get(), readyMsg, {token.readSide.get()});
-    if (!readable(sock.get(), patience)) {
-        throw nix::Error("takeover: process %d did not let go", pid_);
+    // A signal ends a wait early: wait on until `patience` is over.
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    for (;;) {
+        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (readable(sock.get(), std::max(left, std::chrono::milliseconds(0)))) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw nix::Error("takeover: process %d did not let go", pid_);
+        }
     }
     auto [msg, passed] = receive(sock.get());
     if (msg != okMsg) {
@@ -381,10 +391,19 @@ Detached::Detached()
     if (child > 0) {
         // systemd's control process. Once it has reaped the child between
         // them, the kernel has given the daemon to the manager: it says so.
+        // A signal does not end its waits: only the daemon's verdict, or
+        // systemd's SIGKILL, ends the reload.
         verdictPipe.writeSide.close();
-        ::waitpid(child, nullptr, 0);
+        while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+        }
         static_cast<void>(::write(reloadPipe.writeSide.get(), &byte, 1));
-        ::_exit(::read(verdictPipe.readSide.get(), &byte, 1) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+        for (;;) {
+            auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
+            if (len < 0 && errno == EINTR) {
+                continue;
+            }
+            ::_exit(len == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+        }
     }
     // Only the control process may hold the write side of `reload`.
     reloadPipe.writeSide.close();

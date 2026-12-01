@@ -30,6 +30,7 @@
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/file-system.hh>
 
 #include "takeover.hh"
 
@@ -116,6 +117,24 @@ auto exitStatus(pid_t pid) -> int
 {
     auto const status = endOf(pid);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Whether process `pid` sleeps (state S in /proc/<pid>/stat).
+auto sleeps(pid_t pid) -> bool
+{
+    auto const stat = nix::readFile("/proc/" + std::to_string(pid) + "/stat");
+    auto const end = stat.rfind(") ");
+    return end != std::string::npos && end + 2 < stat.size() && stat.at(end + 2) == 'S';
+}
+
+// Waits until process `pid` sleeps, so that a signal sent next interrupts
+// the call it sleeps in.
+void untilAsleep(pid_t pid)
+{
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
+    while (!sleeps(pid)) {
+        assert(std::chrono::steady_clock::now() < deadline);
+    }
 }
 
 void theSuccessorGetsTheSocketsAndSeesThePredecessorGo()
@@ -472,6 +491,42 @@ void theReloadFailsIfTheDaemonReportsNothing()
     assert(exitStatus(reload) == 1);
 }
 
+// A signal to the reload's control process, as main()'s SIGTERM handler sees
+// it, does not end its wait: it exits with the daemon's verdict. The verdict
+// comes only once the handler has run, so the signal is what the wait sees.
+void theReloadWaitsForTheVerdictAcrossSignals()
+{
+    nix::Pipe running; // 'u': the daemon runs, so the control process waits for its verdict
+    running.create();
+    nix::Pipe handled; // 't': the control process's handler ran
+    handled.create();
+    nix::Pipe goOn;
+    goOn.create();
+    auto const reload = spawn([&] -> bool {
+        ticked = handled.writeSide.get();
+        // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
+        struct sigaction act{};
+        act.sa_handler = [](int) -> void { (void) ::write(ticked, "t", 1); };
+        assert(::sigaction(SIGTERM, &act, nullptr) == 0);
+        // NOLINTEND(misc-include-cleaner)
+        Detached detached; // returns in the daemon only
+        char byte = 0;
+        if (::write(running.writeSide.get(), "u", 1) != 1 || ::read(goOn.readSide.get(), &byte, 1) != 1) {
+            ::_exit(1);
+        }
+        detached.report();
+        ::_exit(0);
+    });
+    running.writeSide.close();
+    assert(said(running.readSide.get()) == "u");
+    // Its next call after the daemon's start is the read of the verdict.
+    untilAsleep(reload);
+    assert(::kill(reload, SIGTERM) == 0);
+    assert(said(handled.readSide.get()) == "t");
+    assert(::write(goOn.writeSide.get(), "x", 1) == 1);
+    assert(exitStatus(reload) == 0);
+}
+
 // A daemon whose reload systemd gave up on, and killed, does not take over.
 void aDaemonWhoseReloadWasKilledGivesUp()
 {
@@ -525,6 +580,55 @@ void theWaitForTheSocketsEndsWithItsPatience()
         return false;
     });
     // Bounded by kLimit: a successor that waits on is a failed assertion here.
+    assert(exitStatus(child) == 0);
+}
+
+// A line without '=' sets nothing, though it names a listed variable.
+void aLineWithoutEqualsSetsNothing()
+{
+    // NOLINTBEGIN(concurrency-mt-unsafe): this test has no threads.
+    assert(::unsetenv("NOTIFY_SOCKET") == 0);
+    nixgrpc::takeover::applyNotifyEnv("NOTIFY_SOCKET\nWATCHDOG_USEC=1\n");
+    assert(!nix::getEnv("NOTIFY_SOCKET"));
+    assert(nix::getEnv("WATCHDOG_USEC") == "1");
+    assert(::unsetenv("WATCHDOG_USEC") == 0);
+    // NOLINTEND(concurrency-mt-unsafe)
+}
+
+// The successor's wait for "ok" goes on across signals, as the daemon's own
+// SIGTERM or any other: only `patience` ends it. Here a signal comes while it
+// sleeps in that wait, and "ok" only once its handler has run.
+void theWaitForOkOutlastsSignals()
+{
+    Offer offer;
+    auto const self = ::getpid();
+    nix::Pipe listening;
+    listening.create();
+    nix::Pipe handled; // 't': the successor's handler ran
+    handled.create();
+    nix::Pipe held; // 'h': the successor has its links
+    held.create();
+    auto const child = spawn([&] -> bool {
+        ticked = handled.writeSide.get();
+        // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
+        struct sigaction act{};
+        act.sa_handler = [](int) -> void { (void) ::write(ticked, "t", 1); };
+        assert(::sigaction(SIGALRM, &act, nullptr) == 0);
+        // NOLINTEND(misc-include-cleaner)
+        Predecessor pred(self);
+        auto const links = pred.ready();
+        return !links.empty() && ::write(held.writeSide.get(), "h", 1) == 1;
+    });
+    held.writeSide.close();
+    assert(offer.wait(kLimit) == Event::requested);
+    offer.send({listening.readSide.get()}, "");
+    assert(offer.wait(kLimit) == Event::ready);
+    // Its only call that sleeps after "ready" is the wait for "ok".
+    untilAsleep(child);
+    assert(::kill(child, SIGALRM) == 0);
+    assert(said(handled.readSide.get()) == "t");
+    offer.accept();
+    assert(said(held.readSide.get()) == "h");
     assert(exitStatus(child) == 0);
 }
 
@@ -729,8 +833,11 @@ auto main() -> int
     noTakeoverFromAnImpostor();
     aTakeoverThatFailsOtherwiseSignalsNobody();
     theReloadFailsIfTheDaemonReportsNothing();
+    theReloadWaitsForTheVerdictAcrossSignals();
     aDaemonWhoseReloadWasKilledGivesUp();
     theWaitForTheSocketsEndsWithItsPatience();
+    aLineWithoutEqualsSetsNothing();
+    theWaitForOkOutlastsSignals();
     theWaitForTheSocketsEndsWithTheReload();
     theDaemonIsTheManagersChild();
     theOldProcessKeepsTheUnitUnlessSystemdTakesALiveSuccessor();
