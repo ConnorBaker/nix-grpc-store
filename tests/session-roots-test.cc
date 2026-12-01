@@ -1,13 +1,22 @@
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
+
+#include <sys/types.h>
+#include <unistd.h>
 
 #include <nix/store/globals.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
+#include <nix/util/error.hh>
 #include <nix/util/ref.hh>
 
 #include "session-roots.hh"
@@ -22,13 +31,21 @@ namespace {
 struct Worker
 {
     size_t opened = 0;
-    bool gone = false; // the next connection has no nix-daemon behind it
+    bool gone = false;    // the next connection has no nix-daemon behind it
+    bool refused = false; // connections cannot be opened
+    std::function<void()> opening; // runs as a connection opens
     SessionRoots::Clock::time_point now = SessionRoots::Clock::now();
     SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, SessionRoots::defaultTtl, 2};
 
     auto open() -> nix::ref<nix::Store>
     {
         ++opened;
+        if (opening) {
+            opening();
+        }
+        if (refused) {
+            throw nix::Error("cannot connect to socket at 'test'");
+        }
         // A store without a garbage collector: its temp roots are no-ops.
         return nix::openStore(std::exchange(gone, false) ? "unix:///dev/null/gone" : "dummy://");
     }
@@ -47,6 +64,32 @@ struct Worker
         return opened == before;
     }
 };
+
+// What `body` writes to stderr, through a pipe: a few log lines fit in
+// its buffer.
+auto stderrOf(const std::function<void()> & body) -> std::string
+{
+    std::array<int, 2> fds{};
+    if (::pipe(fds.data()) != 0) {
+        throw std::runtime_error("pipe");
+    }
+    (void)std::fflush(stderr);
+    int const saved = ::dup(STDERR_FILENO);
+    (void)::dup2(std::get<1>(fds), STDERR_FILENO);
+    (void)::close(std::get<1>(fds));
+    body();
+    (void)std::fflush(stderr);
+    (void)::dup2(saved, STDERR_FILENO); // closes the pipe's last write end
+    (void)::close(saved);
+    std::string out;
+    constexpr size_t chunk = 4096;
+    std::array<char, chunk> buf{};
+    for (ssize_t got = 0; (got = ::read(std::get<0>(fds), buf.data(), buf.size())) > 0;) {
+        out.append(buf.data(), static_cast<size_t>(got));
+    }
+    (void)::close(std::get<0>(fds));
+    return out;
+}
 
 void aHoldWithoutPathsOpensNoSession()
 {
@@ -99,6 +142,71 @@ void aReopenedSessionIsWhatItsHoldSays()
     assert(worker.stillHolds("build"));
 }
 
+// Among sessions that all keep paths, the least recently used goes, loudly.
+void anEvictedKeeperIsCountedAndLogged()
+{
+    Worker worker;
+    worker.hold("a", Hold::kept);
+    worker.hold("b", Hold::kept);
+    auto const logged = stderrOf([&] -> void { worker.hold("c", Hold::kept); });
+    assert(logged.contains("event=session_evicted session=a"));
+    assert(worker.roots.holdersEvicted() == 1);
+}
+
+// Every session keeps paths: a new query-only one evicts the least
+// recently used of them, loudly.
+void aQueryEvictingAKeeperIsCountedAndLogged()
+{
+    Worker worker;
+    worker.hold("a", Hold::kept);
+    worker.hold("b", Hold::kept);
+    auto const logged = stderrOf([&] -> void { worker.hold("q", Hold::queried); });
+    assert(worker.roots.holdersEvicted() == 1);
+    assert(logged.contains("event=session_evicted session=a"));
+}
+
+// All slots held by keepers, and the next session's connection cannot be
+// opened: the hold fails and no session is evicted for it.
+void aSessionThatCannotOpenEvictsNone()
+{
+    Worker worker;
+    worker.hold("a", Hold::kept);
+    worker.hold("b", Hold::kept);
+    worker.refused = true;
+    bool threw = false;
+    auto const logged = stderrOf([&] -> void {
+        try {
+            worker.hold("q", Hold::queried);
+        } catch (nix::Error &) {
+            threw = true;
+        }
+    });
+    worker.refused = false;
+    assert(threw);
+    assert(worker.stillHolds("a") && worker.stillHolds("b"));
+    assert(worker.roots.holdersEvicted() == 0 && !logged.contains("session_evicted"));
+}
+
+// Two first holds of one session at once: the one whose connection opened
+// second finds the session the other just added and evicts nothing. The
+// other's hold is nested in the first's open here, so the order is fixed.
+void aSessionOpenedMeanwhileEvictsNone()
+{
+    Worker worker;
+    worker.hold("a", Hold::kept);
+    bool nested = false;
+    worker.opening = [&] -> void {
+        if (!std::exchange(nested, true)) {
+            worker.hold("s", Hold::kept);
+        }
+    };
+    worker.hold("s", Hold::kept);
+    worker.opening = nullptr;
+    assert(nested);
+    assert(worker.roots.holdersEvicted() == 0);
+    assert(worker.stillHolds("a") && worker.stillHolds("s"));
+}
+
 } // namespace
 
 auto main() -> int
@@ -109,6 +217,12 @@ try {
     theLeastRecentlyUsedKeeperGoes();
     aLaterQueryLeavesAKeeperOne();
     aReopenedSessionIsWhatItsHoldSays();
+    anEvictedKeeperIsCountedAndLogged();
+    aQueryEvictingAKeeperIsCountedAndLogged();
+    // Before the next: with the connection opened under the lock, its
+    // nested hold would wait on that lock forever.
+    aSessionThatCannotOpenEvictsNone();
+    aSessionOpenedMeanwhileEvictsNone();
     return 0;
 } catch (...) {
     return 1;

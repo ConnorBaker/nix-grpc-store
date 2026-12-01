@@ -354,7 +354,7 @@ if build_server
   test('session-roots', executable('session-roots-test',
     sources : ['tests/session-roots-test.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
-    dependencies : [nix_store_dep, nix_util_dep] + absl_dep,
+    dependencies : common_deps + absl_dep + [nix_store_dep, nix_util_dep],
     cpp_args : ['-UNDEBUG'],
   ))
 
