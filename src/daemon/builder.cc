@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include <google/protobuf/repeated_ptr_field.h>
+
 #include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
@@ -26,10 +28,10 @@ using nix::remote::WorkerMsg;
 using nix::remote::WorkerMsgs;
 
 namespace {
-void addMachines(nix::remote::Machines & into, const std::vector<sched::Machine> & machines)
+void addMachines(google::protobuf::RepeatedPtrField<nix::remote::Machine> & into, const std::vector<sched::Machine> & machines)
 {
     for (const auto & machine : machines) {
-        auto * out = into.add_machines();
+        auto * out = into.Add();
         for (const auto & [system, offered] : machine.systems) {
             nix::remote::MachineFeatures features;
             features.mutable_features()->Add(offered.begin(), offered.end());
@@ -277,6 +279,7 @@ void Builder::setMaxJobs(uint32_t maxJobs)
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining());
     msg.mutable_load()->set_max_jobs(maxJobs);
+    addMachines(*msg.mutable_load()->mutable_machines(), machines_);
     send(msg);
 }
 
@@ -292,6 +295,8 @@ void Builder::setMachines(std::vector<sched::Machine> machines)
     }
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining());
+    // The scheduler takes the machines with max_jobs, all of them.
+    msg.mutable_load()->set_max_jobs(maxJobs_);
     addMachines(*msg.mutable_load()->mutable_machines(), machines_);
     send(msg);
 }
