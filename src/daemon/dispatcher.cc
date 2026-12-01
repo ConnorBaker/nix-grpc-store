@@ -834,6 +834,24 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     exportStats(false);
 }
 
+namespace {
+// The line for a build kept, queued or assigned, for its leases' clients.
+void logLingering(const auto & ent, double now)
+{
+    std::string ids;
+    for (const auto & lse : ent.leases) {
+        ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "lingering"},
+         {"drv", ent.drvPath},
+         {"state", ent.worker == sched::noWorker ? "queued" : "assigned"},
+         {"leases", ids},
+         {"linger_s", std::to_string(static_cast<int64_t>((ent.keptUntilMs - now) / msPerSecond))}});
+}
+} // namespace
+
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
 {
     auto & client = *clientPtr;
@@ -865,17 +883,7 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     // lease is over or released.
     for (auto const drv : kept) {
         if (const auto & ent = core.entry(drv); ent && !ent->leases.empty()) {
-            std::string ids;
-            for (const auto & lse : ent->leases) {
-                ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
-            }
-            logLine(
-                LogLevel::info,
-                {{"event", "lingering"},
-                 {"drv", ent->drvPath},
-                 {"state", ent->worker == sched::noWorker ? "queued" : "assigned"},
-                 {"leases", ids},
-                 {"linger_s", std::to_string(static_cast<int64_t>((ent->keptUntilMs - now) / msPerSecond))}});
+            logLingering(*ent, now);
         }
     }
     metrics.schedClients(-1);

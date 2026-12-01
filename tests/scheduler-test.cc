@@ -555,7 +555,7 @@ void testMachinesLeaveAReportedBuiltinOut()
     shard.hello(
         {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
          .machines = {{.systems = {{"x", {}}}, .jobs = 1}}, .running = {{"f.drv", 7}}},
-        sup);
+        sup, 0);
     shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
     wantAt(shard, "p.drv", "x", {}, 0);
     shard.dispatch(out);
@@ -1786,7 +1786,7 @@ void testARestingClientRefusesADeadWorker()
     auto const flush = [&] -> void {
         auto part = exe.takeBatch();
         for (size_t idx = 0; idx < part.cancels.size(); idx++) {
-            shard.cancel(client, drv.drvPath);
+            shard.cancel(client, drv.drvPath, 0);
         }
         if (!part.cancels.empty()) {
             part = exe.takeBatch();
