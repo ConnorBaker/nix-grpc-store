@@ -286,11 +286,12 @@ void Builder::setMaxJobs(uint32_t maxJobs)
     if (maxJobs_.exchange(maxJobs) == maxJobs || !greeted_) {
         return;
     }
-    // A Load always states the drain: repeat it.
+    // A Load always states the drain and the publishing: repeat them.
     WorkerMsg msg;
     msg.mutable_load()->set_draining(draining());
     msg.mutable_load()->set_max_jobs(maxJobs);
     addMachines(*msg.mutable_load()->mutable_machines(), machines_);
+    msg.mutable_load()->set_publish_failing(publishFailing_);
     send(msg);
 }
 
@@ -309,6 +310,7 @@ void Builder::setMachines(std::vector<sched::Machine> machines)
     // The scheduler takes the machines with max_jobs, all of them.
     msg.mutable_load()->set_max_jobs(maxJobs_);
     addMachines(*msg.mutable_load()->mutable_machines(), machines_);
+    msg.mutable_load()->set_publish_failing(publishFailing_);
     send(msg);
 }
 
