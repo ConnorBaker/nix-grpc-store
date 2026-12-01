@@ -269,6 +269,116 @@ void testReplacedSessionAfterTheWorkerLeft()
     farm.disp.workerGone(next.conn);
 }
 
+// A builder that reconnects reports the build it still runs in its new
+// session's Hello. The build stays there, although another worker has a free
+// slot, and its client hears of no other placement. The new session's end
+// holds the build for its return (Core::holdMs); then it goes to the other.
+void aReconnectKeepsItsBuildUntilItsNewSessionEnds()
+{
+    Farm farm;
+    Session old;
+    constexpr uint32_t room = 3; // more than the other worker's: a.drv is placed here
+    farm.hello(old.conn, "w:1", room);
+    farm.want("a.drv");
+    assert(old.expected == std::vector<std::string>{"a.drv"});
+    Session other;
+    farm.hello(other.conn, "w:2", 1);
+
+    nix::remote::WorkerMsgs reconnect;
+    auto * hel = reconnect.add_msgs()->mutable_hello();
+    hel->set_addr("w:1");
+    hel->add_systems("x");
+    hel->set_max_jobs(room);
+    auto * running = hel->add_running();
+    running->set_drv_path("a.drv");
+    running->set_assign_id(old.lastAssignId);
+    Session fresh;
+    farm.disp.workerMsgs(fresh.conn, reconnect);
+    assert(fresh.expected.empty()); // it runs there already
+    farm.disp.workerGone(old.conn);
+    assert(farm.disp.membership()->at("x").size() == 2);
+    assert(other.expected.empty());
+    assert(std::ranges::all_of(farm.sentTo, [](const std::string & addr) -> bool { return addr == "w:1"; }));
+
+    farm.disp.workerGone(fresh.conn);
+    assert(other.expected.empty());
+    farm.nowMs = nixgrpc::sched::Core::holdMs;
+    farm.disp.tick();
+    assert(other.expected == std::vector<std::string>{"a.drv"});
+    farm.disp.workerGone(other.conn);
+}
+
+// A replaced session's Done can arrive while the new session is live: the
+// worker built the drv and said so on the old connection, and its new Hello
+// omitted it, so the drv was placed there again. The late Done does not end
+// that new placement: another client wanting the drv is told where it runs
+// and takes no new one. The new session's own Load and Done count.
+void aReplacedSessionsLateDoneLeavesTheNewPlacement()
+{
+    Farm farm;
+    Session old;
+    farm.hello(old.conn, "w:1");
+    farm.want("a.drv");
+    Session fresh;
+    farm.hello(fresh.conn, "w:1");
+    assert(fresh.expected == std::vector<std::string>{"a.drv"});
+
+    nix::remote::WorkerMsgs late;
+    auto * done = late.add_msgs()->mutable_done();
+    done->set_drv_path("a.drv");
+    done->set_assign_id(old.lastAssignId);
+    done->set_outcome(nix::remote::Done::BUILT);
+    late.add_msgs()->mutable_load()->set_draining(true);
+    bool refused = false;
+    try {
+        farm.disp.workerMsgs(old.conn, late);
+    } catch (std::exception &) {
+        refused = true;
+    }
+    assert(refused);
+
+    std::vector<std::string> told;
+    auto const client = [&farm, &told] -> Dispatcher::ClientPtr {
+        return farm.disp.connectClient(
+            [&told](const nix::remote::SchedMsg & msg) -> bool {
+                if (msg.has_assigned()) {
+                    told.push_back(msg.assigned().worker_addr());
+                }
+                return true;
+            },
+            {});
+    };
+    nix::remote::ClientMsgs want;
+    auto * wnt = want.add_msgs()->mutable_want();
+    wnt->set_drv_path("a.drv");
+    wnt->set_system("x");
+    auto second = client();
+    farm.disp.clientMsgs(second, want);
+    assert(told == std::vector<std::string>{"w:1"});
+    assert(fresh.expected.size() == 1);
+    assert(!farm.disp.membership()->at("x").front().draining);
+
+    nix::remote::WorkerMsgs load;
+    load.add_msgs()->mutable_load()->set_draining(true);
+    farm.disp.workerMsgs(fresh.conn, load);
+    assert(farm.disp.membership()->at("x").front().draining);
+    load.mutable_msgs(0)->mutable_load()->set_draining(false);
+    farm.disp.workerMsgs(fresh.conn, load);
+    nix::remote::WorkerMsgs built;
+    auto * own = built.add_msgs()->mutable_done();
+    own->set_drv_path("a.drv");
+    own->set_assign_id(fresh.lastAssignId);
+    own->set_outcome(nix::remote::Done::BUILT);
+    farm.disp.workerMsgs(fresh.conn, built);
+    auto third = client();
+    farm.disp.clientMsgs(third, want);
+    assert(fresh.expected.size() == 2);
+
+    farm.disp.clientGone(second);
+    farm.disp.clientGone(third);
+    farm.disp.workerGone(fresh.conn);
+}
+
 // A builder's first session can say Hello after its second one: behind a
 // balancer, the first connection's bytes can be held up until the builder
 // gave up on it and reconnected. The late Hello takes the worker and ends
@@ -1984,6 +2094,8 @@ try {
     aLingerOutlivesTheHoldUpToMaxLinger();
     aLingerIsCappedByMaxLinger();
     aHoldsEndIsLogged();
+    aReconnectKeepsItsBuildUntilItsNewSessionEnds();
+    aReplacedSessionsLateDoneLeavesTheNewPlacement();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();
     aClientThatCannotReachItsWorkerIsSentElsewhere(false);
