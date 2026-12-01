@@ -2,12 +2,15 @@
 
 #include <cassert>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
@@ -44,6 +47,56 @@ void readsABounce()
     assert(!shutdown.refused && shutdown.left);
     auto const cut = nixgrpc::bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed"});
     assert(!cut.refused && !cut.left);
+}
+
+// What GrpcStatusError is to the store: a failed call that keeps its status.
+struct Failed : std::exception
+{
+    grpc::Status status;
+    explicit Failed(grpc::Status status)
+        : status(std::move(status))
+    {
+    }
+};
+
+// An upload to the assigned worker that fails as BuildDerivation's call does
+// when the worker leaves hands the build back (buildAssigned, Run::recover);
+// any other failure, and a token that cannot be read, fail the build.
+void anUploadTheWorkerLeftHandsTheBuildBack()
+{
+    // The status uploadOrLeft returns, or nothing if the failure got through.
+    auto const upload = [](const grpc::Status & fails) -> std::optional<grpc::Status> {
+        try {
+            return nixgrpc::uploadOrLeft<Failed>([&] -> void {
+                if (!fails.ok()) {
+                    throw Failed(fails);
+                }
+            });
+        } catch (const Failed &) {
+            return std::nullopt;
+        }
+    };
+    auto const went = upload(grpc::Status::OK);
+    assert(went && went->ok());
+    for (auto const code :
+         {grpc::StatusCode::FAILED_PRECONDITION,
+          grpc::StatusCode::ABORTED,
+          grpc::StatusCode::UNAVAILABLE,
+          grpc::StatusCode::CANCELLED,
+          grpc::StatusCode::UNKNOWN,
+          grpc::StatusCode::INTERNAL}) {
+        auto const left = upload({code, "x"});
+        assert(left && left->error_code() == code);
+    }
+    for (auto const code :
+         {grpc::StatusCode::NOT_FOUND,
+          grpc::StatusCode::PERMISSION_DENIED,
+          grpc::StatusCode::UNAUTHENTICATED,
+          grpc::StatusCode::INVALID_ARGUMENT,
+          grpc::StatusCode::RESOURCE_EXHAUSTED}) {
+        assert(!upload({code, "x"}));
+    }
+    assert(!upload(unavailable("Getting metadata from plugin failed with error: reading token file")));
 }
 
 // Messages as seen in nixbot build logs.
@@ -338,6 +391,7 @@ void tellsACutFromAnAnswer()
 auto main() -> int
 try {
     readsABounce();
+    anUploadTheWorkerLeftHandsTheBuildBack();
     classifiesFarmErrors();
     classifiesWhatAWorkerAnswersApartFromCutOffs();
     callCutOffByALeavingWorkerIsRetried();

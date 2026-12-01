@@ -154,8 +154,16 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   Bounced bounce;
   auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    uploadDrvClosure(evalStore, {job.drvPath}, headers);
-    status = tryBuildDerivation(request, headers, res, missing, bounce);
+    // The upload goes to the assigned worker, which may leave under it as
+    // under BuildDerivation: the same answers below, read off the status
+    // alone (no build runs there for us).
+    status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, headers); });
+    if (status.ok()) {
+      status = tryBuildDerivation(request, headers, res, missing, bounce);
+    } else {
+      bounce = nixgrpc::bounceOf(status);
+    }
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
   if (!status.ok()) {
@@ -409,7 +417,16 @@ struct GrpcStore::Run {
     }
     if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      store.uploadDrvClosure(evalStore, {work.job->drvPath}, store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>([&] -> void {
+        store.uploadDrvClosure(evalStore, {work.job->drvPath},
+                               store.routingFor(work.job->drv, work.where.addr, work.where.system));
+      });
+      if (!status.ok()) {
+        printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
+                   GrpcStore::firstLine(status.error_message()));
+        auto const why = nixgrpc::bounceOf(status);
+        return Bounced{.refused = why.refused, .left = why.left};
+      }
       return Bounced{};
     }
     warn("%s: farm lacks '%s', building '%s' too", work.job->drvPath.to_string(), pathS, producer->to_string());
