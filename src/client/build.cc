@@ -135,6 +135,7 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   request.set_assign_id(where.assignId);
   request.set_build_timeout(static_cast<uint64_t>(nixcompat::buildTimeout()));
   request.set_max_silent_time(static_cast<uint64_t>(nixcompat::maxSilentTime()));
+  request.set_cancels_at_scheduler(true); // Executor::unfollow, and Run::leave on SIGINT
   {
     StringSink sink;
     nixcompat::writeDrv(sink, *this, job.drv);
@@ -169,7 +170,9 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     if (status.error_code() != grpc::StatusCode::ABORTED) {
       printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
     }
-    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE};
+    return Bounced{.refused = status.error_code() == grpc::StatusCode::UNAVAILABLE,
+                   .cut = status.error_code() == grpc::StatusCode::UNKNOWN
+                          || status.error_code() == grpc::StatusCode::INTERNAL};
   default:
     checkStatus(status, "BuildDerivation");
   }
@@ -347,7 +350,7 @@ struct GrpcStore::Run {
         work->job->result = std::move(*result);
         exe.finished(work->jid, succeeded);
       } else if (const auto * bounce = std::get_if<Bounced>(&res)) {
-        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused);
+        exe.bounced(work->jid, std::chrono::steady_clock::now(), bounce->refused, bounce->cut);
       }
             flushLocked();
     }
@@ -512,6 +515,14 @@ struct GrpcStore::Run {
     flushLocked();
   }
 
+  // On SIGINT: the Cancels go out, and WritesDone once the running builds
+  // have ended, so the scheduler revokes them and closes the stream.
+  void leave() {
+    std::scoped_lock const lock(mutex);
+    exe.interrupted();
+    flushLocked();
+  }
+
     void collectResults() {
     using nixcompat::FailureStatus;
     using nixgrpc::exec::Outcome;
@@ -595,7 +606,7 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   std::optional<nixgrpc::Backoff> backoff;
   bool handover = false;
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call([&run] -> void { run.leave(); });
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();
