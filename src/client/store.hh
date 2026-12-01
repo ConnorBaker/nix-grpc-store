@@ -298,6 +298,10 @@ public:
       if (evalStore != nullptr && evalStore != this) {
         return evalStore->queryStaticPartialDerivationOutputMap(path);
       }
+      // The derivation says as much as Store would: no realisation is known here.
+      if (isTrustedClient() != Trusted) {
+        return queryStaticPartialDerivationOutputMap(path);
+      }
       return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
     }
 
@@ -552,6 +556,15 @@ private:
        instead of one round trip per path. */
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
+
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      const StorePathSet * paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
 
     auto queryPathInfosNative(const StorePathSet &paths) -> PathInfoMap;
 
