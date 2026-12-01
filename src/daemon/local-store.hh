@@ -91,6 +91,13 @@ public:
         return vfs.f_files > 0 && vfs.f_favail == 0;
     }
 
+    // The filesystem has no room for `need` more bytes, as an unprivileged
+    // user sees it. One that counts no blocks has no limit.
+    static auto tooSmallFor(const struct statvfs & vfs, uint64_t need) -> bool
+    {
+        return vfs.f_blocks > 0 && need >= static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize;
+    }
+
     // A restarted nix-daemon leaves the pool full of dead connections that
     // only fail on the next write, and a store that failed to connect once
     // refuses every later attempt. Dropping the pool gets the retry a fresh one.
