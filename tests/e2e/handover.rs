@@ -288,8 +288,8 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     start_build("fill");
     let placed = "event=assigned drv=.*-slow-long.drv";
     let before = journal_count(MACHINE, UNIT, placed);
-    let (old, new) = hand_over_to("specialisation/next");
-    assert!(exe(&new).contains("nix-grpc-daemon-next"), "{}", exe(&new));
+    let (old, new) = hand_over_to(other());
+    assert_ne!(exe(&new), exe(&old));
 
     // The new main process got systemd's notify socket from the old one:
     // its pings reach the unit's watchdog, which would end the unit without
@@ -351,13 +351,12 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
 
 // The new generation is told to stop while the old one still builds: it
 // drains and waits for the old one, whose build systemd would end with the
-// unit's main process. The tests run one at a time, by name: those before
-// left the node on another configuration.
+// unit's main process.
 #[test]
 fn a_stop_after_a_handover_waits_for_the_old_generation() {
     quick_build("warm-stop");
     start_build("stop-long");
-    let (old, new) = hand_over_to(".");
+    let (old, new) = hand_over_to(other());
     succeed(&["kill", "-TERM", &new]);
     retry(
         &[(MACHINE, UNIT)],
@@ -520,13 +519,7 @@ fn a_reload_that_systemd_times_out_leaves_the_old_generation_serving() {
 fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
     quick_build("warm-orphan");
     start_build("orphan");
-    // Whichever configuration the tests before left: one with another daemon.
-    let to = if exe(&main_pid()).contains("nix-grpc-daemon-next") {
-        "."
-    } else {
-        "specialisation/next"
-    };
-    let (old, _) = hand_over_to(to);
+    let (old, _) = hand_over_to(other());
     succeed(&["systemctl", "kill", "--signal=KILL", "orphan"]);
     within(60, "the orphan's build revoked once uncalled", || {
         journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-orphan.drv") > 0
@@ -549,12 +542,7 @@ fn a_build_followed_across_a_takeover_outlives_the_old_generations_linger() {
         "event=linger_expired drv=.*-slow-follow.drv state=assigned",
     );
     start_build_with("follow", &["--option", "grpc-linger", "70"]);
-    let to = if exe(&main_pid()).contains("nix-grpc-daemon-next") {
-        "."
-    } else {
-        "specialisation/next"
-    };
-    hand_over_to(to);
+    hand_over_to(other());
     wait_journal_above(
         UNIT,
         "event=linger_expired drv=.*-slow-follow.drv state=assigned",
