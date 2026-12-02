@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cassert>
+#include <exception>
 #include <string>
 
 #include "logfmt.hh"
