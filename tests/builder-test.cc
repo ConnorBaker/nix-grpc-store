@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <future>
 #include <ios>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <print>
 #include <stdexcept>
@@ -285,6 +287,12 @@ auto aBrokenCallEndsNoBuild() -> bool
     return second && second->attach && !first->shared->uncalled(true);
 }
 
+// Asks with `ask`, on a connection with nothing to end.
+auto askWith(const Builder::BuiltHere & ask) -> Builder::NewAsker
+{
+    return [ask] -> Builder::Asker { return {.ask = ask, .end = [] -> void {}}; };
+}
+
 // A builder on a clock the test moves, and the Dones it sends.
 struct Quiet
 {
@@ -325,10 +333,10 @@ auto unclaimedBuiltHereIsFinished() -> bool
     std::vector<std::string> asked;
     constexpr uint64_t narSize = 7;
     builder.checkBuiltWith(
-        [&](const std::string & drv) -> std::optional<Outputs> {
+        askWith([&](const std::string & drv) -> std::optional<Outputs> {
             asked.push_back(drv);
             return Outputs{{"/nix/store/" + drv + "-out", narSize}};
-        },
+        }),
         runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     builder.onExpect(expectOf(2, "b.drv"));
@@ -353,10 +361,10 @@ auto aClaimDuringTheProbeKeepsIt() -> bool
     Quiet quiet;
     auto & builder = quiet.builder;
     builder.checkBuiltWith(
-        [&](const std::string & drv) -> std::optional<Outputs> {
+        askWith([&](const std::string & drv) -> std::optional<Outputs> {
             builder.claim(drv);
             return Outputs{{"/nix/store/" + drv + "-out", 1}};
-        },
+        }),
         runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
@@ -365,28 +373,28 @@ auto aClaimDuringTheProbeKeepsIt() -> bool
 }
 
 // The drv is placed here again while the store is asked: the answer is for
-// the placement asked about, and the newer one is finished in its own name.
+// the placement asked about, not for the newer one, even once that is due
+// too; the newer one is asked about and finished in its own name. The asks
+// run when the test says.
 auto aPlacementDuringTheProbeIsFinishedAsItself() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
-    bool placedAgain = false;
+    std::vector<std::function<void()>> asks;
     builder.checkBuiltWith(
-        [&](const std::string & drv) -> std::optional<Outputs> {
-            if (!placedAgain) {
-                placedAgain = true;
-                builder.onExpect(expectOf(2, drv));
-            }
-            return Outputs{{"/nix/store/" + drv + "-out", 1}};
-        },
-        runNow);
+        askWith([](const std::string & drv) -> std::optional<Outputs> { return Outputs{{"/nix/store/" + drv + "-out", 1}}; }),
+        [&](const std::function<void()> & task) -> void { asks.push_back(task); });
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
     builder.tick();
-    if (!quiet.dones.empty() || builder.holding() != 1) {
+    builder.onExpect(expectOf(2, "a.drv"));
+    quiet.now += unclaimedTooLong;
+    asks.at(0)(); // the answer for the first placement comes in now
+    builder.tick();
+    if (asks.size() != 2 || !quiet.dones.empty() || builder.holding() != 1) {
         return false;
     }
-    quiet.now += unclaimedTooLong;
+    asks.at(1)();
     builder.tick();
     return quiet.dones.size() == 1 && quiet.dones.at(0).assign_id() == 2 && builder.holding() == 0;
 }
@@ -395,20 +403,58 @@ auto aPlacementDuringTheProbeIsFinishedAsItself() -> bool
 // (the daemon watch's handshake passes). The serve loop pets systemd's
 // watchdog and ticks the builder: a tick does not wait for the store, the
 // placement is given back once unclaimed for twice the wait for a call, as
-// one the store never answered for, and the builder goes away at once.
-// Every wait here is bounded; the store is let go at the end.
-auto aStoreThatNeverAnswersCostsNoPlacement() -> bool
+// one the store never answered for, the ask is ended then (its connection
+// shut down, here: `end`), and the builder goes away at once. Every wait
+// here is bounded; the store is let go at the end.
+struct NeverAnswered
+{
+    bool costsNoPlacement = false;
+    int asks = 0; // connections asked on while the store hangs, over two ticks
+    bool askEnds = false;
+};
+
+auto aStoreThatNeverAnswers() -> NeverAnswered
 {
     auto quiet = std::make_unique<Quiet>();
     auto & builder = quiet->builder;
-    std::promise<void> release;
-    std::shared_future<void> const released = release.get_future().share();
-    auto answered = std::make_shared<std::promise<void>>();
-    auto const over = answered->get_future();
-    builder.checkBuiltWith([released, answered](const std::string &) -> std::optional<Outputs> {
-        released.wait();
-        answered->set_value();
+    // What the store saw; shared with ask threads that may outlive this.
+    struct Seen
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        int connections = 0;
+        int asks = 0;
+        int returned = 0;
+        bool ended = false;    // the connection was shut down
+        bool released = false; // the test lets the store go
+    };
+    auto seen = std::make_shared<Seen>();
+    auto const wait = [&](std::chrono::seconds bound, auto until) -> void {
+        std::unique_lock lock(seen->mutex);
+        seen->changed.wait_for(lock, bound, until);
+    };
+    auto const silent = [seen](const std::string &) -> std::optional<Outputs> {
+        std::unique_lock lock(seen->mutex);
+        seen->asks++;
+        seen->changed.notify_all();
+        seen->changed.wait(lock, [&] -> bool { return seen->ended || seen->released; });
+        seen->returned++;
+        seen->changed.notify_all();
+        if (seen->ended) {
+            throw std::runtime_error("the connection was shut down");
+        }
         return std::nullopt;
+    };
+    builder.checkBuiltWith([seen, silent] -> Builder::Asker {
+        {
+            std::scoped_lock const lock(seen->mutex);
+            seen->connections++;
+        }
+        return {.ask = silent, .end = [seen] -> void {
+                    std::scoped_lock const lock(seen->mutex);
+                    seen->ended = true;
+                    seen->changed.notify_all();
+                }};
     });
     builder.onExpect(expectOf(1, "a.drv"));
     quiet->now += unclaimedTooLong;
@@ -420,6 +466,8 @@ auto aStoreThatNeverAnswersCostsNoPlacement() -> bool
         return step.wait_for(atOnce) == std::future_status::ready;
     };
     bool const asking = returns([&] -> void { builder.tick(); }) && quiet->dones.empty() && builder.holding() == 1;
+    // The ask is out, blocked on the store, before the next tick.
+    wait(hung, [&] -> bool { return seen->asks >= 1; });
     bool given = false;
     bool gone = false;
     if (asking) {
@@ -429,12 +477,27 @@ auto aStoreThatNeverAnswersCostsNoPlacement() -> bool
                 && builder.holding() == 0;
     }
     if (given) {
+        // The ask was ended with the give-back: it returns, within hung.
+        wait(hung, [&] -> bool { return seen->returned >= 1; });
+    }
+    NeverAnswered result;
+    {
+        std::scoped_lock const lock(seen->mutex);
+        result.asks = seen->connections; // one ask out at a time: one connection
+        result.askEnds = seen->returned >= 1;
+    }
+    if (given) {
         gone = returns([&] -> void { quiet.reset(); });
     }
-    release.set_value();
+    {
+        std::scoped_lock const lock(seen->mutex);
+        seen->released = true;
+        seen->changed.notify_all();
+    }
     step = {};
-    bool const finished = over.wait_for(hung) == std::future_status::ready;
-    return given && gone && finished;
+    wait(hung, [&] -> bool { return seen->returned == seen->asks; });
+    result.costsNoPlacement = given && gone;
+    return result;
 }
 
 // A placement nobody claimed for expectTimeout whose outputs the store does
@@ -444,7 +507,7 @@ auto anUnclaimedPlacementNotBuiltHereIsGivenBack() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
-    builder.checkBuiltWith([](const std::string &) -> std::optional<Outputs> { return std::nullopt; }, runNow);
+    builder.checkBuiltWith(askWith([](const std::string &) -> std::optional<Outputs> { return std::nullopt; }), runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
     builder.tick();
@@ -453,21 +516,26 @@ auto anUnclaimedPlacementNotBuiltHereIsGivenBack() -> bool
            && builder.holding() == 0;
 }
 
-// On the ask's thread an exception would end the process. A store that
-// fails the question, or a Done that does not go out, costs that drv its
-// turn only: no Done, the placement still held and asked about again next
-// round, and the others settled meanwhile.
-auto aFailedAskOrSendKeepsThePlacement() -> bool
+// A failed ask ends its batch: the batch's connection is not asked on
+// again, and no other is opened for it. The next batch asks anew, on a
+// connection of its own.
+auto aFailedAskEndsItsBatch() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
+    int connections = 0;
     int asks = 0;
     builder.checkBuiltWith(
-        [&](const std::string & drv) -> std::optional<Outputs> {
-            if (asks++ == 0) {
-                throw std::runtime_error("the nix-daemon hung up");
-            }
-            return Outputs{{"/nix/store/" + drv + "-out", 1}};
+        [&] -> Builder::Asker {
+            ++connections;
+            return {
+                .ask = [&](const std::string & drv) -> std::optional<Outputs> {
+                    if (asks++ == 0) {
+                        throw std::runtime_error("the nix-daemon hung up");
+                    }
+                    return Outputs{{"/nix/store/" + drv + "-out", 1}};
+                },
+                .end = [] -> void {}};
         },
         runNow);
     auto const round = [&] -> bool {
@@ -481,7 +549,40 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
     builder.onExpect(expectOf(1, "a.drv"));
     builder.onExpect(expectOf(2, "b.drv"));
     quiet.now += unclaimedTooLong;
-    if (!round() || quiet.dones.size() != 1 || builder.holding() != 1) {
+    if (!round() || connections != 1 || asks != 1) {
+        return false;
+    }
+    return round() && connections == 2 && asks == 3 && quiet.dones.size() == 2;
+}
+
+// On the ask's thread an exception would end the process. A store that
+// fails the question, or a Done that does not go out, costs a round only:
+// no Done, the placements still held and asked about again next round.
+auto aFailedAskOrSendKeepsThePlacement() -> bool
+{
+    Quiet quiet;
+    auto & builder = quiet.builder;
+    int asks = 0;
+    builder.checkBuiltWith(
+        askWith([&](const std::string & drv) -> std::optional<Outputs> {
+            if (asks++ == 0) {
+                throw std::runtime_error("the nix-daemon hung up");
+            }
+            return Outputs{{"/nix/store/" + drv + "-out", 1}};
+        }),
+        runNow);
+    auto const round = [&] -> bool {
+        try {
+            builder.tick();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    builder.onExpect(expectOf(1, "a.drv"));
+    builder.onExpect(expectOf(2, "b.drv"));
+    quiet.now += unclaimedTooLong;
+    if (!round() || !quiet.dones.empty() || builder.holding() != 2) {
         return false;
     }
     if (!round() || quiet.dones.size() != 2 || builder.holding() != 0) {
@@ -913,6 +1014,10 @@ auto run() -> int
         std::println("FAIL a placement made while the store is asked is not finished in its own name");
         return EXIT_FAILURE;
     }
+    if (!aFailedAskEndsItsBatch()) {
+        std::println("FAIL a batch asks on, or opens another connection, after a failed ask");
+        return EXIT_FAILURE;
+    }
     if (!aFailedAskOrSendKeepsThePlacement()) {
         std::println("FAIL a store that fails the question or a Done that does not go out loses the placement or the round");
         return EXIT_FAILURE;
@@ -921,8 +1026,17 @@ auto run() -> int
         std::println("FAIL a placement nobody claimed whose outputs the node lacks is not given back");
         return EXIT_FAILURE;
     }
-    if (!aStoreThatNeverAnswersCostsNoPlacement()) {
+    auto const silent = aStoreThatNeverAnswers();
+    if (!silent.costsNoPlacement) {
         std::println("FAIL a store that never answers holds the tick, a placement or the builder");
+        return EXIT_FAILURE;
+    }
+    if (silent.asks != 1) {
+        std::println("FAIL a store that never answers is asked {} times over two ticks, not once", silent.asks);
+        return EXIT_FAILURE;
+    }
+    if (!silent.askEnds) {
+        std::println("FAIL an ask the store never answers is not ended with the give-back");
         return EXIT_FAILURE;
     }
     if (!quietClaimIsGivenBack()) {

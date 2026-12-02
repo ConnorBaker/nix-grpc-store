@@ -20,6 +20,7 @@
 
 #include <nix/store/path-info.hh>
 #include <nix/store/path.hh>
+#include <nix/store/remote-store.hh>
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
 #include <nix/util/error.hh>
@@ -117,19 +118,17 @@ public:
 
     using Outputs = std::vector<std::pair<std::string, uint64_t>>;
 
-    // A drv's outputs, all valid in this store, with their NAR sizes
-    // (Builder::checkBuiltWith); nullopt if any is not, or not known. A lost
-    // nix-daemon drops the pool, so the next ask gets a fresh one.
-    auto builtHere(const std::string & drvPath) -> std::optional<Outputs>
+    // Ends a call blocked on `store`'s connections to its nix-daemon, which
+    // then fails. A store without connections has nothing to end.
+    static void shutDown(nix::Store & store)
     {
-        try {
-            return builtHereIn(*shared(), drvPath);
-        } catch (const std::exception & err) {
-            dropIfLost(err);
-            throw;
+        if (auto * remote = dynamic_cast<nix::RemoteStore *>(&store)) {
+            remote->shutdownConnections();
         }
     }
 
+    // A drv's outputs, all valid in `store`, with their NAR sizes
+    // (Builder::checkBuiltWith); nullopt if any is not, or not known.
     static auto builtHereIn(nix::Store & store, const std::string & drvPath) -> std::optional<Outputs>
     {
         // As clients name it (StorePath::to_string): no store directory.

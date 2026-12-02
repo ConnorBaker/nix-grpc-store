@@ -285,10 +285,17 @@ void Coordinator::start(grpc::Server & server)
     auto & bld = *builder;
     askLocalDaemon(bld);
     probeThread = std::jthread([this, &bld](const std::stop_token & stop) -> void { watchLocalDaemon(bld, stop); });
-    // Placements nobody claims are settled from this store. Its asks may
-    // outlive this coordinator: the nix-daemon may never answer.
-    bld.checkBuiltWith([store = std::make_shared<LocalStore>(options.storeUri)](const std::string & drv) -> std::optional<LocalStore::Outputs> {
-        return store->builtHere(drv);
+    // Placements nobody claims are settled from this store, each batch of
+    // asks on a connection of its own: one the nix-daemon never answers on
+    // is shut down at the bound (RemoteStore::shutdownConnections), which
+    // ends the ask. A store without connections has nothing to end.
+    bld.checkBuiltWith([uri = options.storeUri] -> Builder::Asker {
+        auto const store = LocalStore(uri).scoped();
+        return {
+            .ask = [store](const std::string & drv) -> std::optional<LocalStore::Outputs> {
+                return LocalStore::builtHereIn(*store, drv);
+            },
+            .end = [store] -> void { LocalStore::shutDown(*store); }};
     });
     if (options.schedulerAddr.empty()) {
         bld.greet();

@@ -1930,11 +1930,15 @@ void aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot()
 {
     Successor suc(false);
     suc.node.checkBuiltWith(
-        [&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-            if (drv == "a.drv") {
-                return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
-            }
-            return std::nullopt;
+        [] -> nixgrpc::Builder::Asker {
+            return {
+                .ask = [](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
+                    if (drv == "a.drv") {
+                        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
+                    }
+                    return std::nullopt;
+                },
+                .end = [] -> void {}};
         },
         [](const auto & task) -> void { task(); }); // asked at once, on this thread
     suc.flush();

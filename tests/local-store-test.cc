@@ -179,23 +179,6 @@ auto builtHereNeedsEveryOutput(const std::filesystem::path & root) -> bool
     return *built == want;
 }
 
-// A store that failed to connect refuses every later attempt (errorsOf): a
-// lost nix-daemon must leave the next ask a fresh pool.
-auto aLostDaemonDropsThePool(const std::filesystem::path & socket) -> bool
-{
-    LocalStore local("unix://" + socket.string());
-    auto const first = local.shared();
-    try {
-        local.builtHere("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv");
-        return false;
-    } catch (const std::exception & err) {
-        if (!LocalStore::lost(err)) {
-            return false;
-        }
-    }
-    return local.shared().get() != first.get();
-}
-
 auto run() -> int
 {
     nix::initLibStore();
@@ -302,11 +285,6 @@ auto run() -> int
         std::println("FAIL a drv counts as built here with an output missing, or not with all of them");
         status = EXIT_FAILURE;
     }
-    if (!aLostDaemonDropsThePool(dir / "missing")) {
-        std::println("FAIL asking a lost nix-daemon whether a drv was built keeps the dead pool");
-        status = EXIT_FAILURE;
-    }
-
     if (endedUploadIsLost()) {
         std::println("FAIL an upload that ends early counts as a lost nix-daemon");
         status = EXIT_FAILURE;

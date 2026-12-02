@@ -262,10 +262,19 @@ public:
     // not answer: never on the serve loop, which pets the watchdog.
     using Outputs = std::vector<std::pair<std::string, uint64_t>>;
     using BuiltHere = std::function<std::optional<Outputs>(const std::string &)>;
+    // One connection's worth of asks, and what makes one blocked on it
+    // return (throw) at once.
+    struct Asker
+    {
+        BuiltHere ask;
+        std::function<void()> end;
+    };
+    using NewAsker = std::function<Asker()>;
     // Runs a task off the caller's thread; it may outlive the builder.
     using Spawn = std::function<void(std::function<void()>)>;
-    // Before the builder serves. Each ask runs through `spawn`.
-    void checkBuiltWith(BuiltHere built, Spawn spawn = detached);
+    // Before the builder serves. Each batch of asks gets a new asker and
+    // runs through `spawn`.
+    void checkBuiltWith(NewAsker asker, Spawn spawn = detached);
     static void detached(std::function<void()> task);
 
     // Swapped by the session thread on every (re)connect.
@@ -299,7 +308,7 @@ private:
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
-    BuiltHere builtHere;
+    NewAsker newAsker;
     Spawn spawn;
     // The store's answers, by assignment; shared with an ask that may
     // outlive the builder.
@@ -307,6 +316,8 @@ private:
     {
         std::mutex mutex;
         bool inFlight = false;
+        bool ended = false; // the batch in flight was ended: ask no more
+        std::function<void()> end;
         std::unordered_map<uint64_t, std::optional<Outputs>> answers;
     };
     std::shared_ptr<Asks> asks = std::make_shared<Asks>();
@@ -314,6 +325,7 @@ private:
     static auto dueForStore(const Expected & ent, Clock::time_point now) -> bool;
     void askBuiltHere(Clock::time_point now);
     void settleBuiltHere(Clock::time_point now);
+    void endAsk();
 
     void sendDone(
         const std::string & drvPath,

@@ -402,9 +402,9 @@ auto Builder::send(const WorkerMsgs & msgs) const -> bool
     return cur && cur(msgs);
 }
 
-void Builder::checkBuiltWith(BuiltHere built, Spawn spawnWith)
+void Builder::checkBuiltWith(NewAsker asker, Spawn spawnWith)
 {
-    builtHere = std::move(built);
+    newAsker = std::move(asker);
     spawn = std::move(spawnWith);
 }
 
@@ -420,7 +420,7 @@ void Builder::detached(std::function<void()> task)
 // its slot. A call that late finds no placement either way (docs/farm.md,
 // Upgrade a single node). The store is asked off this thread, one batch at
 // a time, and waited for as long as the call was: a placement it has not
-// answered for by then is given back.
+// answered for by then is given back, and an ask still out is ended.
 auto Builder::dueForStore(const Expected & ent, Clock::time_point now) -> bool
 {
     return !ent.claimed && now - ent.since > expectTimeout;
@@ -439,24 +439,40 @@ void Builder::askBuiltHere(Clock::time_point now)
                 }
             }
             asks->inFlight = !toAsk.empty();
+            asks->ended = false;
         }
     }
-    if (!toAsk.empty()) {
-        spawn([ask = builtHere, shared = asks, toAsk = std::move(toAsk)] -> void {
-            // One drv's failure is its own: it is asked again next round.
-            for (const auto & [drv, assignId] : toAsk) {
-                try {
-                    auto outputs = ask(drv);
-                    std::scoped_lock const lock(shared->mutex);
-                    shared->answers.insert_or_assign(assignId, std::move(outputs));
-                } catch (const std::exception & err) {
-                    logLine(LogLevel::info, {{"event", "built_here_failed"}, {"drv", drv}, {"error", err.what()}});
-                }
-            }
-            std::scoped_lock const lock(shared->mutex);
-            shared->inFlight = false;
-        });
+    if (toAsk.empty()) {
+        return;
     }
+    auto asker = newAsker();
+    {
+        std::scoped_lock const lock(asks->mutex);
+        asks->end = std::move(asker.end);
+    }
+    spawn([ask = std::move(asker.ask), shared = asks, toAsk = std::move(toAsk)] mutable -> void {
+        // A failed ask ends its batch, so a batch holds one connection at
+        // most (the one `end` shuts down); what it did not answer is asked
+        // in the next batch.
+        for (const auto & [drv, assignId] : toAsk) {
+            try {
+                if (std::scoped_lock const lock(shared->mutex); shared->ended) {
+                    break;
+                }
+                auto outputs = ask(drv);
+                std::scoped_lock const lock(shared->mutex);
+                shared->answers.insert_or_assign(assignId, std::move(outputs));
+            } catch (const std::exception & err) {
+                logLine(LogLevel::info, {{"event", "built_here_failed"}, {"drv", drv}, {"error", err.what()}});
+                break;
+            }
+        }
+        // Over: `end` and the store go under the lock endAsk calls it under.
+        std::scoped_lock const lock(shared->mutex);
+        shared->inFlight = false;
+        shared->end = nullptr;
+        ask = nullptr;
+    });
 }
 
 void Builder::settleBuiltHere(Clock::time_point now)
@@ -467,6 +483,7 @@ void Builder::settleBuiltHere(Clock::time_point now)
         std::optional<Outputs> outputs;
     };
     std::vector<Settled> settled;
+    bool overdue = false;
     {
         std::scoped_lock const lock(asks->mutex);
         auto lck = state.lock();
@@ -483,10 +500,14 @@ void Builder::settleBuiltHere(Clock::time_point now)
                 settled.push_back({.held = lck->expected.extract(drv), .outputs = std::move(outputs)});
             } else if (now - ent.since > expectTimeout + expectTimeout) {
                 settled.push_back({.held = lck->expected.extract(drv), .outputs = std::nullopt});
+                overdue = true;
             }
         }
         // The rest are for placements claimed or placed anew meanwhile.
         asks->answers.clear();
+    }
+    if (overdue) {
+        endAsk();
     }
     for (auto & [held, outputs] : settled) {
         auto const & drv = held.key();
@@ -506,6 +527,22 @@ void Builder::settleBuiltHere(Clock::time_point now)
     }
 }
 
+// The ask still out is past its bound: it returns, and its batch asks no
+// more. Its thread ends with it. `end` runs under the lock the ask's thread
+// clears it under, so it never runs on a batch that is over. It takes the
+// store's own lock only, never this one.
+void Builder::endAsk()
+{
+    std::scoped_lock const lock(asks->mutex);
+    if (!asks->inFlight || asks->ended) {
+        return;
+    }
+    asks->ended = true;
+    if (asks->end) {
+        asks->end();
+    }
+}
+
 void Builder::tick()
 {
     const auto now = config.now();
@@ -521,12 +558,12 @@ void Builder::tick()
                 return false;
             }
             if (!ent.claimed) {
-                return draining || (!builtHere && now - ent.since > expectTimeout);
+                return draining || (!newAsker && now - ent.since > expectTimeout);
             }
             return ent.calls == 0 && now - ent.since > expectTimeout;
         }),
         draining ? nix::remote::Done::DRAINING : nix::remote::Done::UNREACHABLE);
-    if (builtHere) {
+    if (newAsker) {
         askBuiltHere(now);
         settleBuiltHere(now);
     }
