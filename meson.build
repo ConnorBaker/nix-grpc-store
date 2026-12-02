@@ -302,6 +302,13 @@ if build_server
 
   test('fatal-error', find_program('tests/fatal-error-test.sh'), args : [daemon_exe], timeout : 30)
 
+  test('logfmt-plain', executable('logfmt-plain-test',
+    sources : ['tests/logfmt-plain-test.cc'],
+    include_directories : [src_inc],
+    cpp_args : ['-UNDEBUG'],
+    dependencies : [nix_util_dep, grpc_dep],
+  ))
+
   test('http', executable('http-test',
     sources : ['tests/http-test.cc'],
     include_directories : [src_inc],
@@ -484,14 +491,16 @@ if build_server
     test('log-time', executable('log-time-test',
       sources : ['tests/log-time-test.cc'],
       include_directories : [src_inc],
-      dependencies : [grpc_dep, threads_dep],
+      # logfmt.hh filters values with nix-util's filterANSIEscapes.
+      dependencies : [grpc_dep, threads_dep, nix_util_dep],
       cpp_args : ['-UNDEBUG'],
     ))
     # glibc malloc's own crash: no jemalloc here.
     test('logfmt-malloc', executable('logfmt-malloc-test',
       sources : ['tests/logfmt-malloc-test.cc'],
       include_directories : [src_inc],
-      dependencies : [grpc_dep, threads_dep],
+      # logfmt.hh filters values with nix-util's filterANSIEscapes.
+      dependencies : [grpc_dep, threads_dep, nix_util_dep],
       cpp_args : ['-UNDEBUG'],
     ))
   endif

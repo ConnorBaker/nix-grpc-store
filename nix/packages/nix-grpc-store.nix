@@ -68,6 +68,7 @@ stdenv.mkDerivation {
         ../../tests/oidc-test.cc
         ../../tests/oidc-test.sh
         ../../tests/fatal-error-test.sh
+        ../../tests/logfmt-plain-test.cc
         ../../tests/acl-test.cc
         ../../tests/options-test.cc
         ../../tests/backend-test.cc
