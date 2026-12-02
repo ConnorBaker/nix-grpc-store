@@ -393,7 +393,7 @@ Detached::Detached()
             if (len < 0 && errno == EINTR) {
                 continue;
             }
-            ::_exit(len == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+            ::_exit(len == 1 && byte == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
         }
     }
     // The child between them: forks the daemon and leaves, so the kernel
@@ -427,10 +427,11 @@ void Detached::ensureReloadWaits() const
     readable(-1, std::chrono::milliseconds(0), reload.get());
 }
 
-void Detached::report()
+void Detached::report(bool succeeded)
 {
-    char const byte = 0;
+    char const byte = succeeded ? 0 : 1;
     static_cast<void>(::write(verdict.get(), &byte, 1));
+    verdict.close();
 }
 
 #else
@@ -488,7 +489,7 @@ void Detached::adopted() const {}
 
 void Detached::ensureReloadWaits() const {}
 
-void Detached::report() {}
+void Detached::report(bool /*succeeded*/) {}
 
 #endif
 

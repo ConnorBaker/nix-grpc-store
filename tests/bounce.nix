@@ -95,6 +95,14 @@ pkgs.testers.runNixOSTest {
           cacheUrl = niks3Url;
           publicKeys = [ "farm-test-1:RkClDwvfixdOwourBI4UD9hudE3xfU5EBQcMFUVuRV8=" ];
         };
+        # Whichever session holds the input (the one that built it and, with
+        # farm-hold-planned-inputs, the client's, whose plan found it present)
+        # lets it go 2 s after its last call, so the test can delete it
+        # (tests/e2e/bounce.rs).
+        extraFlags = [
+          "--session-ttl"
+          "2"
+        ];
       };
     };
 

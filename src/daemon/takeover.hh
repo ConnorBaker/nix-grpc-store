@@ -187,8 +187,8 @@ public:
     void adopted() const;
     // Throws if the control process is gone.
     void ensureReloadWaits() const;
-    // The takeover is done.
-    void report();
+    // The takeover is done: the reload exits with its verdict.
+    void report(bool succeeded);
 
 private:
     pid_t middle = 0;

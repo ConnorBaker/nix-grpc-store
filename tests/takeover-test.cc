@@ -566,7 +566,7 @@ auto reloadFrom(pid_t old) -> pid_t
         } catch (nix::Error &) {
             ::_exit(1);
         }
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     });
 }
@@ -651,16 +651,13 @@ void aTakeoverThatFailsOtherwiseSignalsNobody()
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 
-// What a unit's ExecReload sees: the status the daemon reports. A daemon
-// whose takeover failed reports nothing (report() has no failure verdict).
+// What a unit's ExecReload sees: the status the child reports.
 void theReloadExitsWithTheChildsVerdict()
 {
     for (bool const succeeded : {true, false}) {
         auto const reload = spawn([succeeded] -> bool {
-            Detached detached; // returns in the daemon only
-            if (succeeded) {
-                detached.report();
-            }
+            Detached detached; // returns in the child only
+            detached.report(succeeded);
             ::_exit(0);
         });
         assert(exitStatus(reload) == (succeeded ? 0 : 1));
@@ -708,7 +705,7 @@ void theReloadWaitsForTheVerdictAcrossSignals()
         if (::write(running.writeSide.get(), "u", 1) != 1 || ::read(goOn.readSide.get(), &byte, 1) != 1) {
             ::_exit(1);
         }
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     });
     running.writeSide.close();
@@ -748,7 +745,7 @@ void aDaemonWhoseReloadWasKilledGivesUp()
             } catch (nix::Error &) {
                 assert(::write(verdict.writeSide.get(), "g", 1) == 1);
             }
-            detached.report();
+            detached.report(true);
             ::_exit(0);
         });
         // The daemon is there before its reload goes.
@@ -885,7 +882,7 @@ void theDaemonIsTheManagersChild()
         detached.adopted();
         std::array<pid_t, 2> const ours{::getpid(), ::getppid()};
         assert(::write(pids.writeSide.get(), ours.data(), sizeof(ours)) == sizeof(ours));
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     });
     std::array<pid_t, 2> theirs{};
@@ -1033,7 +1030,7 @@ void theDaemonWaitsUntilTheManagerAdoptsIt()
             || ::read(goOn.readSide.get(), &byte, 1) != 1) {
             ::_exit(1);
         }
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     }
     started.writeSide.close();
@@ -1211,7 +1208,7 @@ void whatWasLoggedGoesOutBeforeTheReloadDetaches()
         assert(::write(ready.writeSide.get(), &byte, 1) == 1);
         // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): flushLog let go of the queue's lock; the analyzer does not follow it through the wait.
         assert(::read(goOn.readSide.get(), &byte, 1) == 1);
-        detached.report();
+        detached.report(true);
         ::_exit(0);
     });
     err.writeSide.close();

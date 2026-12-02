@@ -99,9 +99,13 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
     retry(&[(MACHINE, tag)], "the held build started", || held_started(tag));
     // Lost on the node, with no substituter, and held by niks3, so not lost
     // there: the worker gives the user back without naming the input
-    // (gatherInputs), so its client bounces it. The sessions of the input's
-    // build and of the client's plan still hold it: deleted regardless.
-    succeed(&["nix-store", "--delete", "--ignore-liveness", &input]);
+    // (gatherInputs), so its client bounces it.
+    // Deletable once no session holds it: the one that built it and, with
+    // farm-hold-planned-inputs, the client's, whose plan found it present
+    // (--session-ttl in tests/bounce.nix).
+    retry(&[(MACHINE, tag)], "the input deleted", || {
+        run(&["nix-store", "--delete", &input]).code == 0
+    });
     fail(&["nix-store", "--check-validity", &input]);
     retry(&[(MACHINE, tag)], "the held build released", || try_release(tag));
 

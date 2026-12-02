@@ -1667,7 +1667,7 @@ void becomeMain(takeover::Detached & detached, takeover::Predecessor & pred, std
         logLine(LogLevel::info, {{"event", "takeover_failed"}, {"error", err.what()}});
         nixgrpc::exitLogged(1);
     }
-    detached.report();
+    detached.report(true);
     logLine(LogLevel::info, {{"event", "took_over"}, {"pid", std::to_string(pred.pid())}});
 }
 
