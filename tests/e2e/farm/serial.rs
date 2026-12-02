@@ -2713,7 +2713,10 @@ impl Drop for NarRefusedOnWorker2 {
 
 /// A user that misses an input again after the client built it is placed
 /// again, and gets the input once its worker can fetch it: here worker2's
-/// download of the rebuilt NAR is reset until worker2 missed it twice.
+/// download of the rebuilt NAR is reset until worker2 missed it twice. The
+/// cache holds the rebuilt input, so the second miss does not name it
+/// (src/daemon/main.cc, `missing` only for an input the cache lost): the
+/// job is placed again as after any bounce, not built again.
 #[test]
 fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
     farm_ready();
@@ -2800,7 +2803,8 @@ fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
         "{}",
         o.stderr
     );
-    assert!(o.stderr.contains("is still missing on the farm"), "{}", o.stderr);
+    assert!(missed() >= missed0 + 2, "worker2 did not miss the input twice");
+    assert!(!o.stderr.contains("is still missing on the farm"), "{}", o.stderr);
 }
 
 #[test]
