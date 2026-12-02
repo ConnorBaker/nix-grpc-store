@@ -22,6 +22,7 @@
 
 #include <nix/util/file-descriptor.hh>
 
+#include "idle.hh"
 #include "socket-activation.hh"
 
 namespace {
@@ -109,7 +110,8 @@ void acceptingGoesOnAfterEagain()
 {
     auto const conns = pending();
     nextAccept = Next::eagain;
-    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>());
+    nixgrpc::IdleTracker idle;
+    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>(), idle);
     acceptor.start();
     assert(said() == 'h');
     assert(acceptor.stop(kLimit));
@@ -125,7 +127,8 @@ void stopSaysWhetherAThreadStillAccepts()
     gatePipe.create();
     gate = gatePipe.readSide.get();
     nextAccept = Next::block;
-    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>());
+    nixgrpc::IdleTracker idle;
+    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>(), idle);
     acceptor.start();
     assert(said() == 'a');
     assert(!acceptor.stop(std::chrono::milliseconds(0)));
