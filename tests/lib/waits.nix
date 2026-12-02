@@ -32,14 +32,15 @@
 
       def __init__(self, bound):
           super().__init__(bound, lambda: None)
+          self.ran = 0.0  # the running time counted so far
 
       def run(self):
-          ran, last = 0.0, time.monotonic()
-          while ran < self.interval:
+          last = time.monotonic()
+          while self.ran < self.interval:
               if self.finished.wait(self.tick):
                   return
               now = time.monotonic()
-              ran, last = ran + min(now - last, self.most), now
+              self.ran, last = self.ran + min(now - last, self.most), now
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
