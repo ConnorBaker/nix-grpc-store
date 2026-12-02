@@ -350,30 +350,36 @@ pub fn assert_no_journal(node: Node, unit: &str, pattern: &str) {
 /// Waits for `unit`'s journal to have more than `before` lines matching
 /// `pattern`, as journal_count counts them. An event: journalctl -f hands
 /// over each line as it is written, and awk ends at the one past `before`;
-/// journalctl is killed then. No deadline; but a unit of `clients` that is to
-/// bring the line about and is no longer active, with the line still not
-/// there, fails the wait, with its journal.
+/// journalctl is killed then. A unit of `clients` that is to bring the line
+/// about and is no longer active, with the line still not there, fails the
+/// wait, with its journal; so does a line not there after STEP_SECS seconds,
+/// counted as within() counts them.
 pub fn wait_journal_above(node: Node, unit: &str, pattern: &str, before: u64, clients: &[&str]) {
     let script = r#"coproc J { exec journalctl -u "$1" -f -q --no-tail --no-pager --case-sensitive=true --grep "$2" 2>/dev/null </dev/null; }
 p=$J_PID
 exec 3<&"${J[0]}"
 awk -v n="$3" 'NR > n { f = 1; exit } END { exit !f }' <&3 & a=$!
 exec 3<&-
-u=$1 g=$2 n=$3; shift 3
+u=$1 g=$2 n=$3 s=$4; shift 4
 gone() { for c in "$@"; do case $(systemctl show -P ActiveState "$c") in inactive|failed) echo "$c"; return 0;; esac; done; return 1; }
-while kill -0 "$a" 2>/dev/null && ! c=$(gone "$@"); do sleep 1; done
+t=0
+while kill -0 "$a" 2>/dev/null && ! c=$(gone "$@") && [ "$t" -lt "$s" ]; do sleep 1; t=$((t + 1)); done
 if kill -0 "$a" 2>/dev/null; then
   kill "$a" "$p" 2>/dev/null
-  # The line may have come just before the client ended.
+  # The line may have come just before the client ended or the time ran out.
   [ "$(journalctl -u "$u" -q --no-pager --case-sensitive=true --grep "$g" | wc -l)" -gt "$n" ] && exit 0
+  [ -n "$c" ] || exit 4
   echo "$c ended before the line" >&2; journalctl -u "$c" --no-pager >&2; exit 3
 fi
 wait "$a" && r=0 || r=$?
 kill "$p" 2>/dev/null || true
 exit $r"#;
     println!("[e2e] waiting: [{}] {unit} line {} matching {pattern}", node.0, before + 1);
-    let (regex, n) = (grep_pattern(pattern), before.to_string());
-    query(node, &[&["bash", "-c", script, "follow", unit, &regex, &n], clients].concat());
+    let (regex, n, secs) = (grep_pattern(pattern), before.to_string(), STEP_SECS.to_string());
+    let argv = [&["bash", "-c", script, "follow", unit, &regex, &n, &secs], clients].concat();
+    let o = run_agent(node, &argv, true);
+    assert_ne!(o.code, 4, "[{}] journal of {unit} never got a new line matching {pattern} within {STEP_SECS}s", node.0);
+    assert_eq!(o.code, 0, "[{}] failed ({}): {}\n{}", node.0, o.code, shell_join(&argv), o.combined());
 }
 
 pub fn write_file(node: Node, path: &str, content: &str) {
