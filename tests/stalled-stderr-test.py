@@ -77,15 +77,10 @@ def held_writer(pid):
     return False
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def call_while_stalled(port, pid):
-    """An empty FetchNars call over HTTP/2: (answered, held)."""
-    sock = socket.create_connection(("127.0.0.1", port))
+def call_while_stalled(path, pid):
+    """An empty FetchNars call over HTTP/2 on the unix socket `path`: (answered, held)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(path)
     sock.setblocking(False)
     block = b"".join(
         literal(k, v)
@@ -93,7 +88,7 @@ def call_while_stalled(port, pid):
             (":method", "POST"),
             (":scheme", "http"),
             (":path", "/nix.remote.NixRemote/FetchNars"),
-            (":authority", f"127.0.0.1:{port}"),
+            (":authority", "localhost"),
             ("content-type", "application/grpc"),
             ("te", "trailers"),
         ]
@@ -143,9 +138,9 @@ def main(daemon):
     notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     notify.bind("notify")
     err_read, err_write = os.pipe()
-    port = free_port()
+    listen = os.path.abspath("grpc")
     proc = subprocess.Popen(
-        [daemon, "--listen", f"127.0.0.1:{port}", "--proxy-socket", "nix-daemon", "--proxy-store", f"local?root={os.path.abspath('root')}"],
+        [daemon, "--listen", f"unix:{listen}", "--proxy-socket", "nix-daemon", "--proxy-store", f"local?root={os.path.abspath('root')}"],
         stderr=err_write,
         env={**os.environ, "NOTIFY_SOCKET": "./notify"},
     )
@@ -160,7 +155,7 @@ def main(daemon):
     except BlockingIOError:
         pass
     os.set_blocking(err_write, True)
-    answered, held = call_while_stalled(port, proc.pid) if ready else (False, False)
+    answered, held = call_while_stalled(listen, proc.pid) if ready else (False, False)
     print(f"stalled-stderr: answered={answered} held={held}")
     proc.send_signal(signal.SIGTERM)
     stopping = ready and told(notify, b"STOPPING=1")
