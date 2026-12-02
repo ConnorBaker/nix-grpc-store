@@ -34,6 +34,7 @@
 #include "builder.hh"
 #include "dispatcher.hh"
 #include "executor.hh"
+#include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 #include "scheduler.hh"
