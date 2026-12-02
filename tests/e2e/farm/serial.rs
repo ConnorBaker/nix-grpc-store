@@ -1716,17 +1716,17 @@ fn an_input_a_substituter_offers_unsigned_is_built() {
 fn a_full_worker_names_an_input_the_cache_lost() {
     farm_ready();
     let tag = "lostfull";
-    let inp = input_only_in_the_cache(tag, false, false);
+    let inp = input_only_in_the_cache(tag);
     lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
     let lost = || events(WORKER2, "input_lost");
     let lost0 = lost();
     let unit = format!("build-{tag}");
+    // Worker2 holds the job's drv, or with its disk full it gives the build
+    // back before it looks at any input.
+    let drv = instantiate("job", tag, &["--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", r#"["w2"]"#]);
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER2), &drv]);
     let full = NoInodes::new();
-    let dep = expr("DEP");
-    spawn_nix_build(
-        &unit,
-        &["-L", "--no-link", "-f", &dep, "job", "--argstr", "tag", tag, "--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", r#"["w2"]"#],
-    );
+    spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
     // Until worker2 names it, the build ends, or three minutes: the assertion
     // below, not this wait, says which.
     let deadline = Instant::now() + std::time::Duration::from_secs(180);
@@ -1735,7 +1735,7 @@ fn a_full_worker_names_an_input_the_cache_lost() {
     }
     let named = lost() > lost0;
     drop(full);
-    wait_unit_done(&unit);
+    wait_unit_done(&unit, 240);
     assert!(named, "the full worker2 gave {inp} back unnamed\n{}", journal(CLIENT, &unit));
 }
 
