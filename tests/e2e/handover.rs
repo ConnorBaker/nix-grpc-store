@@ -509,13 +509,13 @@ fn a_build_followed_across_a_takeover_outlives_the_old_generations_linger() {
         UNIT,
         "event=linger_expired drv=.*-slow-follow.drv state=assigned",
         expired,
-        STEP_SECS,
+        &[UNIT],
     );
     // Revoked there once no call waits for it: its client's does. The mark
     // comes with the linger's end; a revoke outright never marks it, and
     // its client builds again.
     retry(
-        60,
+        &[(MACHINE, "follow")],
         "the followed build marked to be revoked once uncalled",
         || journal_count(MACHINE, UNIT, "event=revoke_once_uncalled drv=.*-slow-follow.drv") > 0,
     );
