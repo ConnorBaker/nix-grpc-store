@@ -146,7 +146,8 @@ auto slotCountChangeIsSentOnce() -> bool
            && sent.at(2).load().max_jobs() == 3;
 }
 
-constexpr std::chrono::seconds unclaimedTooLong{61}; // an assignment nobody came for is given back after 60 s
+// One tick of the clock past the builder's wait for a call.
+constexpr auto unclaimedTooLong = Builder::expectTimeout + Clock::duration{1};
 
 // A client that came for its build may still upload the closure before it
 // calls again. Its assignment is not one nobody came for.
@@ -277,8 +278,6 @@ auto aBrokenCallEndsNoBuild() -> bool
     return second && second->attach && !first->shared->uncalled(true);
 }
 
-constexpr auto probeAfter = std::chrono::seconds(10); // Builder::probeAfter
-
 // A builder on a clock the test moves, and the Dones it sends.
 struct Quiet
 {
@@ -307,10 +306,11 @@ struct Quiet
     }
 };
 
-// A placement nobody claims, whose outputs this node's store has (a
-// predecessor built them for a client that never calls here), is finished
-// as BUILT with those outputs, not given back to be placed again. One a
-// client claimed is its call's to finish, whatever the store says.
+// A placement nobody claims for expectTimeout, whose outputs this node's
+// store has (a predecessor built them for a client that never calls here),
+// is finished as BUILT with those outputs, not given back to be placed
+// again. One a client claimed is its call's to finish, whatever the store
+// says.
 auto unclaimedBuiltHereIsFinished() -> bool
 {
     Quiet quiet;
@@ -325,11 +325,11 @@ auto unclaimedBuiltHereIsFinished() -> bool
     builder.onExpect(expectOf(2, "b.drv"));
     builder.claim("b.drv");
     builder.finishBuiltHere();
-    // A client claims its placement within moments: not asked yet.
+    // A client may still call: not asked yet.
     if (!quiet.dones.empty() || !asked.empty()) {
         return false;
     }
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     builder.finishBuiltHere();
     return asked == std::vector<std::string>{"a.drv"} && quiet.dones.size() == 1
            && quiet.dones.at(0).drv_path() == "a.drv" && quiet.dones.at(0).assign_id() == 1
@@ -348,7 +348,7 @@ auto aClaimDuringTheProbeKeepsIt() -> bool
         return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
     });
     builder.onExpect(expectOf(1, "a.drv"));
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     builder.finishBuiltHere();
     return quiet.dones.empty() && builder.holding() == 1;
 }
@@ -368,19 +368,20 @@ auto aPlacementDuringTheProbeIsFinishedAsItself() -> bool
         return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
     });
     builder.onExpect(expectOf(1, "a.drv"));
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     builder.finishBuiltHere();
     if (!quiet.dones.empty() || builder.holding() != 1) {
         return false;
     }
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     builder.finishBuiltHere();
     return quiet.dones.size() == 1 && quiet.dones.at(0).assign_id() == 2 && builder.holding() == 0;
 }
 
 // The serve loop pets systemd's watchdog and ticks the builder: a tick must
 // not wait on the node's nix-daemon, which may not answer. Only the probe
-// thread (probeBuiltHere) asks the store.
+// thread (probeBuiltHere) asks the store, so the tick leaves a placement
+// due to be asked to it, and gives back nothing first.
 auto tickAsksTheStoreNothing() -> bool
 {
     Quiet quiet;
@@ -391,11 +392,27 @@ auto tickAsksTheStoreNothing() -> bool
         return std::nullopt;
     });
     builder.onExpect(expectOf(1, "a.drv"));
-    // Due to be asked, and short of expectTimeout: the tick gives nothing
-    // back first, wherever in it a call would go.
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     builder.tick();
-    return !asked && builder.holding() == 1;
+    return !asked && builder.holding() == 1 && quiet.dones.empty();
+}
+
+// A placement nobody claimed for expectTimeout whose outputs the store does
+// not have is given back, as the tick gives back every such placement on a
+// builder that cannot ask.
+auto anUnclaimedPlacementNotBuiltHereIsGivenBack() -> bool
+{
+    Quiet quiet;
+    auto & builder = quiet.builder;
+    builder.checkBuiltWith([](const std::string &) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
+        return std::nullopt;
+    });
+    builder.onExpect(expectOf(1, "a.drv"));
+    quiet.now += unclaimedTooLong;
+    builder.finishBuiltHere();
+    return quiet.dones.size() == 1 && quiet.dones.at(0).drv_path() == "a.drv" && quiet.dones.at(0).assign_id() == 1
+           && quiet.dones.at(0).outcome() == Done::GIVEN_BACK && quiet.dones.at(0).reason() == Done::UNREACHABLE
+           && builder.holding() == 0;
 }
 
 // On the probe's thread an exception would end the process. A store that
@@ -423,7 +440,7 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
     };
     builder.onExpect(expectOf(1, "a.drv"));
     builder.onExpect(expectOf(2, "b.drv"));
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     if (!round() || quiet.dones.size() != 1 || builder.holding() != 1) {
         return false;
     }
@@ -443,7 +460,7 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
         return true;
     });
     builder.onExpect(expectOf(3, "c.drv"));
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     if (!round() || quiet.dones.size() != 2 || builder.holding() != 1) {
         return false;
     }
@@ -452,17 +469,19 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
 }
 
 // The probe's own thread (probeBuiltHere) settles a due placement in its
-// first round, and returns once asked to stop.
-auto theProbeThreadSettlesAndStops() -> bool
+// first round, then one due later after the next tick, and returns once
+// asked to stop.
+auto theProbeThreadSettlesAfterATickAndStops() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
-    std::promise<void> settled;
-    auto const sent = settled.get_future();
+    std::promise<void> first;
+    std::promise<void> second;
+    int dones = 0; // the probe's thread alone sends Dones here
     builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
         for (const auto & msg : msgs.msgs()) {
             if (msg.has_done()) {
-                settled.set_value();
+                (++dones == 1 ? first : second).set_value();
             }
         }
         return true;
@@ -471,12 +490,17 @@ auto theProbeThreadSettlesAndStops() -> bool
         return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
     });
     builder.onExpect(expectOf(1, "a.drv"));
-    quiet.now += probeAfter;
+    quiet.now += unclaimedTooLong;
     std::jthread probe([&](const std::stop_token & stop) -> void { builder.probeBuiltHere(stop); });
-    bool const done = sent.wait_for(hung) == std::future_status::ready;
+    bool const firstDone = first.get_future().wait_for(hung) == std::future_status::ready;
+    // The thread read the clock before that Done, and waits for a tick.
+    builder.onExpect(expectOf(2, "b.drv"));
+    quiet.now += unclaimedTooLong;
+    builder.tick();
+    bool const secondDone = firstDone && second.get_future().wait_for(hung) == std::future_status::ready;
     probe.request_stop();
     probe.join();
-    return done && builder.holding() == 0;
+    return secondDone && builder.holding() == 0;
 }
 
 // A builder with a.drv expected, and the Dones it sends.
@@ -892,8 +916,12 @@ auto run() -> int
         std::println("FAIL a tick of the serve loop asks the node's store");
         return EXIT_FAILURE;
     }
-    if (!theProbeThreadSettlesAndStops()) {
-        std::println("FAIL the probe's thread does not settle a due placement");
+    if (!anUnclaimedPlacementNotBuiltHereIsGivenBack()) {
+        std::println("FAIL a placement nobody claimed whose outputs the node lacks is not given back");
+        return EXIT_FAILURE;
+    }
+    if (!theProbeThreadSettlesAfterATickAndStops()) {
+        std::println("FAIL the probe's thread does not settle a due placement, at once and after a tick");
         return EXIT_FAILURE;
     }
     if (!quietClaimIsGivenBack()) {

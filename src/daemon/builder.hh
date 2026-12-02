@@ -197,6 +197,9 @@ public:
         return unavailable_ != 0;
     }
 
+    // How long an Expect waits unclaimed for its client's call.
+    static constexpr std::chrono::seconds expectTimeout{60};
+
     // Builds taken at once: Config::maxJobs, then the last setMaxJobs().
     [[nodiscard]] auto maxJobs() const -> uint32_t
     {
@@ -214,7 +217,8 @@ public:
     }
 
     // Give back Expects nobody came for, or whose client went quiet. Called
-    // from the serve loop.
+    // from the serve loop. With checkBuiltWith, the probe's thread decides
+    // the unclaimed ones instead: tick() wakes it.
     void tick();
     // A call that claimed `drvPath` returns, however it went.
     void callEnded(const std::string & drvPath);
@@ -257,8 +261,9 @@ public:
     using BuiltHere = std::function<std::optional<std::vector<std::pair<std::string, uint64_t>>>(const std::string &)>;
     // Before the builder serves.
     void checkBuiltWith(BuiltHere built);
-    // Finishes the Expects nobody claimed whose outputs this node's store
-    // has (see builder.cc), until `stop`. On a thread of its own.
+    // Settles the Expects nobody claimed for expectTimeout: finished if this
+    // node's store has their outputs (see builder.cc), else given back. Once
+    // now and after each tick(), until `stop`. On a thread of its own.
     void probeBuiltHere(const std::stop_token & stop);
     // One round of that, at the builder's now(): for tests.
     void finishBuiltHere();
@@ -289,16 +294,15 @@ private:
     std::function<void(bool)> availability_;
     bool greeted_ = false;
     std::atomic<bool> publishFailing_{false};
-    static constexpr std::chrono::seconds expectTimeout{60};
     // How long a call waits for an Expect the scheduler has sent but this
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
     BuiltHere builtHere;
     void settleBuiltHere(const std::string & drv, uint64_t assignId);
-    // An Expect nobody claimed for this long is asked about (builtHere): a
-    // client's own call claims it sooner.
-    static constexpr std::chrono::seconds probeAfter{10};
+    std::mutex probeMutex;
+    std::condition_variable_any probeWake;
+    bool probeDue = false; // a tick() since the last round
 
     void sendDone(
         const std::string & drvPath,

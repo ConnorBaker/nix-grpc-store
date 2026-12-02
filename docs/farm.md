@@ -537,15 +537,13 @@ package with the module or chart it came with, not behind it.
 After a takeover, a client that does not send `Want.running_on` Wants
 again the builds it runs through the old process, and leaves alone the
 Assigned this brings: the new scheduler places them on the node for
-nobody to claim. The builder settles such a placement from the node's
-store, on a thread of its own: one nobody claimed for 10 s whose outputs
-the store holds, all of them (asked every second), is finished as built,
-which frees its slot. Until then it is given back after 60 s unclaimed
-and placed again, until the client's Cancel ends it. As the check reads
-valid outputs as a build already done, a client whose call comes more
-than 10 s after its placement, for a drv whose outputs the node already
-holds (`--rebuild`), finds it finished: its call is turned down and
-counts against `reschedule-retries`.
+nobody to claim. Without more, such a placement is given back after 60 s
+unclaimed and placed again, until the client's Cancel ends it. So when
+a placement has gone unclaimed that long, the builder first asks the
+node's store, on a thread of its own: if the store holds all of its
+outputs, the placement is finished as built, which frees its slot;
+otherwise it is given back as before. A call that late finds no
+placement either way.
 
 **Restart the scheduler.** This is safe at any time, see [How it
 works](#how-it-works). New builds wait until it is back, or until

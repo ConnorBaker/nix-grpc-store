@@ -407,22 +407,18 @@ void Builder::checkBuiltWith(BuiltHere built)
     builtHere = std::move(built);
 }
 
-// A placement nobody claims whose outputs this node's store has, all of
-// them, is built: its build ran on this node outside this process, as one
-// of a predecessor's for a client that never calls here. Finished as BUILT,
-// it is neither given back nor placed again, and it frees its slot. Outputs
-// the node had before the placement read the same: a real client calling
-// more than probeAfter late (--rebuild, saturated handlers) finds its
-// placement already finished, and its call is turned down as for any drv
-// not expected here, a bounce (docs/farm.md, Upgrade a single node).
+// A placement nobody claimed for expectTimeout is given back, unless this
+// node's store has its outputs, all of them: then its build ran on this
+// node outside this process, as one of a predecessor's for a client that
+// never calls here. Finished as BUILT, it is not placed again, and it frees
+// its slot. A call that late finds no placement either way (docs/farm.md,
+// Upgrade a single node).
 void Builder::probeBuiltHere(const std::stop_token & stop)
 {
-    std::mutex sleepMutex;
-    std::condition_variable_any wake;
     while (!stop.stop_requested()) {
         finishBuiltHere();
-        std::unique_lock lock(sleepMutex);
-        wake.wait_for(lock, stop, std::chrono::seconds(1), [] -> bool { return false; });
+        std::unique_lock lock(probeMutex);
+        probeWake.wait(lock, stop, [this] -> bool { return std::exchange(probeDue, false); });
     }
 }
 
@@ -436,7 +432,7 @@ void Builder::finishBuiltHere()
     {
         auto lck = state.lock();
         for (auto & [drv, ent] : lck->expected) {
-            if (!ent.claimed && now - ent.since >= probeAfter) {
+            if (!ent.claimed && now - ent.since > expectTimeout) {
                 due.emplace_back(drv, ent.assignId);
             }
         }
@@ -455,9 +451,6 @@ void Builder::finishBuiltHere()
 void Builder::settleBuiltHere(const std::string & drv, uint64_t assignId)
 {
     auto const outputs = builtHere(drv);
-    if (!outputs) {
-        return;
-    }
     decltype(State::expected)::node_type held;
     {
         auto lck = state.lock();
@@ -468,13 +461,17 @@ void Builder::settleBuiltHere(const std::string & drv, uint64_t assignId)
         held = lck->expected.extract(found);
     }
     try {
-        sendDone(drv, assignId, nix::remote::Done::BUILT, *outputs);
+        if (outputs) {
+            sendDone(drv, assignId, nix::remote::Done::BUILT, *outputs);
+        } else {
+            sendDone(drv, assignId, nix::remote::Done::GIVEN_BACK, {}, nix::remote::Done::UNREACHABLE);
+        }
     } catch (...) {
         // Not sent: held as before, for the next round, unless placed anew.
         state.lock()->expected.insert(std::move(held));
         throw;
     }
-    metrics.event("expect_built_here");
+    metrics.event(outputs ? "expect_built_here" : "give_back");
 }
 
 void Builder::tick()
@@ -492,11 +489,18 @@ void Builder::tick()
                 return false;
             }
             if (!ent.claimed) {
-                return draining || now - ent.since > expectTimeout;
+                return draining || (!builtHere && now - ent.since > expectTimeout);
             }
             return ent.calls == 0 && now - ent.since > expectTimeout;
         }),
         draining ? nix::remote::Done::DRAINING : nix::remote::Done::UNREACHABLE);
+    if (builtHere) {
+        {
+            std::scoped_lock const lock(probeMutex);
+            probeDue = true;
+        }
+        probeWake.notify_all();
+    }
 }
 
 } // namespace nixgrpc
