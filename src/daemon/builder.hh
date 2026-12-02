@@ -13,7 +13,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -197,9 +196,6 @@ public:
         return unavailable_ != 0;
     }
 
-    // How long an Expect waits unclaimed for its client's call.
-    static constexpr std::chrono::seconds expectTimeout{60};
-
     // Builds taken at once: Config::maxJobs, then the last setMaxJobs().
     [[nodiscard]] auto maxJobs() const -> uint32_t
     {
@@ -217,8 +213,8 @@ public:
     }
 
     // Give back Expects nobody came for, or whose client went quiet. Called
-    // from the serve loop. With checkBuiltWith, the probe's thread decides
-    // the unclaimed ones instead: tick() wakes it.
+    // from the serve loop. With checkBuiltWith, it settles the unclaimed ones
+    // from the node's store (see builder.cc).
     void tick();
     // A call that claimed `drvPath` returns, however it went.
     void callEnded(const std::string & drvPath);
@@ -255,18 +251,22 @@ public:
         }
     };
 
+    // How long an Expect waits unclaimed for its client's call.
+    static constexpr auto unclaimedFor() -> std::chrono::seconds
+    {
+        return expectTimeout;
+    }
+
     // The outputs of a drv, all valid in this node's store, with their NAR
     // sizes; nullopt if any is not. It asks the node's nix-daemon, which may
-    // not answer: never from the serve loop, which pets the watchdog.
-    using BuiltHere = std::function<std::optional<std::vector<std::pair<std::string, uint64_t>>>(const std::string &)>;
-    // Before the builder serves.
-    void checkBuiltWith(BuiltHere built);
-    // Settles the Expects nobody claimed for expectTimeout: finished if this
-    // node's store has their outputs (see builder.cc), else given back. Once
-    // now and after each tick(), until `stop`. On a thread of its own.
-    void probeBuiltHere(const std::stop_token & stop);
-    // One round of that, at the builder's now(): for tests.
-    void finishBuiltHere();
+    // not answer: never on the serve loop, which pets the watchdog.
+    using Outputs = std::vector<std::pair<std::string, uint64_t>>;
+    using BuiltHere = std::function<std::optional<Outputs>(const std::string &)>;
+    // Runs a task off the caller's thread; it may outlive the builder.
+    using Spawn = std::function<void(std::function<void()>)>;
+    // Before the builder serves. Each ask runs through `spawn`.
+    void checkBuiltWith(BuiltHere built, Spawn spawn = detached);
+    static void detached(std::function<void()> task);
 
     // Swapped by the session thread on every (re)connect.
     void setSend(SendFn send);
@@ -294,15 +294,26 @@ private:
     std::function<void(bool)> availability_;
     bool greeted_ = false;
     std::atomic<bool> publishFailing_{false};
+    static constexpr std::chrono::seconds expectTimeout{60};
     // How long a call waits for an Expect the scheduler has sent but this
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
     BuiltHere builtHere;
-    void settleBuiltHere(const std::string & drv, uint64_t assignId);
-    std::mutex probeMutex;
-    std::condition_variable_any probeWake;
-    bool probeDue = false; // a tick() since the last round
+    Spawn spawn;
+    // The store's answers, by assignment; shared with an ask that may
+    // outlive the builder.
+    struct Asks
+    {
+        std::mutex mutex;
+        bool inFlight = false;
+        std::unordered_map<uint64_t, std::optional<Outputs>> answers;
+    };
+    std::shared_ptr<Asks> asks = std::make_shared<Asks>();
+    // Unclaimed for longer than the wait for a call: the store is asked.
+    static auto dueForStore(const Expected & ent, Clock::time_point now) -> bool;
+    void askBuiltHere(Clock::time_point now);
+    void settleBuiltHere(Clock::time_point now);
 
     void sendDone(
         const std::string & drvPath,

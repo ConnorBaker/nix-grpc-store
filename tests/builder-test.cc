@@ -9,12 +9,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <ios>
+#include <memory>
 #include <optional>
 #include <print>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -147,7 +148,12 @@ auto slotCountChangeIsSentOnce() -> bool
 }
 
 // One tick of the clock past the builder's wait for a call.
-constexpr auto unclaimedTooLong = Builder::expectTimeout + Clock::duration{1};
+constexpr auto unclaimedTooLong = Builder::unclaimedFor() + Clock::duration{1};
+
+using Outputs = Builder::Outputs;
+
+// Asks the store at once, on the tick's own thread.
+auto const runNow = [](const std::function<void()> & task) -> void { task(); };
 
 // A client that came for its build may still upload the closure before it
 // calls again. Its assignment is not one nobody came for.
@@ -317,20 +323,22 @@ auto unclaimedBuiltHereIsFinished() -> bool
     auto & builder = quiet.builder;
     std::vector<std::string> asked;
     constexpr uint64_t narSize = 7;
-    builder.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        asked.push_back(drv);
-        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", narSize}};
-    });
+    builder.checkBuiltWith(
+        [&](const std::string & drv) -> std::optional<Outputs> {
+            asked.push_back(drv);
+            return Outputs{{"/nix/store/" + drv + "-out", narSize}};
+        },
+        runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     builder.onExpect(expectOf(2, "b.drv"));
     builder.claim("b.drv");
-    builder.finishBuiltHere();
+    builder.tick();
     // A client may still call: not asked yet.
     if (!quiet.dones.empty() || !asked.empty()) {
         return false;
     }
     quiet.now += unclaimedTooLong;
-    builder.finishBuiltHere();
+    builder.tick();
     return asked == std::vector<std::string>{"a.drv"} && quiet.dones.size() == 1
            && quiet.dones.at(0).drv_path() == "a.drv" && quiet.dones.at(0).assign_id() == 1
            && quiet.dones.at(0).outcome() == Done::BUILT && quiet.dones.at(0).outputs_size() == 1
@@ -343,13 +351,15 @@ auto aClaimDuringTheProbeKeepsIt() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
-    builder.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        builder.claim(drv);
-        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
-    });
+    builder.checkBuiltWith(
+        [&](const std::string & drv) -> std::optional<Outputs> {
+            builder.claim(drv);
+            return Outputs{{"/nix/store/" + drv + "-out", 1}};
+        },
+        runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
-    builder.finishBuiltHere();
+    builder.tick();
     return quiet.dones.empty() && builder.holding() == 1;
 }
 
@@ -360,41 +370,70 @@ auto aPlacementDuringTheProbeIsFinishedAsItself() -> bool
     Quiet quiet;
     auto & builder = quiet.builder;
     bool placedAgain = false;
-    builder.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        if (!placedAgain) {
-            placedAgain = true;
-            builder.onExpect(expectOf(2, drv));
-        }
-        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
-    });
+    builder.checkBuiltWith(
+        [&](const std::string & drv) -> std::optional<Outputs> {
+            if (!placedAgain) {
+                placedAgain = true;
+                builder.onExpect(expectOf(2, drv));
+            }
+            return Outputs{{"/nix/store/" + drv + "-out", 1}};
+        },
+        runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
-    builder.finishBuiltHere();
+    builder.tick();
     if (!quiet.dones.empty() || builder.holding() != 1) {
         return false;
     }
     quiet.now += unclaimedTooLong;
-    builder.finishBuiltHere();
+    builder.tick();
     return quiet.dones.size() == 1 && quiet.dones.at(0).assign_id() == 2 && builder.holding() == 0;
 }
 
-// The serve loop pets systemd's watchdog and ticks the builder: a tick must
-// not wait on the node's nix-daemon, which may not answer. Only the probe
-// thread (probeBuiltHere) asks the store, so the tick leaves a placement
-// due to be asked to it, and gives back nothing first.
-auto tickAsksTheStoreNothing() -> bool
+// A nix-daemon that took the connection and never answers the question
+// (the daemon watch's handshake passes). The serve loop pets systemd's
+// watchdog and ticks the builder: a tick does not wait for the store, the
+// placement is given back once unclaimed for twice the wait for a call, as
+// one the store never answered for, and the builder goes away at once.
+// Every wait here is bounded; the store is let go at the end.
+auto aStoreThatNeverAnswersCostsNoPlacement() -> bool
 {
-    Quiet quiet;
-    auto & builder = quiet.builder;
-    bool asked = false;
-    builder.checkBuiltWith([&](const std::string &) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        asked = true;
+    auto quiet = std::make_unique<Quiet>();
+    auto & builder = quiet->builder;
+    std::promise<void> release;
+    std::shared_future<void> const released = release.get_future().share();
+    auto answered = std::make_shared<std::promise<void>>();
+    auto const over = answered->get_future();
+    builder.checkBuiltWith([released, answered](const std::string &) -> std::optional<Outputs> {
+        released.wait();
+        answered->set_value();
         return std::nullopt;
     });
     builder.onExpect(expectOf(1, "a.drv"));
-    quiet.now += unclaimedTooLong;
-    builder.tick();
-    return !asked && builder.holding() == 1 && quiet.dones.empty();
+    quiet->now += unclaimedTooLong;
+    // A step that does not return in time is not waited for again: the
+    // store is let go first, and only then does its future wait.
+    std::future<void> step;
+    auto const returns = [&](const std::function<void()> & what) -> bool {
+        step = std::async(std::launch::async, what);
+        return step.wait_for(atOnce) == std::future_status::ready;
+    };
+    bool const asking = returns([&] -> void { builder.tick(); }) && quiet->dones.empty() && builder.holding() == 1;
+    bool given = false;
+    bool gone = false;
+    if (asking) {
+        quiet->now += Builder::unclaimedFor();
+        given = returns([&] -> void { builder.tick(); }) && quiet->dones.size() == 1
+                && quiet->dones.at(0).outcome() == Done::GIVEN_BACK && quiet->dones.at(0).reason() == Done::UNREACHABLE
+                && builder.holding() == 0;
+    }
+    if (given) {
+        gone = returns([&] -> void { quiet.reset(); });
+    }
+    release.set_value();
+    step = {};
+    bool const finished = over.wait_for(hung) == std::future_status::ready;
+    return given && gone && finished;
 }
 
 // A placement nobody claimed for expectTimeout whose outputs the store does
@@ -404,35 +443,35 @@ auto anUnclaimedPlacementNotBuiltHereIsGivenBack() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
-    builder.checkBuiltWith([](const std::string &) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        return std::nullopt;
-    });
+    builder.checkBuiltWith([](const std::string &) -> std::optional<Outputs> { return std::nullopt; }, runNow);
     builder.onExpect(expectOf(1, "a.drv"));
     quiet.now += unclaimedTooLong;
-    builder.finishBuiltHere();
+    builder.tick();
     return quiet.dones.size() == 1 && quiet.dones.at(0).drv_path() == "a.drv" && quiet.dones.at(0).assign_id() == 1
            && quiet.dones.at(0).outcome() == Done::GIVEN_BACK && quiet.dones.at(0).reason() == Done::UNREACHABLE
            && builder.holding() == 0;
 }
 
-// On the probe's thread an exception would end the process. A store that
-// does not answer, or a Done that does not go out, costs that drv its turn
-// only: no Done, the placement still held and asked about again next round,
-// and the others settled meanwhile.
+// On the ask's thread an exception would end the process. A store that
+// fails the question, or a Done that does not go out, costs that drv its
+// turn only: no Done, the placement still held and asked about again next
+// round, and the others settled meanwhile.
 auto aFailedAskOrSendKeepsThePlacement() -> bool
 {
     Quiet quiet;
     auto & builder = quiet.builder;
     int asks = 0;
-    builder.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        if (asks++ == 0) {
-            throw std::runtime_error("the nix-daemon hung up");
-        }
-        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
-    });
+    builder.checkBuiltWith(
+        [&](const std::string & drv) -> std::optional<Outputs> {
+            if (asks++ == 0) {
+                throw std::runtime_error("the nix-daemon hung up");
+            }
+            return Outputs{{"/nix/store/" + drv + "-out", 1}};
+        },
+        runNow);
     auto const round = [&] -> bool {
         try {
-            builder.finishBuiltHere();
+            builder.tick();
             return true;
         } catch (...) {
             return false;
@@ -466,41 +505,6 @@ auto aFailedAskOrSendKeepsThePlacement() -> bool
     }
     return round() && quiet.dones.size() == 3 && quiet.dones.back().drv_path() == "c.drv"
            && quiet.dones.back().assign_id() == 3 && builder.holding() == 0;
-}
-
-// The probe's own thread (probeBuiltHere) settles a due placement in its
-// first round, then one due later after the next tick, and returns once
-// asked to stop.
-auto theProbeThreadSettlesAfterATickAndStops() -> bool
-{
-    Quiet quiet;
-    auto & builder = quiet.builder;
-    std::promise<void> first;
-    std::promise<void> second;
-    int dones = 0; // the probe's thread alone sends Dones here
-    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
-        for (const auto & msg : msgs.msgs()) {
-            if (msg.has_done()) {
-                (++dones == 1 ? first : second).set_value();
-            }
-        }
-        return true;
-    });
-    builder.checkBuiltWith([](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/" + drv + "-out", 1}};
-    });
-    builder.onExpect(expectOf(1, "a.drv"));
-    quiet.now += unclaimedTooLong;
-    std::jthread probe([&](const std::stop_token & stop) -> void { builder.probeBuiltHere(stop); });
-    bool const firstDone = first.get_future().wait_for(hung) == std::future_status::ready;
-    // The thread read the clock before that Done, and waits for a tick.
-    builder.onExpect(expectOf(2, "b.drv"));
-    quiet.now += unclaimedTooLong;
-    builder.tick();
-    bool const secondDone = firstDone && second.get_future().wait_for(hung) == std::future_status::ready;
-    probe.request_stop();
-    probe.join();
-    return secondDone && builder.holding() == 0;
 }
 
 // A builder with a.drv expected, and the Dones it sends.
@@ -909,19 +913,15 @@ auto run() -> int
         return EXIT_FAILURE;
     }
     if (!aFailedAskOrSendKeepsThePlacement()) {
-        std::println("FAIL a store that does not answer or a Done that does not go out loses the placement or the round");
-        return EXIT_FAILURE;
-    }
-    if (!tickAsksTheStoreNothing()) {
-        std::println("FAIL a tick of the serve loop asks the node's store");
+        std::println("FAIL a store that fails the question or a Done that does not go out loses the placement or the round");
         return EXIT_FAILURE;
     }
     if (!anUnclaimedPlacementNotBuiltHereIsGivenBack()) {
         std::println("FAIL a placement nobody claimed whose outputs the node lacks is not given back");
         return EXIT_FAILURE;
     }
-    if (!theProbeThreadSettlesAfterATickAndStops()) {
-        std::println("FAIL the probe's thread does not settle a due placement, at once and after a tick");
+    if (!aStoreThatNeverAnswersCostsNoPlacement()) {
+        std::println("FAIL a store that never answers holds the tick, a placement or the builder");
         return EXIT_FAILURE;
     }
     if (!quietClaimIsGivenBack()) {

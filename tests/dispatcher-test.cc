@@ -1929,19 +1929,21 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
 void aPlacementNobodyClaimsWhoseOutputsTheNodeHasFreesItsSlot()
 {
     Successor suc(false);
-    suc.node.checkBuiltWith([&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
-        if (drv == "a.drv") {
-            return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
-        }
-        return std::nullopt;
-    });
+    suc.node.checkBuiltWith(
+        [&](const std::string & drv) -> std::optional<std::vector<std::pair<std::string, uint64_t>>> {
+            if (drv == "a.drv") {
+                return std::vector<std::pair<std::string, uint64_t>>{{"/nix/store/22222222222222222222222222222222-a", 1}};
+            }
+            return std::nullopt;
+        },
+        [](const auto & task) -> void { task(); }); // asked at once, on this thread
     suc.flush();
     assert(suc.expected == std::vector<std::string>{"a.drv"});
-    suc.clock += nixgrpc::Builder::expectTimeout;
-    suc.node.finishBuiltHere();
+    suc.clock += nixgrpc::Builder::unclaimedFor();
+    suc.node.tick();
     assert(suc.expected == std::vector<std::string>{"a.drv"} && suc.node.holding() == 1);
     suc.clock += nixgrpc::Clock::duration{1}; // one tick of the clock
-    suc.node.finishBuiltHere();
+    suc.node.tick();
     assert(std::holds_alternative<nixgrpc::exec::state::Running>(suc.exe.at(suc.jobA)));
     assert((suc.expected == std::vector<std::string>{"a.drv", "b.drv"}));
 }
