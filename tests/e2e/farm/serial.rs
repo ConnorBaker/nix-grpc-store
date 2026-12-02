@@ -791,9 +791,9 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     let (done0, cancelled0) = (journal_count(leader(), UNIT, done), cancelled());
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
     // Not cancelled: the scheduler holds the build for a minute
-    // (Core::holdMs) as a client's that left, then revokes it, before the
-    // slow build would end by itself (90 s, tests/farm.nix). Either way
-    // the build ends, and the scheduler logs how.
+    // (Core::holdMs) as a client's that left, then revokes it: the slow
+    // build never ends by itself (tests/farm.nix), so the revoke ends it,
+    // and the scheduler logs how.
     sleep(10);
     assert!(!building().is_empty(), "the interrupt ended the build: a Cancel reached the scheduler");
     wait_journal_above(leader(), UNIT, done, done0, &[]);
