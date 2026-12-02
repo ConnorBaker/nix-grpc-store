@@ -384,19 +384,40 @@ pkgs.testers.runNixOSTest {
         "NGS_PROTO": "${../proto}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
-    # A builder without --scheduler is refused once its flags are read.
+    # The builder bounds its slots when it starts, once its flags are read
+    # (the Coordinator, as at a SIGHUP): each runs as a unit of its own,
+    # with a scheduler that never answers, until it has said so, and is
+    # then stopped. A builder without --scheduler is refused before that.
     with subtest("no more slots than nix-daemon has build users"):
-        daemon = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package} --role builder --max-jobs 100 2>&1 || true"
-        bound = "grep 'max_jobs=100 build_users=${toString nodes.machine.nix.nrBuildUsers}'"
+        exe = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package}"
+        flags = "--role builder --max-jobs 100 --scheduler http://127.0.0.1:1 --listen 127.0.0.1:0"
         # nixbld is root's default, and the unit's user is not root.
-        unit = "runuser -u ${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} --"
-        machine.succeed(f"({daemon}) | {bound}")
-        machine.succeed(f"({unit} {daemon}) | {bound}")
+        user = "-p User=${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User}"
+        builders = iter(range(1 << 62))
+
+        # Started: it logs its bound (if any) before it says it serves.
+        def started(props):
+            unit = f"build-users-{next(builders)}"
+            machine.succeed(f"systemd-run --unit {unit} {props} -- {exe} {flags}")
+            wait_journal(machine, unit, "event=startup", clients=[(machine, unit)])
+            return unit
+
+        def bounded(props, users):
+            unit = started(props)
+            machine.succeed(f"journalctl -a -o cat -u {unit} | grep -E 'event=max_jobs_build_users max_jobs=100 build_users={users}( |$)'")
+            machine.succeed(f"systemctl stop {unit}")
+
+        bounded("", "${toString nodes.machine.nix.nrBuildUsers}")
+        bounded(user, "${toString nodes.machine.nix.nrBuildUsers}")
         # The group the system nix.conf names, by its members.
-        machine.succeed(f"(NIX_CONF_DIR=${pkgs.writeTextDir "nix.conf" "build-users-group = fewbld\n"} {unit} {daemon}) | grep -w 'max_jobs=100 build_users=2'")
-        machine.fail(f"(NIX_CONFIG='build-users-group =' {unit} {daemon}) | grep max_jobs_build_users")
+        bounded(f"{user} -E NIX_CONF_DIR=${pkgs.writeTextDir "nix.conf" "build-users-group = fewbld\n"}", "2")
+        # No group: nothing to go by. It serves, and has not bounded its slots.
+        unit = started(f"{user} -E 'NIX_CONFIG=build-users-group ='")
+        machine.fail(f"journalctl -a -o cat -u {unit} | grep max_jobs_build_users")
+        machine.succeed(f"systemctl stop {unit}")
         # A group nobody has counts no users.
-        machine.succeed(f"(NIX_CONFIG='build-users-group = nobody-has-this' {unit} {daemon}) | grep 'nobody to take work from'")
+        daemon = f"{exe} --role builder --max-jobs 100 2>&1 || true"
+        machine.succeed(f"(NIX_CONFIG='build-users-group = nobody-has-this' runuser -u ${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} -- {daemon}) | grep 'nobody to take work from'")
 
     with subtest("a port nothing listens on is not listening"):
         # The listening of tests/lib/waits.nix: the probe runs in a network
