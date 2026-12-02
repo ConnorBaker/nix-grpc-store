@@ -443,7 +443,8 @@ fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
     succeed(&["systemctl", "stop", "--no-block", UNIT]);
     // The stop drains: had it killed the held builds, they would not finish
     // once below, and the journal would count a SIGKILL.
-    retry(&[], "the stop drains", || match unit_state(UNIT).as_str() {
+    // Bounded by the head's STEP_SECS (120 s) with this module's within().
+    within(120, "the stop drains", || match unit_state(UNIT).as_str() {
         "deactivating" => true,
         "active" => false,
         s => panic!(
@@ -460,7 +461,7 @@ fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
     assert_eq!(unit_state(UNIT), "deactivating", "the stop ended early");
     release("stopped-old");
     finished_once("stopped-old");
-    retry(&[], "the stopped daemon ended", || ended(UNIT));
+    within(120, "the stopped daemon ended", || ended(UNIT));
     assert_eq!(
         journal_count(MACHINE, UNIT, "SIGKILL"),
         kills,
