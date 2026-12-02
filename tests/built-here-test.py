@@ -2,7 +2,7 @@
 # A placement nobody claims, whose outputs the node's store has, all of them,
 # is settled from that store: once it went unclaimed for the builder's wait
 # for a call, a tick asks it off the serve loop (Builder::checkBuiltWith,
-# LocalStore::builtHere), and a later tick finishes the placement as built,
+# LocalStore::builtHereIn), and a later tick finishes the placement as built,
 # which frees its slot. After a takeover such placements
 # are the builds a client runs through the predecessor and never claims here.
 #
@@ -36,12 +36,11 @@ spec.loader.exec_module(h2)
 # test.py's IDLE_S): Builder::expectTimeout, and serve()'s tick, at most 1 s.
 EXPECT_TIMEOUT_S = 60
 TICK_S = 1
-# Counted in the loop's own steps, each at most STEP_S: a pause of the whole
+# Counted in the loops' own steps, each at most TICK_S: a pause of the whole
 # sandbox pauses the daemon too, and spends none of it.
-STEP_S = 2
 # The tick that asks the store and the one that reads its answer, both past
-# the wait for a call, and one step of this loop to see it.
-SETTLE_S = EXPECT_TIMEOUT_S + 2 * TICK_S + STEP_S
+# the wait for a call, and one more for this loop to see it.
+SETTLE_S = EXPECT_TIMEOUT_S + 3 * TICK_S
 
 
 def main(daemon, local_store_test, tmp):
@@ -69,6 +68,10 @@ def main(daemon, local_store_test, tmp):
         if not port.isdigit() or not mport.isdigit():
             return setup_fail(f"no startup line with the bound ports; daemon exit {proc.poll()}")
         port, mport = int(port), int(mport)
+        # Each wait before the settle has SETTLE_S of its own, in the same
+        # steps: the package's meson runs with --timeout-multiplier=0.
+        waited = 0.0
+        last = time.monotonic()
         while True:
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
@@ -76,6 +79,11 @@ def main(daemon, local_store_test, tmp):
             if vals and vals.get(("nix_grpc_sched", "workers"), 0) >= 1:
                 break
             time.sleep(0.2)
+            now = time.monotonic()
+            waited += min(now - last, TICK_S)
+            last = now
+            if waited > SETTLE_S:
+                return setup_fail(f"no worker within {SETTLE_S} s: {h2.show(vals)}")
 
         sock = socket.create_connection(("127.0.0.1", port))
         conn = h2.Conn(sock)
@@ -97,7 +105,7 @@ def main(daemon, local_store_test, tmp):
 
         # A live client that never calls the builder: it acks, and that is all.
         assigned = False
-        spent = 0.0
+        waited = spent = 0.0
         last = time.monotonic()
         while True:
             try:
@@ -125,11 +133,14 @@ def main(daemon, local_store_test, tmp):
             if proc.poll() is not None:
                 return fail(f"the daemon exited with {proc.returncode}")
             now = time.monotonic()
-            if assigned:
-                spent += min(now - last, STEP_S)
+            step = min(now - last, TICK_S)
             last = now
             if not assigned:
+                waited += step
+                if waited > SETTLE_S:
+                    return setup_fail(f"not assigned within {SETTLE_S} s")
                 continue
+            spent += step
             vals = h2.scrape(mport)
             settled = vals.get(("nix_grpc_events_total", "expect_built_here"), 0) if vals else 0
             if settled >= 1 and h2.holding(vals) == 0:
