@@ -390,6 +390,22 @@ pub fn write_file(node: Node, path: &str, content: &str) {
     );
 }
 
+/// Re-checks `cond` until it holds, failing the test once it has been
+/// checked for `secs` in steps of 500 ms: for what follows another event at
+/// once, which a fault would otherwise have the test wait for until its
+/// globalTimeout. Counted, not timed: a pause of the whole sandbox pauses the
+/// nodes too, and spends at most one step of it, the sleep that spans it
+/// ending at the thaw. (Moved from handover.rs, shared.)
+pub fn within(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..secs * 2 {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    assert!(cond(), "not within {secs}s: {what}");
+}
+
 /// Re-checks `f` until it holds, with no deadline: for a state the nodes
 /// give no event of. `what` names it for whoever reads a hung run. A unit of
 /// `clients` that brings the state about and is no longer active, with the

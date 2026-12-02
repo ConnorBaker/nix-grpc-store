@@ -2,7 +2,7 @@
 //! reloaded while a build runs into other configurations (its
 //! specialisations).
 use crate::fixtures::*;
-use crate::harness::{MACHINE, STEP_SECS, env, journal_count, metrics, query, retry, unit_result};
+use crate::harness::{MACHINE, STEP_SECS, env, within, journal_count, metrics, query, retry, unit_result};
 
 const UNIT: &str = "nix-grpc-daemon.service";
 const CGROUP_PROCS: &str = "/sys/fs/cgroup/system.slice/nix-grpc-daemon.service/cgroup.procs";
@@ -64,24 +64,6 @@ fn build_argv<'a>(store: &'a str, slow: &'a str, tag: &'a str, hold: bool) -> Ve
         "hold",
         if hold { "true" } else { "false" },
     ]
-}
-
-// Re-checks `cond` until it holds, failing the test once it has been
-// checked for `secs` in steps of 500 ms: for what follows another event at
-// once, which a fault would otherwise have the test wait for until its
-// globalTimeout. A build left running by a fault keeps its generation
-// alive, and with it every later wait for that generation's exit in this
-// module. Counted, not timed: a pause of the whole sandbox pauses the nodes
-// too, and spends at most one step of it, the sleep that spans it ending at
-// the thaw.
-fn within(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
-    for _ in 0..secs * 2 {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    assert!(cond(), "not within {secs}s: {what}");
 }
 
 fn starts(tag: &str) -> usize {
