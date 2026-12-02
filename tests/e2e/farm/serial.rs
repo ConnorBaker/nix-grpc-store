@@ -1716,7 +1716,7 @@ fn an_input_a_substituter_offers_unsigned_is_built() {
 fn a_full_worker_names_an_input_the_cache_lost() {
     farm_ready();
     let tag = "lostfull";
-    let inp = input_only_in_the_cache(tag);
+    let inp = input_only_in_the_cache(tag, false, false);
     lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
     let lost = || events(WORKER2, "input_lost");
     let lost0 = lost();
@@ -1735,7 +1735,12 @@ fn a_full_worker_names_an_input_the_cache_lost() {
     }
     let named = lost() > lost0;
     drop(full);
-    wait_unit_done(&unit, 240);
+    // The union's wait_unit_done has no deadline (N5); `timeout 240` keeps
+    // the recut's bound on the wait for the unit to end.
+    succeed(
+        CLIENT,
+        &["timeout", "240", "sh", "-c", r#"while systemctl is-active -q "$1"; do sleep 1; done"#, "sh", &unit],
+    );
     assert!(named, "the full worker2 gave {inp} back unnamed\n{}", journal(CLIENT, &unit));
 }
 

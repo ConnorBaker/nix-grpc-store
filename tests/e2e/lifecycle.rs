@@ -44,8 +44,12 @@ fn a_connection_during_idle_exit_waits_for_the_next_daemon() {
     // strace holds each sd_notify of the daemon's main thread for 5 s, so
     // it stays between its idle_exit line and STOPPING=1 while we connect.
     // The connection must wait for the next daemon, not reach this one.
-    let out = run_t(
+    // The union's run() has no deadline (N5); `timeout 200` keeps the
+    // follow-up's bound on the whole script.
+    let out = run(
         &[
+            "timeout",
+            "200",
             "bash",
             "-c",
             r#"timeout 60 nix store info --store "$1" </dev/null >/dev/null 2>&1
@@ -65,7 +69,6 @@ fn a_connection_during_idle_exit_waits_for_the_next_daemon() {
             "bash",
             STORE,
         ],
-        200,
     );
     let o = out.combined();
     assert!(o.contains("held"), "the daemon was gone before we connected:\n{o}");
