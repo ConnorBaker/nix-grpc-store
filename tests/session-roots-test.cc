@@ -35,7 +35,8 @@ struct Worker
     bool refused = false; // connections cannot be opened
     std::function<void()> opening; // runs as a connection opens
     SessionRoots::Clock::time_point now = SessionRoots::Clock::now();
-    SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, SessionRoots::defaultTtl, 2};
+    static constexpr size_t cap = 2;
+    SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, SessionRoots::defaultTtl, cap};
 
     auto open() -> nix::ref<nix::Store>
     {
@@ -110,6 +111,35 @@ void askersLeaveAKeeper()
     worker.hold("ask-1", Hold::queried);
     worker.hold("ask-2", Hold::queried);
     assert(worker.stillHolds("build"));
+}
+
+// A hundred sessions that only query evict only sessions that only queried,
+// the oldest first, and the cap holds.
+void askersEvictOnlyAskersOldestFirst()
+{
+    constexpr int queries = 100;
+    Worker worker;
+    worker.hold("build", Hold::queried);
+    worker.hold("build", Hold::kept);
+    for (int i = 0; i < queries; ++i) {
+        worker.hold("query-" + std::to_string(i), Hold::queried);
+    }
+    assert(worker.roots.holdersEvicted() == 0);
+    assert(worker.roots.size() == Worker::cap);
+    assert(worker.stillHolds("build"));
+    assert(worker.stillHolds("query-" + std::to_string(queries - 1)));
+    // Last: a hold of a session that went opens it anew.
+    assert(!worker.stillHolds("query-0"));
+}
+
+// Only queried so far: as evictable as any other query-only session.
+void aSessionThatOnlyQueriedGoesByAge()
+{
+    Worker worker;
+    worker.hold("planning", Hold::queried);
+    worker.hold("q1", Hold::queried);
+    worker.hold("q2", Hold::queried);
+    assert(!worker.stillHolds("planning"));
 }
 
 void theLeastRecentlyUsedKeeperGoes()
@@ -214,6 +244,8 @@ try {
     nix::initLibStore();
     aHoldWithoutPathsOpensNoSession();
     askersLeaveAKeeper();
+    askersEvictOnlyAskersOldestFirst();
+    aSessionThatOnlyQueriedGoesByAge();
     theLeastRecentlyUsedKeeperGoes();
     aLaterQueryLeavesAKeeperOne();
     aReopenedSessionIsWhatItsHoldSays();

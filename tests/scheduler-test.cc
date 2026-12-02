@@ -545,6 +545,36 @@ void testABuildBeyondTheSlotsEnds()
     assert(out.size() == 3);
 }
 
+// The same with one class: its build that ends frees no slot while another
+// of it is out beyond the farm's.
+void testFarmShrinksUnderOneClass()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const hub = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 2}});
+    wantAt(shard, "x1.drv", "x", {}, 0);
+    wantAt(shard, "x2.drv", "x", {}, 1);
+    shard.dispatch(out);
+    assert(out.size() == 2);
+    shard.setMachines(hub, {{.systems = {{"x", {}}}, .jobs = 1}});
+    shard.done(lease(shard, hub, "x1.drv"), {});
+    wantAt(shard, "x3.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.queued() == 1);
+}
+
+// A machine of several systems has one set of slots for all of them.
+void testFarmMachineOfSeveralSystems()
+{
+    Core shard;
+    std::vector<Assign> out;
+    forwarder(shard, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 1}});
+    wantAt(shard, "x.drv", "x", {}, 0);
+    wantAt(shard, "y.drv", "y", {}, 1);
+    shard.dispatch(out);
+    assert(out.size() == 1);
+}
+
 // A builtin a Hello reports takes no machine slot once its Want says it is
 // a builtin: nix-daemon runs it itself.
 void testMachinesLeaveAReportedBuiltinOut()
@@ -560,6 +590,32 @@ void testMachinesLeaveAReportedBuiltinOut()
     wantAt(shard, "p.drv", "x", {}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p.drv");
+}
+
+// A builtin first known from a Hello is a class of its own once its Want
+// says so: lost and queued again behind a plain build the full farm holds
+// back, it is still placed.
+void testFarmOfAReportedBuiltin()
+{
+    Core shard;
+    std::vector<Assign> out;
+    std::vector<Core::Superseded> sup;
+    auto const farm = std::vector<Machine>{{.systems = {{"x", {}}}, .jobs = 1}};
+    shard.hello({.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .machines = farm, .running = {{"f.drv", 7}}},
+                sup, 0);
+    shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
+    wantAt(shard, "p1.drv", "x", {}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p1.drv");
+    // Ahead of f.drv, by its critical path.
+    shard.want(1, {.drvPath = "p2.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 1e9}, 0);
+    shard.hello(
+        {.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .machines = farm,
+         .running = {{"p1.drv", out[0].assignId}}},
+        sup, 0);
+    out.clear();
+    shard.dispatch(out);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "f.drv");
 }
 
 // A build a Hello reports before anyone says its system is counted on the
@@ -1877,8 +1933,11 @@ try {
     testMachinesThatTakeNoBuilds();
     testMachinesShrinkUnderTheirBuilds();
     testABuildBeyondTheSlotsEnds();
+    testFarmShrinksUnderOneClass();
+    testFarmMachineOfSeveralSystems();
     testMachinesCountAReportedBuild();
     testMachinesLeaveAReportedBuiltinOut();
+    testFarmOfAReportedBuiltin();
     testMachinesLoseASupersededBuild();
     testMachinesBeatLocality();
     testMachinesOnAGiveBack();

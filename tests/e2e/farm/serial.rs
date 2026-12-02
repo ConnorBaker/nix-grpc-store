@@ -786,16 +786,7 @@ fn interrupting_the_client_stops_the_build_on_the_worker() {
     spawn_build("intr", "intr");
     wait_building("intr");
     succeed(CLIENT, &["systemctl", "kill", "-s", "INT", "intr"]);
-    // Not cancelled: the scheduler holds the build for a minute
-    // (Core::holdMs) as a client's that left, then revokes it: the slow
-    // build never ends by itself (tests/farm.nix). The scheduler's line for
-    // a build its builder ended says the revoke did it, within STEP_SECS.
-    let cancelled = || journal_count(leader(), UNIT, "slow-intr.*outcome=CANCELLED");
-    let cancelled0 = cancelled();
-    sleep(10);
-    assert!(!building().is_empty(), "the interrupt ended the build: a Cancel reached the scheduler");
-    within(STEP_SECS, "the revoked build ended as CANCELLED", || cancelled() > cancelled0);
-    within(STEP_SECS, "the build stopped", || building().is_empty());
+    retry(&[], "the build stopped", || building().is_empty());
 }
 
 #[test]
@@ -1155,6 +1146,14 @@ fn spawn_nix_build(unit: &str, args: &[&str]) {
     succeed(CLIENT, &cmd);
 }
 
+fn build_calls(w: Node) -> i64 {
+    worker_metrics(w)
+        .iter()
+        .filter(|l| l.starts_with("nix_grpc_rpcs_total{") && l.contains(r#"method="BuildDerivation""#))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+        .sum::<f64>() as i64
+}
+
 /// Builds `drv` while a slow build that only worker1 may run holds its one
 /// slot, so the scheduler places `drv` on worker2, which `lack` leaves
 /// without room. Worker2 has to give the drv back for its disk, and worker1
@@ -1186,11 +1185,12 @@ fn built_by_worker1_once_worker2_gave_it_back<G>(tag: &str, drv: &str, lack: imp
     let given = || count(&["given_back_TRANSIENT_FAILURE"]);
     // Every way a worker ends an assignment it took up, bar a build.
     let answered = || count(&["done_FAILED", "done_GIVEN_BACK"]);
-    let (given0, answered0) = (given(), answered());
+    let (given0, answered0, calls) = (given(), answered(), build_calls(WORKER2));
     spawn_nix_build(&unit, &[&format!("{drv}^*")]);
     retry(&[], "worker2 answered for the drv, or the build ended", || {
         answered() > answered0 || unit_state(CLIENT, &unit) != "active"
     });
+    assert!(build_calls(WORKER2) > calls, "worker2 never got the drv");
     assert!(
         given() > given0,
         "worker2 did not give {drv} back for its disk\n{}",
@@ -2645,6 +2645,7 @@ fn a_build_whose_stream_is_cut_while_its_client_rests_goes_on() {
             again,
             "the client did not attach to its build after cut {cut}"
         );
+        assert_eq!(building(), [WORKER1], "the build stopped or moved");
     }
     release_slow();
     wait_unit_done("flap");

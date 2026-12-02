@@ -829,6 +829,203 @@ auto pidIn(const std::filesystem::path & file) -> std::optional<std::string>
     return text.substr(0, end);
 }
 
+// What the child writes to its stderr just before it exits reaches ours:
+// its stdout ends with its exit, and the copy goes on to the end of what is
+// in its stderr's pipe. pushWait's wait asks `cancelled` under its
+// request's lock, which the reader needs to take the child's ack. The child
+// acks only once `cancelled` tells it to, through `goFifo`; so the reader is
+// held in that ack while the child writes its last lines, more than one
+// read takes but fewer than its pipe holds, and exits. `cancelled` returns
+// once the child is a zombie: exited, and not reaped, so the reader has not
+// gone past the ack. A copy that ended with the child's stdout would then
+// lose all but a read of them.
+void aChildsLastLinesArriveWhileTheReaderIsHeld()
+{
+    constexpr int lastLines = 4'000; // about 39 KB: more than a read of 4096, less than a pipe of 64 KiB
+    constexpr int zombieReadings = 3;
+    constexpr int writingReadings = 1'000;
+    constexpr long steps = 50'000'000;
+    std::string unique = (std::filesystem::temp_directory_path() / "push-test-XXXXXX").string();
+    if (mkdtemp(unique.data()) == nullptr) {
+        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+    }
+    auto const dir = std::filesystem::path(unique);
+    auto const file = dir / "stderr";
+    auto const goFifo = dir / "go";
+    auto const childPid = dir / "child-pid";
+    assert(mkfifo(goFifo.c_str(), 0600) == 0);
+    nix::AutoCloseFD const ourStderr{fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0)}; // NOLINT(cppcoreguidelines-pro-type-vararg)
+    nix::AutoCloseFD const out{::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)}; // NOLINT(cppcoreguidelines-pro-type-vararg)
+    assert(ourStderr && out);
+    nixgrpc::flushLog(); // what was logged before goes where stderr was
+    assert(dup2(out.get(), STDERR_FILENO) != -1);
+    std::string status;
+    bool asked = false;
+    bool opened = false;
+    bool held = false;
+    bool writing = false;
+    {
+        nixgrpc::PushProcess push(nixgrpc::PushProcess::Argv{
+            "sh",
+            "-c",
+            R"(echo $$ > "$1"; read -r line; read -r _ < "$2"; id=${line#*\"id\":}; printf '{"id":%s,"status":"ok"}\n' "${id%%,*}"; last=$(seq -f 'last %.0f' 0 "$0"); printf '%s\n' "$last" >&2; exit)",
+            std::to_string(lastLines - 1),
+            childPid.string(),
+            goFifo.string()});
+        auto const cancelled = [&] -> bool {
+            if (asked) {
+                return false;
+            }
+            asked = true;
+            int gateFd = -1;
+            for (long step = 0; step < steps && gateFd < 0; step++) {
+                gateFd = ::open(goFifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC); // NOLINT(cppcoreguidelines-pro-type-vararg)
+                if (gateFd < 0) {
+                    std::this_thread::yield();
+                }
+            }
+            if (gateFd < 0) {
+                // The child never came to read the gate: it is ended, so
+                // that the push fails rather than waits for it for good.
+                if (auto const pid = pidIn(childPid)) {
+                    static_cast<void>(::kill(std::stoi(*pid), SIGKILL));
+                }
+                return false;
+            }
+            opened = true;
+            {
+                nix::AutoCloseFD const gate{gateFd};
+                nix::writeFull(gate.get(), "\n", false);
+            }
+            int zombie = 0;
+            int sleepsWriting = 0;
+            for (long step = 0; step < steps && zombie < zombieReadings && sleepsWriting < writingReadings; step++) {
+                auto const pid = pidIn(childPid);
+                char const state = pid ? processState(*pid) : '?';
+                std::istringstream fields(pid ? firstLine("/proc/" + *pid + "/syscall") : std::string{});
+                long number = -1;
+                bool const inWrite = state == 'S' && (fields >> number) && number == SYS_write;
+                zombie = state == 'Z' ? zombie + 1 : 0;
+                sleepsWriting = inWrite ? sleepsWriting + 1 : 0;
+                std::this_thread::yield();
+            }
+            held = zombie == zombieReadings;
+            writing = sleepsWriting == writingReadings;
+            return false;
+        };
+        try {
+            push.pushWait({"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-held-lines"}, cancelled);
+            status = "ok";
+        } catch (std::exception & err) {
+            status = err.what();
+        }
+    }
+    nixgrpc::flushLog();
+    assert(dup2(ourStderr.get(), STDERR_FILENO) != -1);
+    auto const text = contents(file);
+    std::filesystem::remove_all(dir);
+    int next = 0;
+    std::string_view const key = "last ";
+    for (size_t at = 0; (at = text.find(key, at)) != std::string::npos; at += 1) {
+        next += std::stoi(text.substr(at + key.size())) == next ? 1 : 0;
+    }
+    std::println("push-test: held lines: asked={} opened={} held={} writing={} status={} lines={}", asked, opened, held, writing, status, next);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(opened && "the child never opened its gate within the steps");
+    assert(asked && !writing && "the child's last lines did not fit its pipe while the reader was held");
+    assert(held && "the child was not a zombie while the reader was held in its ack");
+    assert(status == "ok");
+    assert(next == lastLines && "a line the child wrote before it exited, while the reader was held, is missing from our stderr");
+}
+
+#ifdef __linux__
+
+// A child that closes its stderr and goes on leaves the reader asleep: the
+// pipe's end is read once, and the pipe polled no more. The child closes its
+// stderr, says its pid, and waits for a request, then for `goFifo`. While
+// pushWait asks `cancelled`, once the child has said its pid, a thread the
+// push started must be found asleep, awakeReadings readings running; one
+// that polled the ended pipe again would find it ended at once, and never
+// sleep. Each wait, for the pid and for the sleep, is bounded by dropWithin
+// readings.
+void aStderrThatEndsFirstLeavesTheReaderAsleep()
+{
+    constexpr int awakeReadings = 1'000;
+    std::string unique = (std::filesystem::temp_directory_path() / "push-test-XXXXXX").string();
+    if (mkdtemp(unique.data()) == nullptr) {
+        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+    }
+    auto const dir = std::filesystem::path(unique);
+    auto const goFifo = dir / "go";
+    auto const childPid = dir / "child-pid";
+    assert(mkfifo(goFifo.c_str(), 0600) == 0);
+    auto const before = threads();
+    std::string status;
+    bool asleep = false;
+    bool opened = false;
+    {
+        nixgrpc::PushProcess push(nixgrpc::PushProcess::Argv{
+            "sh",
+            "-c",
+            R"(exec 2>&-; echo $$ > "$0"; read -r line; read -r _ < "$1"; id=${line#*\"id\":}; printf '{"id":%s,"status":"ok"}\n' "${id%%,*}"; read -r _)",
+            childPid.string(),
+            goFifo.string()});
+        bool asked = false;
+        auto const cancelled = [&] -> bool {
+            if (asked) {
+                return false;
+            }
+            asked = true;
+            for (int step = 0; step < dropWithin && !pidIn(childPid); step++) {
+                std::this_thread::yield();
+            }
+            int found = 0;
+            for (int step = 0; pidIn(childPid) && step < dropWithin && found < awakeReadings; step++) {
+                bool any = false;
+                for (auto const & tid : threads()) {
+                    any = any || (std::ranges::find(before, tid) == before.end() && task(tid).state == 'S');
+                }
+                found = any ? found + 1 : 0;
+                std::this_thread::yield();
+            }
+            asleep = found == awakeReadings;
+            int gateFd = -1;
+            for (int step = 0; step < dropWithin && gateFd < 0; step++) {
+                gateFd = ::open(goFifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC); // NOLINT(cppcoreguidelines-pro-type-vararg)
+                if (gateFd < 0) {
+                    std::this_thread::yield();
+                }
+            }
+            if (gateFd < 0) {
+                // The child never came to read the gate: it is ended, so
+                // that the push fails rather than waits for it for good.
+                if (auto const pid = pidIn(childPid)) {
+                    static_cast<void>(::kill(std::stoi(*pid), SIGKILL));
+                }
+                return false;
+            }
+            opened = true;
+            nix::AutoCloseFD const gate{gateFd};
+            nix::writeFull(gate.get(), "\n", false);
+            return false;
+        };
+        try {
+            push.pushWait({"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-stderr-ended"}, cancelled);
+            status = "ok";
+        } catch (std::exception & err) {
+            status = err.what();
+        }
+    }
+    std::filesystem::remove_all(dir);
+    std::println("push-test: stderr ended first: opened={} asleep={} status={}", opened, asleep, status);
+    static_cast<void>(std::fflush(stdout)); // before an assertion ends us
+    assert(opened && "the child never opened its gate within the steps");
+    assert(status == "ok");
+    assert(asleep && "the reader polled the child's ended stderr without sleeping");
+}
+
+#endif
+
 // The test's own hold on the child's stderr pipe, for
 // aWriterLeftHoldingStderrIsCopiedNoFurther's hook.
 int heldStderr = -1; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables): written by the test, read by the reader's hook
@@ -992,6 +1189,10 @@ try {
     aStalledStderrHoldsUpOnlyItsWriter();
 #endif
     aChildsLastLineComesBeforeItsExit();
+    aChildsLastLinesArriveWhileTheReaderIsHeld();
+#ifdef __linux__
+    aStderrThatEndsFirstLeavesTheReaderAsleep();
+#endif
     aWriterLeftHoldingStderrIsCopiedNoFurther();
     return 0;
 } catch (...) {

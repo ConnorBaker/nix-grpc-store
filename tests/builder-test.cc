@@ -3,11 +3,14 @@
 // metric shows which ones hold.
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <future>
+#include <ios>
 #include <optional>
 #include <print>
 #include <stdexcept>
@@ -17,10 +20,13 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include "builder.hh"
+#include "logfmt.hh"
 #include "metrics.hh"
 #include "nix_remote.pb.h"
 #include "scheduler.hh"
@@ -213,6 +219,47 @@ auto tellsItsMachines() -> bool
            && sent.size() == allSent && sent.at(sent.size() - 2).load().machines().size() == 1
            && sent.at(sent.size() - 2).load().max_jobs() == 3 && sent.at(sent.size() - 2).load().draining()
            && sent.back().load().machines().size() == 1 && sent.back().load().max_jobs() == 2;
+}
+
+// The scheduler hears of the builder's farm: in the Hello, and on a change,
+// in a Load with max_jobs, which carries all of it.
+auto tellsFarm() -> bool
+{
+    using Farm = std::vector<nixgrpc::sched::Machine>;
+    Farm const one{{.systems = {{"aarch64-linux", {}}}, .jobs = 1}};
+    Farm const two{
+        {.systems = {{"aarch64-linux", {}}}, .jobs = 2},
+        {.systems = {{"x86_64-linux", {"kvm"}}, {"i686-linux", {}}}, .jobs = 3}};
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux", "aarch64-linux"}, .features = {}, .maxJobs = 4}, metrics);
+    builder.setMachines(one);
+    std::vector<Farm> told;
+    auto const farmOf = [](const auto & machines) -> Farm {
+        Farm farm;
+        for (const auto & machine : machines) {
+            nixgrpc::sched::Machine mach{.systems = {}, .jobs = machine.jobs()};
+            for (const auto & [system, offered] : machine.systems()) {
+                mach.systems.emplace(system, std::vector<std::string>(offered.features().begin(), offered.features().end()));
+            }
+            farm.push_back(std::move(mach));
+        }
+        return farm;
+    };
+    builder.setSend([&](const nix::remote::WorkerMsgs & msgs) -> bool {
+        for (const auto & msg : msgs.msgs()) {
+            if (msg.has_hello()) {
+                told.push_back(farmOf(msg.hello().machines()));
+            } else if (msg.has_load() && msg.load().has_max_jobs()) {
+                told.push_back(farmOf(msg.load().machines()));
+            }
+        }
+        return true;
+    });
+    builder.greet();
+    builder.setMachines(one);
+    builder.setMachines(two);
+    builder.setMachines({});
+    return told == std::vector<Farm>{one, two, {}};
 }
 
 // A broken call does not end its build, whoever made it: only the
@@ -432,6 +479,56 @@ auto theProbeThreadSettlesAndStops() -> bool
     return done && builder.holding() == 0;
 }
 
+// A builder with a.drv expected, and the Dones it sends.
+struct Revokable
+{
+    nixgrpc::Metrics metrics{""};
+    Builder builder{{.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics};
+    std::vector<Done> dones;
+
+    Revokable()
+    {
+        builder.setSend([this](const nix::remote::WorkerMsgs & msgs) -> bool {
+            for (const auto & msg : msgs.msgs()) {
+                if (msg.has_done()) {
+                    dones.push_back(msg.done());
+                }
+            }
+            return true;
+        });
+        builder.onExpect(expectOf(1));
+    }
+
+    // From a scheduler handing over (Revoke.once_uncalled).
+    void revokeOnceUncalled()
+    {
+        builder.onRevoke(revokeOf(true));
+    }
+};
+
+// A build that does not run yet has no call that could wait for it: a revoke
+// once uncalled revokes it at once, as any Revoke does.
+auto aRevokeOnceUncalledEndsABuildNotRunning() -> bool
+{
+    Revokable rev;
+    rev.revokeOnceUncalled();
+    return rev.dones.size() == 1 && rev.dones.front().outcome() == Done::CANCELLED && !rev.builder.admit("a.drv");
+}
+
+// A running build is only marked: it runs on while its owner's caller is
+// there, and is to end once that caller is gone.
+auto aRevokeOnceUncalledMarksARunningBuild() -> bool
+{
+    Revokable rev;
+    auto const owner = rev.builder.claim("a.drv", 1) ? rev.builder.admit("a.drv") : std::nullopt;
+    if (!owner) {
+        return false;
+    }
+    rev.revokeOnceUncalled();
+    return rev.dones.empty() && owner->shared->revokeOnceUncalled && !owner->shared->revoked
+           && !owner->shared->uncalled(false) && owner->shared->uncalled(true);
+}
+
 // A scheduler handing over revokes a build once no call waits for it
 // (Revoke.once_uncalled): a kept build then ends when its caller is gone, and
 // not while it waits.
@@ -524,6 +621,95 @@ auto aChangeOfPublishingIsLogged() -> bool
     }
     close(readSide);
     return redirected && restored && said.contains("event=publish_failing") && said.contains("event=publishing");
+}
+
+// The thread `tid` sleeps in a write to our stderr.
+auto writesToStderr(pid_t tid) -> bool // NOLINT(misc-include-cleaner): pid_t comes from <sys/types.h>.
+{
+    std::ifstream stat("/proc/self/task/" + std::to_string(tid) + "/stat");
+    std::string line;
+    std::getline(stat, line);
+    auto const end = line.rfind(')');
+    if (end == std::string::npos || end + 2 >= line.size() || line.at(end + 2) != 'S') {
+        return false;
+    }
+    std::ifstream syscall("/proc/self/task/" + std::to_string(tid) + "/syscall");
+    long number = -1;
+    long descriptor = -1;
+    return syscall >> number >> std::hex >> descriptor && number == SYS_write && descriptor == STDERR_FILENO;
+}
+
+// Builder::published tells our stderr that publishing began failing, or works
+// again, under the lock every publish takes. With our stderr a full pipe that
+// nobody reads, a publish that turns it to failing, and then one that turns
+// it back, must each return: one found asleep writing to stderr cannot, as
+// nothing reads the pipe until the test is done. A step count, not a clock,
+// bounds each wait; the first that does not return ends the steps. Then the
+// pipe is read, which lets everything go. The log writer runs, as the
+// daemon's does from its start: until then each line is written by its
+// caller (startLogWriter). No fatal signal comes here, so no crash grace.
+auto aStalledStderrHoldsUpNoPublish() -> bool
+{
+    constexpr int steps = 1'000'000;
+    nixgrpc::Metrics metrics{""};
+    Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
+    nixgrpc::startLogWriter(std::chrono::milliseconds{});
+    nixgrpc::flushLog(); // what was logged before goes where stderr was
+    int const ourStderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    std::array<int, 2> err{};
+    if (ourStderr < 0 || pipe2(err.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    auto const [readSide, writeSide] = err;
+    std::string const room(static_cast<size_t>(fcntl(writeSide, F_GETPIPE_SZ)), '\0'); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    // NOLINTNEXTLINE(misc-include-cleaner): ssize_t comes from <sys/types.h>.
+    if (write(writeSide, room.data(), room.size()) != static_cast<ssize_t>(room.size()) || dup2(writeSide, STDERR_FILENO) < 0) {
+        return false;
+    }
+    std::vector<std::thread> publishers;
+    std::array<std::atomic<bool>, 2> returned{};
+    bool allReturned = true;
+    for (size_t i = 0; i < returned.size() && allReturned; i++) {
+        std::atomic<pid_t> tid = 0;
+        publishers.emplace_back([&, i] -> void {
+            tid = gettid();
+            builder.published(i == 1);
+            returned.at(i) = true;
+        });
+        bool held = false;
+        for (int step = 0; step < steps && !returned.at(i) && !held; step++) {
+            held = tid != 0 && writesToStderr(tid);
+            std::this_thread::yield();
+        }
+        allReturned = returned.at(i);
+    }
+    std::string said;
+    std::thread reader([&] -> void {
+        constexpr size_t chunkBytes = 4096;
+        std::array<char, chunkBytes> chunk{};
+        for (ssize_t got = 0; (got = read(readSide, chunk.data(), chunk.size())) > 0;) {
+            said.append(chunk.data(), static_cast<size_t>(got));
+        }
+    });
+    for (auto & publisher : publishers) {
+        publisher.join();
+    }
+    nixgrpc::flushLog();
+    dup2(ourStderr, STDERR_FILENO);
+    close(writeSide);
+    reader.join();
+    close(readSide);
+    close(ourStderr);
+    if (!allReturned) {
+        std::println(
+            "a publish waited behind a stalled stderr write (returned {} {})", returned.at(0).load(), returned.at(1).load());
+        return false;
+    }
+    if (!said.contains("event=publish_failing") || !said.contains("event=publishing")) {
+        std::println("a change of publishing is missing from our stderr");
+        return false;
+    }
+    return true;
 }
 
 constexpr auto past = std::chrono::seconds(61); // Builder's expectTimeout is 60 s
@@ -642,6 +828,14 @@ auto run() -> int
         std::println("FAIL a changed slot count is not sent once with the drain state, or the Hello has the old one");
         return EXIT_FAILURE;
     }
+    if (!aRevokeOnceUncalledEndsABuildNotRunning()) {
+        std::println("FAIL a revoke once uncalled of a build not running does not revoke it at once");
+        return EXIT_FAILURE;
+    }
+    if (!aRevokeOnceUncalledMarksARunningBuild()) {
+        std::println("FAIL a revoke once uncalled of a running build does not only mark it");
+        return EXIT_FAILURE;
+    }
     if (!aRevokeOnceUncalledMarksAKeptBuild()) {
         std::println("FAIL a revoke once uncalled does not mark a kept build to end once uncalled");
         return EXIT_FAILURE;
@@ -710,8 +904,16 @@ auto run() -> int
         std::println("FAIL a draining builder does not give back a claim whose client went quiet");
         return EXIT_FAILURE;
     }
+    if (!tellsFarm()) {
+        std::println("FAIL a builder does not tell the scheduler of its farm");
+        return EXIT_FAILURE;
+    }
     if (!uploadKeepsTheClaim()) {
         std::println("FAIL an upload for a claimed drv does not keep its claim");
+        return EXIT_FAILURE;
+    }
+    if (!aStalledStderrHoldsUpNoPublish()) {
+        std::println("FAIL a stalled stderr holds up a publish");
         return EXIT_FAILURE;
     }
     nixgrpc::Metrics metrics{""};

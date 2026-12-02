@@ -44,13 +44,18 @@ void testParse()
     assert(refused(R"({"machines": [{"systems": {"x": []}, "jobs": 4294967296}]})"));
     assert(refused(R"({"machines": [{"systems": {"x": []}, "jobs": -1}]})"));
     assert(refused(R"({"machines": [{"systems": {"x": []}, "jobs": 1.5}]})"));
+    assert(refused(R"({"machines": [{"systems": {"x": []}, "jobs": "4"}]})"));
+    assert(refused(R"({"machines": [{"systems": ["x"], "jobs": 4}]})"));
     assert(refused(R"({"machines": [{"systems": {"x": "kvm"}, "jobs": 4}]})"));
     assert(refused(R"({"machines": [{"systems": {"x": [1]}, "jobs": 4}]})"));
     assert(refused(R"({"machines": [{"jobs": 4}]})"));
+    assert(refused(R"({"machines": [{"systems": {"x": []}}]})"));
     assert(refused(R"({"machines": {"a": {"systems": {"x": []}, "jobs": 1}}})"));
     assert(refused(R"({"machines": [{"systems": [["kvm"]], "jobs": 1}]})"));
     assert(refused(R"({})"));
+    assert(refused(R"({"workers": []})"));
     assert(refused(R"([])"));
+    assert(refused(R"({"machines": [)"));
     assert(refused(""));
 }
 

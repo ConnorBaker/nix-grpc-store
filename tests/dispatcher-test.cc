@@ -41,7 +41,12 @@
 
 namespace {
 
+using nix::remote::ClientMsgs;
+using nix::remote::SchedCmd;
+using nix::remote::SchedMsg;
+using nix::remote::WorkerMsgs;
 using nixgrpc::Dispatcher;
+using nixgrpc::Metrics;
 
 // The daemon's default --max-linger (Options::defaultMaxLinger).
 constexpr double defaultCapMs = 600e3;
@@ -306,6 +311,135 @@ void aReconnectKeepsItsBuildUntilItsNewSessionEnds()
     farm.disp.tick();
     assert(other.expected == std::vector<std::string>{"a.drv"});
     farm.disp.workerGone(other.conn);
+}
+
+// A worker session's send, which keeps what it is sent.
+auto recordInto(std::vector<SchedCmd> & cmds) -> Dispatcher::WorkerSend
+{
+    return [&cmds](const SchedCmd & cmd) -> bool {
+        cmds.push_back(cmd);
+        return true;
+    };
+}
+
+// A client's send, which keeps what it is sent.
+auto recordMsgsInto(std::vector<SchedMsg> & msgs) -> Dispatcher::ClientSend
+{
+    return [&msgs](const SchedMsg & msg) -> bool {
+        msgs.push_back(msg);
+        return true;
+    };
+}
+
+auto assigned(const std::vector<SchedMsg> & msgs) -> size_t
+{
+    return static_cast<size_t>(std::ranges::count_if(msgs, [](const SchedMsg & msg) -> bool { return msg.has_assigned(); }));
+}
+
+auto expectsIn(const std::vector<SchedCmd> & cmds) -> size_t
+{
+    return static_cast<size_t>(std::ranges::count_if(cmds, [](const SchedCmd & cmd) -> bool { return cmd.has_expect(); }));
+}
+
+// A builder's Hello (Builder::hello), for x86_64-linux.
+auto helloFrom(const char * addr, unsigned maxJobs) -> WorkerMsgs
+{
+    WorkerMsgs msgs;
+    auto * hel = msgs.add_msgs()->mutable_hello();
+    hel->set_addr(addr);
+    hel->add_systems("x86_64-linux");
+    hel->set_max_jobs(maxJobs);
+    return msgs;
+}
+
+auto wantOf(const char * drvPath, std::initializer_list<const char *> inputs = {}) -> ClientMsgs
+{
+    ClientMsgs msgs;
+    auto * want = msgs.add_msgs()->mutable_want();
+    want->set_drv_path(drvPath);
+    for (const auto * input : inputs) {
+        want->add_inputs(input);
+    }
+    return msgs;
+}
+
+// The x86_64-linux builders the scheduler counts as connected (and the
+// balancer routes to, EDS).
+auto connectedBuilders(const Dispatcher & disp) -> size_t
+{
+    auto const members = disp.membership();
+    auto const iter = members->find("x86_64-linux");
+    return iter == members->end() ? 0 : iter->second.size();
+}
+
+auto debugConfig() -> Dispatcher::Config
+{
+    return {.defaultSystem = "x86_64-linux", .present = {}, .lookupThreads = 0, .logLevel = nixgrpc::LogLevel::debug};
+}
+
+// A builder that reconnects says Hello on its new session while the scheduler
+// still holds the old one, which ends only once the scheduler notices: a
+// partition the builder's keepalive caught first, a rebooted host, a balancer
+// pod gone. The old session's end must leave the builder connected, its build
+// and new ones on the new session, whose end takes it away.
+void testOldSessionEndKeepsTheReconnectedWorker()
+{
+    constexpr auto drvA = "/nix/store/00000000000000000000000000000000-a.drv";
+    constexpr auto drvB = "/nix/store/11111111111111111111111111111111-b.drv";
+    Metrics metrics{""};
+    double now = 0;
+    auto cfg = debugConfig();
+    cfg.nowMs = [&now] -> double { return now; };
+    Dispatcher disp(cfg, metrics);
+    std::vector<SchedCmd> toOld;
+    std::vector<SchedCmd> toNew;
+    std::vector<SchedCmd> toOther;
+    std::vector<SchedMsg> toClient;
+    Dispatcher::Worker oldSession{.send = recordInto(toOld), .abort = {}, .id = {}};
+    disp.workerMsgs(oldSession, helloFrom("w1:50051", 3));
+    auto client = disp.connectClient(recordMsgsInto(toClient), [] -> void {});
+    disp.clientMsgs(client, wantOf(drvA));
+    assert(expectsIn(toOld) == 1);
+    // One free slot elsewhere, fewer than w1's: drvA must not land there.
+    Dispatcher::Worker other{.send = recordInto(toOther), .abort = {}, .id = {}};
+    disp.workerMsgs(other, helloFrom("w2:50051", 1));
+
+    // w1 again, on a new session, still expecting drvA.
+    auto reconnect = helloFrom("w1:50051", 3);
+    auto * running = reconnect.mutable_msgs(0)->mutable_hello()->add_running();
+    running->set_drv_path(drvA);
+    running->set_assign_id(toOld.back().expect().assign_id());
+    Dispatcher::Worker newSession{.send = recordInto(toNew), .abort = {}, .id = {}};
+    disp.workerMsgs(newSession, reconnect);
+    assert(connectedBuilders(disp) == 2);
+
+    // Now the scheduler notices that the old session ended.
+    disp.workerGone(oldSession);
+    assert(connectedBuilders(disp) == 2);
+    assert(expectsIn(toOther) == 0);
+    // The client hears again where drvA runs (the Hello's reconciliation),
+    // always the first placement.
+    auto const placed = toOld.back().expect().assign_id();
+    assert(std::ranges::all_of(toClient, [&](const SchedMsg & msg) -> bool {
+        return !msg.has_assigned() || (msg.assigned().worker_addr() == "w1:50051" && msg.assigned().assign_id() == placed);
+    }));
+    // New work reaches w1, over the session it has now.
+    auto const before = assigned(toClient);
+    disp.clientMsgs(client, wantOf(drvB));
+    assert(expectsIn(toNew) == 1);
+    assert(assigned(toClient) == before + 1);
+
+    // The current session's end still takes w1 away. Its builds are held for
+    // its return (Core::holdMs); then one of them goes to w2's slot.
+    disp.workerGone(newSession);
+    assert(connectedBuilders(disp) == 1);
+    assert(expectsIn(toOther) == 0);
+    now = nixgrpc::sched::Core::holdMs;
+    disp.tick();
+    assert(expectsIn(toOther) == 1);
+
+    disp.clientGone(client);
+    disp.workerGone(other);
 }
 
 // A replaced session's Done can arrive while the new session is live: the
@@ -1071,6 +1205,62 @@ void aKeptWaitingBuildsEndIsExported()
     farm.disp.tick();
     assert(farm.series("lingering") == 0);
     farm.disp.workerGone(worker.conn);
+}
+
+// A chain's build kept in the scheduler's own queue (the one slot busy) is
+// forgotten once its lease is over, and the round that forgets it (the stats
+// thread's, here the test's tick) exports that as it happens: `lingering`
+// drops to 0 with nothing else going on.
+void testKeptQueuedExpiryExported()
+{
+    constexpr uint32_t lingerS = 600;
+    constexpr double capMs = 3000;
+    Metrics metrics{""};
+    // The test's clock, and its rounds (tick): the lease is over only once
+    // the test says so.
+    std::atomic<double> nowMs{0};
+    Dispatcher disp(
+        Dispatcher::Config{
+            .defaultSystem = "x86_64-linux",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [&nowMs] -> double { return nowMs; },
+            .maxLingerMs = capMs},
+        metrics);
+    Dispatcher::Worker worker{.send = [](const SchedCmd &) -> bool { return true; }, .abort = {}, .id = {}};
+    WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w0:50051");
+    hel->add_systems("x86_64-linux");
+    hel->add_features("kvm");
+    hel->set_max_jobs(1);
+    disp.workerMsgs(worker, hello);
+    auto const series = [&metrics](const char * kind) -> std::optional<double> {
+        return metrics.schedSystemNow("x86_64-linux", "kvm", kind);
+    };
+    auto const follow = [&disp](const char * drv, uint32_t linger, const char * lease) -> Dispatcher::ClientPtr {
+        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, [] -> void {});
+        ClientMsgs want;
+        auto * wnt = want.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->add_required_features("kvm");
+        wnt->set_linger_s(linger);
+        wnt->set_lease_id(lease);
+        disp.clientMsgs(client, want);
+        return client;
+    };
+    auto const busy = follow("/nix/store/00000000000000000000000000000000-busy.drv", 0, "");
+    auto const chain = follow("/nix/store/11111111111111111111111111111111-chain.drv", lingerS, "chain-1");
+    disp.clientGone(chain);
+    // Exported within a round (a tick), the cap not yet over.
+    disp.tick();
+    assert(series("lingering") == 1.0 && series("queued") == 0.0 && series("running") == 1.0);
+    // The round in which the cap is over exports it, with nothing else going on.
+    nowMs = capMs + 1;
+    disp.tick();
+    assert(series("lingering") == 0.0 && series("queued") == 0.0);
+    disp.clientGone(busy);
+    disp.workerGone(worker);
 }
 
 // A client is told its build is unplaceable and leaves, and the build is
@@ -1937,6 +2127,71 @@ void aLingerIsCappedByMaxLinger()
     disp.workerGone(worker.conn);
 }
 
+// A client that will be back (Want.linger_s) has its build kept once it
+// leaves, for no longer than the scheduler's cap: the stats round revokes
+// it when the cap is over, not the 600 s asked for. A client that asked for
+// nothing has its build revoked once its hold (Core::holdMs) is over.
+void testLingerCappedThenRevoked()
+{
+    constexpr double capMs = 2 * holdMs; // past the hold, so the cap decides
+    constexpr uint32_t asked = 600;
+    Metrics metrics{""};
+    double now = 0;
+    Dispatcher disp(
+        Dispatcher::Config{
+            .defaultSystem = "x86_64-linux",
+            .present = {},
+            .lookupThreads = 0,
+            .nowMs = [&now] -> double { return now; },
+            .maxLingerMs = capMs},
+        metrics);
+    std::atomic<int> revokes{0};
+    Dispatcher::Worker worker{
+        .send = [&revokes](const SchedCmd & cmd) -> bool {
+            if (cmd.has_revoke()) {
+                revokes++;
+                revokes.notify_all();
+            }
+            return true;
+        },
+        .abort = {},
+        .id = {}};
+    WorkerMsgs hello;
+    auto * hel = hello.add_msgs()->mutable_hello();
+    hel->set_addr("w0:50051");
+    hel->add_systems("x86_64-linux");
+    hel->set_max_jobs(2);
+    disp.workerMsgs(worker, hello);
+
+    auto const follow = [&disp](const char * drv, uint32_t lingerS) -> Dispatcher::ClientPtr {
+        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, [] -> void {});
+        ClientMsgs want;
+        auto * wnt = want.add_msgs()->mutable_want();
+        wnt->set_drv_path(drv);
+        wnt->set_linger_s(lingerS);
+        disp.clientMsgs(client, want);
+        return client;
+    };
+    auto const chain = follow("/nix/store/00000000000000000000000000000000-chain.drv", asked);
+    auto const plain = follow("/nix/store/11111111111111111111111111111111-plain.drv", 0);
+    disp.clientGone(plain);
+    now = holdMs - 1;
+    disp.tick();
+    assert(revokes == 0);
+    now = holdMs;
+    disp.tick();
+    assert(revokes == 1);
+    auto const left = now;
+    disp.clientGone(chain);
+    now = left + capMs - 1;
+    disp.tick();
+    assert(revokes == 1);
+    now = left + capMs;
+    disp.tick();
+    assert(revokes == 2);
+    disp.workerGone(worker);
+}
+
 // What the dispatcher logs (on stderr) while `run` runs.
 // Through a pipe: the few lines a tick logs fit in its buffer.
 template<typename F>
@@ -2177,14 +2432,17 @@ try {
     aReleaseWhileItsClientFollowsRevokesAtItsLeaving();
     aKeptAssignedBuildIsCountedAndRevokedOnce();
     aKeptWaitingBuildsEndIsExported();
+    testKeptQueuedExpiryExported();
     aClientBackForAKeptBuildIsToldUnplaceable();
     aClientAfterTheKeptTimeIsToldUnplaceable();
     aReleaseEndsItsLeaseAndIsAnswered();
     aSchedulerThatHandedOverRevokesAKeptBuildOnceUncalled();
     aLingerOutlivesTheHoldUpToMaxLinger();
     aLingerIsCappedByMaxLinger();
+    testLingerCappedThenRevoked();
     aHoldsEndIsLogged();
     aReconnectKeepsItsBuildUntilItsNewSessionEnds();
+    testOldSessionEndKeepsTheReconnectedWorker();
     aReplacedSessionsLateDoneLeavesTheNewPlacement();
     aSystemWithOnlyTunnelledBuildersGetsTheDialledOnes();
     aSystemWithoutBuildersGetsEveryBuilder();

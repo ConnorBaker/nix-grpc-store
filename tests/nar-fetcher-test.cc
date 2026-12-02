@@ -326,6 +326,28 @@ void repeatedCutsResume()
     assert(fix.service.calls() == 3);
 }
 
+// A stream cut off after longer than the retry budget, twice, still resumes:
+// each cut-off attempt that delivered bytes gets the budget anew.
+void lateCutsResume()
+{
+    auto const nar = narOf(std::string(pathA().to_string()));
+    constexpr std::chrono::seconds budget{1};
+    Fixture fix([&](int call, const auto & request, auto & writer) -> grpc::Status {
+        resumeAt(request, writer, "sha256-one");
+        if (call == 2) {
+            sendNar(writer, 0, nar.substr(request.offset()), true, "sha256-one");
+            return grpc::Status::OK;
+        }
+        sendNar(writer, 0, nar.substr(request.offset(), 1), false, "sha256-one");
+        std::this_thread::sleep_for(budget * 3 / 2);
+        return {grpc::StatusCode::UNAVAILABLE, "Stream removed (Socket closed)"};
+    });
+    auto fetcher = fix.fetcher(budgetOf(budget));
+
+    assert(fetch(*fetcher, pathA()) == nar);
+    assert(fix.service.calls() == 3);
+}
+
 // The retry may reach a node with another NAR of the path, or the start came
 // from a server that did not name its NAR: the rest is not joined to it.
 void resumeFromAnotherNarIsRefused()
@@ -611,6 +633,7 @@ try {
     unproductiveAttemptsEnd();
     midPathBreakResumes();
     repeatedCutsResume();
+    lateCutsResume();
     resumeFromAnotherNarIsRefused();
     freshStreamAtAnOffsetIsRefused();
     sameNarFromTheStartIsRefused();

@@ -132,6 +132,7 @@ fn finished_once(tag: &str) {
         "{}",
         query(MACHINE, &["journalctl", "-u", tag])
     );
+    assert_no_journal(tag, "asking the scheduler again");
     let out = succeed(&["cat", &format!("/root/{tag}.out")])
         .trim()
         .to_string();
@@ -270,8 +271,18 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
     start_build("fill");
     let placed = "event=assigned drv=.*-slow-long.drv";
     let before = journal_count(MACHINE, UNIT, placed);
-    let (old, new) = hand_over_to(other());
-    assert_ne!(exe(&new), exe(&old));
+    let draining = journal_count(MACHINE, UNIT, "event=draining");
+    let target = other();
+    let (old, new) = hand_over_to(target);
+    let new_exe = exe(&new);
+    assert_ne!(new_exe, exe(&old));
+    if target == "specialisation/next" {
+        assert!(new_exe.contains("nix-grpc-daemon-next"), "{new_exe}");
+    }
+    assert_journal(UNIT, &format!("event=handed_over pid={new}$"));
+    // The old generation drains, as builds arrived when this node refused
+    // them.
+    wait_journal_above(UNIT, "event=draining", draining, &[UNIT]);
 
     // The new main process got systemd's notify socket from the old one:
     // its pings reach the unit's watchdog, which would end the unit without
@@ -504,6 +515,38 @@ fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
     });
     within(STEP_SECS, "the old generation exited", || !alive(&old));
     quick_build("after-orphan");
+}
+
+// The client of a build that runs across a takeover goes for good. Once its
+// linger on the old generation is over, its call there gone, the build is
+// revoked, and the old generation, with nothing left to drain, exits.
+#[test]
+fn a_build_nobody_follows_after_a_takeover_is_revoked_once_its_linger_is_over() {
+    quick_build("warm-orphan-linger");
+    assert_eq!(unit_state(UNIT), "active");
+    let expired = journal_count(
+        MACHINE,
+        UNIT,
+        "event=linger_expired drv=.*-slow-orphan-linger.drv state=assigned",
+    );
+    start_build_with("orphan-linger", &["--option", "grpc-linger", "70"]);
+    let (old, _) = hand_over_to(other());
+    succeed(&["systemctl", "kill", "--signal=KILL", "orphan-linger"]);
+    wait_journal_above(
+        UNIT,
+        "event=linger_expired drv=.*-slow-orphan-linger.drv state=assigned",
+        expired,
+        &[UNIT],
+    );
+    // Its call is gone, so the build ends within a poll of the revoke
+    // (0.011 to 0.203 s after the linger's end in earlier runs), and the
+    // old generation with it (0.02 to 4.3 s later in earlier runs).
+    within(60, "the orphan's build revoked once uncalled", || {
+        journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-orphan-linger.drv") > 0
+    });
+    within(STEP_SECS, "the old generation exited", || !alive(&old));
+    quick_build("after-orphan-linger");
+    assert_eq!(unit_state(UNIT), "active");
 }
 
 // The client of a build that runs across a takeover is sent to the new
@@ -756,6 +799,165 @@ fn a_crash_of_the_new_generation_is_recovered_from() {
     );
     println!("crash-long started {} times", starts("crash-long"));
     quick_build("after-crash");
+}
+
+// tests/handover.nix's NGS_GC_EXPR: the farm's store loses an input between
+// the client's plan, which counted it present, and the build that needs it.
+
+// `input` of NGS_GC_EXPR for `tag`, built by the node itself: no farm
+// session holds it. Returns its path.
+fn input_built_here(tag: &str) -> String {
+    let expr = env("NGS_GC_EXPR");
+    succeed(&[
+        "nix", "build", "--no-link", "--print-out-paths", "-f", &expr, "--argstr", "tag", tag, "input",
+    ])
+    .trim()
+    .to_string()
+}
+
+// The client builds `consumer` in unit `tag`. Returns once the slow build it
+// waits for runs: the client has planned, with the input present.
+fn start_consumer(tag: &str) {
+    let expr = env("NGS_GC_EXPR");
+    let store = format!("{}&reschedule-retries=2", store());
+    let out = format!(r#""$@" > /root/{tag}.out"#);
+    succeed(&[
+        "systemd-run", "--unit", tag, "--setenv=PATH=/run/current-system/sw/bin", "sh", "-c", &out, "sh",
+        "nix", "build", "-L", "--no-link", "--print-out-paths", "--store", &store, "--eval-store", "local",
+        "-f", &expr, "--argstr", "tag", tag, "consumer",
+    ]);
+    within(STEP_SECS, "the slow build started", || starts(tag) > 0);
+}
+
+// The processes whose temp roots name `path` and that serve a connection of
+// nix-grpc-daemon's (a nix-daemon worker whose unix socket's peer is in
+// nix-grpc-daemon's unit), not a `nix` client's. `ss -xpn` fields: netid,
+// state, queues, local path and inode, peer path and inode, process.
+fn daemon_holders(path: &str) -> Vec<String> {
+    let served = query(
+        MACHINE,
+        &[
+            "bash",
+            "-c",
+            r#"set -o pipefail
+ss -xpn | awk -v ours=" $1 " '
+  match($0, /pid=[0-9]+/) { pid = substr($0, RSTART + 4, RLENGTH - 4); line[NR] = pid; local[NR] = $6
+    if (index(ours, " " pid " ")) theirs[$8] = 1 }
+  END { for (i = 1; i <= NR; i++) if ((i in line) && (local[i] in theirs)) print line[i] }'"#,
+            "sh",
+            &unit_pids().join(" "),
+        ],
+    );
+    let served: Vec<&str> = served.split_whitespace().collect();
+    holders(path).into_iter().filter(|p| served.contains(&p.as_str())).collect()
+}
+
+fn log_of(tag: &str) -> String {
+    query(MACHINE, &["journalctl", "-u", tag])
+}
+
+// The farm holds an input it told the client is present, for the client's
+// session, from the plan on: as a local nix-daemon's goals root an output
+// before they check it.
+#[test]
+fn an_input_the_plan_counted_present_stays_held() {
+    let tag = "gc-held";
+    let input = input_built_here(tag);
+    assert!(holders(&input).is_empty(), "{:?} hold {input} before the plan", holders(&input));
+    start_consumer(tag);
+    assert!(!daemon_holders(&input).is_empty(), "the plan left {input} unheld");
+    let deleted = run(&["nix-store", "--delete", &input]);
+    assert_ne!(deleted.code, 0, "{input} deleted although held");
+    assert!(deleted.combined().contains("still alive"), "{}", deleted.combined());
+    let gate = format!("{tag}-gate");
+    within(STEP_SECS, "the slow build released", || try_release(&gate));
+    within(STEP_SECS, &format!("{tag} ended"), || ended(tag));
+    let log = log_of(tag);
+    assert_eq!(unit_result(MACHINE, tag), "success", "{log}");
+    assert!(!log.contains("farm lacks"), "{log}");
+    assert!(!log.contains(&format!("GC-INPUT-BUILT-{tag}")), "built again: {log}");
+}
+
+// What the garbage collector takes between the worker's query and its hold
+// is not answered present. A client copies PATHS paths the worker has, from a
+// store of its own. The worker holds them for its session one temp root at a
+// time, in store path order. Once it holds the first, the test stops its
+// nix-daemon connection and the collector deletes the last 2000; then the
+// connection goes on. (A connection stopped inside the collector's lock is
+// let go and stopped again.) A path answered present but held only after it
+// was gone is neither copied nor there afterwards. A path answered absent is
+// copied, and is there.
+#[test]
+fn a_path_collected_before_it_is_held_is_not_answered_present() {
+    const PATHS: usize = 40000;
+    let script = r#"set -eu
+# In memory: the node's disk has too few inodes for these.
+n=$1; dir=/dev/shm/gc-race; mkdir -p $dir/files
+nonce=$(cat /proc/sys/kernel/random/uuid)
+i=0; while [ $i -lt $n ]; do echo "gc-race $nonce $i" > $dir/files/$i; i=$((i + 1)); done
+find $dir/files -type f | xargs nix-store --add | sort > $dir/paths
+nix copy --no-check-sigs --to "local?root=$dir/src" --stdin < $dir/paths
+roots=/nix/var/nix/temproots
+before=" $(ls $roots | tr '\n' ' ') "
+nix copy --no-check-sigs --from "local?root=$dir/src" --to "$2" --stdin < $dir/paths > $dir/copy.out 2>&1 &
+copy=$!
+# The worker's session opens its nix-daemon connection to hold the
+# first path; that connection's temp roots file is the one new here.
+# It stops at once, mid-hold, so the collector surely comes first for
+# the paths it holds last.
+polls=0; worker=
+while [ -z "$worker" ]; do
+  for f in $roots/*; do
+    [ -e "$f" ] || continue
+    case $before in *" ${f##*/} "*) ;; *) worker=${f##*/} ;; esac
+  done
+  polls=$((polls + 1))
+  kill -0 $copy 2>/dev/null || { echo "the copy ended before any hold"; cat $dir/copy.out; exit 1; }
+done
+sort -r $dir/paths | head -n 2000 > $dir/last
+# Stopped while it holds the garbage collector's lock (nix takes it
+# shared around adding temp roots), the connection keeps the collector
+# waiting: then it goes on for a moment and is stopped again.
+tries=0; waits=0; clear=0; : > $dir/delete.out
+while :; do
+  tries=$((tries + 1))
+  kill -STOP $worker
+  nix-store --delete $(cat $dir/last) >> $dir/delete.out 2>&1 &
+  gc=$!
+  w=0
+  while kill -0 $gc 2>/dev/null && [ $w -lt 50 ]; do sleep 0.1; w=$((w + 1)); done
+  waits=$((waits + w))
+  kill -0 $gc 2>/dev/null || { clear=1; break; }
+  kill $gc 2>/dev/null || true; wait $gc || true
+  kill -CONT $worker
+  [ $tries -lt 10 ] || break
+done
+held=$(tr '\0' '\n' < $roots/$worker | grep -c -F -f $dir/paths || true)
+kill -CONT $worker
+wait $gc || true
+copied=0; wait $copy || copied=$?
+lost=$(xargs nix-store --check-validity --print-invalid < $dir/paths | wc -l)
+echo "polls=$polls tries=$tries clear=$clear held=$held waits=$waits copy=$copied lost=$lost deleted=$(awk '/store paths deleted/ { n += $1 } END { print n + 0 }' $dir/delete.out)"
+"#;
+    let store = store();
+    let out = succeed(&["bash", "-c", script, "sh", &PATHS.to_string(), &store]);
+    println!("[e2e] gc race: {}", out.trim());
+    let field = |name: &str| -> usize {
+        out.split_whitespace()
+            .find_map(|f| f.strip_prefix(&format!("{name}=")))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {out}"))
+    };
+    assert_eq!(field("copy"), 0, "{out}");
+    // Stopped inside the garbage collector's lock every time: the
+    // collector never ran beside the stopped hold.
+    assert_eq!(field("clear"), 1, "the connection held the collector's lock each time it stopped, so this proves nothing: {out}");
+    // The hold adds one temp root at a time, in path order, so a stop
+    // after its first leaves the last 2000 to the collector. A hold
+    // that added them all at once (addTempRoots) would leave none, and
+    // this test would prove nothing: it fails here instead.
+    assert!(field("deleted") > 0, "the collector took nothing, so this proves nothing: {out}");
+    assert_eq!(field("lost"), 0, "answered present, then gone: {out}");
 }
 
 // Reloads while older generations still build, with a rollback among them:

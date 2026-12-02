@@ -26,6 +26,38 @@ let
       args = [ "-c" "mkfifo release; echo SLOW-STARTED-''${tag} >&2; ''${if hold then "read x < release" else ":"}; echo ''${tag} > $out" ];
     }
   '';
+  # For tests/e2e/handover.rs's inputs the garbage collector takes between a
+  # client's plan and the build that needs them: `input`, fixed-output like a
+  # fetched crate, which the test builds on the node before the client plans;
+  # and `consumer`, of it and of a slow build, so the consumer starts only
+  # once the test releases that build.
+  gcExpr = pkgs.writeText "gc.nix" ''
+    { tag }:
+    let
+      PATH = builtins.storePath "${pkgs.coreutils}" + "/bin";
+      input = derivation {
+        name = "gc-input-''${tag}";
+        system = builtins.currentSystem;
+        builder = "/bin/sh";
+        inherit PATH;
+        args = [ "-c" "echo GC-INPUT-BUILT-''${tag} >&2; printf %s ''${tag} > $out" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" tag;
+      };
+      gate = import ${slowExpr} { tag = "''${tag}-gate"; };
+    in
+    {
+      inherit input;
+      consumer = derivation {
+        name = "gc-consumer-''${tag}";
+        system = builtins.currentSystem;
+        builder = "/bin/sh";
+        inherit PATH;
+        args = [ "-c" "cat ''${input} ''${gate} > $out" ];
+      };
+    }
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = if oldDaemon == null then "nix-grpc-handover" else "nix-grpc-handover-chain";
@@ -111,7 +143,7 @@ pkgs.testers.runNixOSTest {
 
       run_e2e(
           {"machine": machine},
-          {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
+          {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_GC_EXPR": "${gcExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
           ${if oldDaemon == null then ''"handover::", "--skip", "handover::chain::",'' else ''"handover::chain::",''}
           "--test-threads=1",
       )
