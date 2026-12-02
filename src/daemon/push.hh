@@ -27,10 +27,10 @@
 #include <vector>
 
 #include <curl/curl.h>
-#include <sys/ioctl.h>
-#include <poll.h>
-#include <unistd.h>
 #include <nlohmann/json.hpp>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <nix/util/error.hh>
 #include <nix/util/sync.hh>
@@ -52,6 +52,11 @@ struct CancelledWait : nix::Error
 {
     using nix::Error::Error;
 };
+
+inline auto never() -> bool
+{
+    return false;
+}
 
 
 // One long-lived `niks3 push --stdin`. A request line names paths and blocks
@@ -96,7 +101,7 @@ public:
     using Signatures = std::map<std::string, std::set<std::string>>;
 
     // Returns after niks3 committed all of `paths`.
-    auto pushWait(const std::vector<std::string> & paths, const Cancelled & cancelled) -> Signatures
+    auto pushWait(const std::vector<std::string> & paths, const Cancelled & cancelled = never) -> Signatures
     {
         auto const pending = std::make_shared<Pending>(paths.size());
         uint64_t reqId = 0;
@@ -162,8 +167,7 @@ private:
             if (log.empty()) {
                 return;
             }
-            // Every path was acked or failed: the wait returns at once.
-            auto const res = wait([] -> bool { return false; });
+            auto const res = wait(never);
             if (res.status == "ok") {
                 logLine(LogLevel::info, {{"event", "build_log_pushed"}, {"drv", log}});
             } else {

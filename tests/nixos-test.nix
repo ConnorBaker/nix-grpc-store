@@ -9,7 +9,7 @@
   module,
   mockOidc,
   e2eTests,
-  # "main", "upload", "floating" or "bench"
+  # "main", "upload" or "bench"
   phase ? "main",
 }:
 
@@ -95,12 +95,18 @@ pkgs.testers.runNixOSTest {
       # Bulk-upload subtest needs the daemon to be a trusted user so
       # nix copy --to can add unsigned paths.
       services.nix-grpc-daemon.trustClients = true;
+      # A second group with members, for the build-users subtest.
+      users.groups.fewbld.members = [ "nixbld1" "nixbld2" ];
+      # Its only sd_notify after READY=1 is then STOPPING=1, where lifecycle tests hold it.
+      systemd.services.nix-grpc-daemon.serviceConfig.WatchdogSec = lib.mkForce 0;
 
 
       environment.systemPackages = [
         pkgs.perf
         pkgs.curl
         pkgs.openssl
+        pkgs.grpcurl
+        pkgs.strace
       ];
       # Allow perf to resolve kernel symbols and record system-wide as root.
       boot.kernel.sysctl."kernel.kptr_restrict" = 0;
@@ -262,6 +268,7 @@ pkgs.testers.runNixOSTest {
             --proxy-socket /nix/var/nix/daemon-socket/socket \
             --tls-cert ${certDir}/server.pem --tls-key ${certDir}/server.key \
             --client-ca ${certDir}/ca.pem \
+            --max-jobs 2 \
             --allow localhost=trusted
         '';
       };
@@ -323,6 +330,7 @@ pkgs.testers.runNixOSTest {
             --proxy-socket /nix/var/nix/daemon-socket/socket \
             --tls-cert ${certDir}/server.pem --tls-key ${certDir}/server.key \
             --client-spiffe-bundles ${certDir}/spiffe-bundles.json \
+            --role scheduler \
             --allow 'spiffe://nt.example/farm/client/*=trusted' \
             --allow spiffe://other.example/mirror=read-only \
             --allow localhost=trusted
@@ -330,7 +338,7 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     ${import ./lib/e2e.nix { inherit e2eTests; }}
     ${import ./lib/waits.nix}
     wait_unit(machine, "nix-daemon.socket")
@@ -340,14 +348,49 @@ pkgs.testers.runNixOSTest {
         "NGS_CERT_DIR": "${certDir}",
         "NGS_OIDC_AUDIENCE": "${oidcAudience}",
         "NGS_SIGNING_KEY": "${signingSecretKey}",
+        "NGS_PROTO": "${../proto}",
     }
   '' + pkgs.lib.optionalString (phase == "main") ''
+    # The builder bounds its slots when it starts, once its flags are read
+    # (the Coordinator, as at a SIGHUP): each runs as a unit of its own,
+    # with a scheduler that never answers, until it has said so, and is
+    # then stopped. A builder without --scheduler is refused before that.
+    with subtest("no more slots than nix-daemon has build users"):
+        exe = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package}"
+        flags = "--role builder --max-jobs 100 --scheduler http://127.0.0.1:1 --listen 127.0.0.1:0"
+        # nixbld is root's default, and the unit's user is not root.
+        user = "-p User=${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User}"
+        builders = iter(range(1 << 62))
+
+        # Started: it logs its bound (if any) before it says it serves.
+        def started(props):
+            unit = f"build-users-{next(builders)}"
+            machine.succeed(f"systemd-run --unit {unit} {props} -- {exe} {flags}")
+            wait_journal(machine, unit, "event=startup", clients=[(machine, unit)])
+            return unit
+
+        def bounded(props, users):
+            unit = started(props)
+            machine.succeed(f"journalctl -a -o cat -u {unit} | grep -E 'event=max_jobs_build_users max_jobs=100 build_users={users}( |$)'")
+            machine.succeed(f"systemctl stop {unit}")
+
+        bounded("", "${toString nodes.machine.nix.nrBuildUsers}")
+        bounded(user, "${toString nodes.machine.nix.nrBuildUsers}")
+        # The group the system nix.conf names, by its members.
+        bounded(f"{user} -E NIX_CONF_DIR=${pkgs.writeTextDir "nix.conf" "build-users-group = fewbld\n"}", "2")
+        # No group: nothing to go by. It serves, and has not bounded its slots.
+        unit = started(f"{user} -E 'NIX_CONFIG=build-users-group ='")
+        machine.fail(f"journalctl -a -o cat -u {unit} | grep max_jobs_build_users")
+        machine.succeed(f"systemctl stop {unit}")
+        # A group nobody has counts no users.
+        daemon = f"{exe} --role builder --max-jobs 100 2>&1 || true"
+        machine.succeed(f"(NIX_CONFIG='build-users-group = nobody-has-this' runuser -u ${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} -- {daemon}) | grep 'nobody to take work from'")
+
     with subtest("a port nothing listens on is not listening"):
-        # lifecycle::a_port_nothing_listens_on_is_not_open for the listening
-        # of tests/lib/waits.nix: the probe runs in a network namespace of
-        # its own whose ephemeral range is the one port it probes, so a probe
-        # that connects is given that port as its source. The socket unit
-        # listens on 50051.
+        # The listening of tests/lib/waits.nix: the probe runs in a network
+        # namespace of its own whose ephemeral range is the one port it
+        # probes, so a probe that connects is given that port as its source.
+        # The socket unit listens on 50051.
         machine.succeed(listening(50051))
         port = 50057
         # In the if, an ss that failed would read as closed; the ss before
@@ -378,13 +421,13 @@ pkgs.testers.runNixOSTest {
         )
         machine.fail("test -e /nix/var/log/nix/drvs/zy/old-retention.drv.bz2")
         machine.succeed("test -e /nix/var/log/nix/drvs/zx/fresh-retention.drv.bz2")
+
+    with subtest("floating content-addressed builds without a cache"):
+        run_e2e({"machine": machine}, env, "floating::", "--test-threads=1")
   '' + pkgs.lib.optionalString (phase == "bench") ''
     run_e2e({"machine": machine}, env, "bench::", "--test-threads=1")
   '' + pkgs.lib.optionalString (phase == "upload") ''
     with subtest("concurrent uploads of one input"):
         run_e2e({"machine": machine}, env, "upload::", "--test-threads=1")
-  '' + pkgs.lib.optionalString (phase == "floating") ''
-    with subtest("floating content-addressed builds without a cache"):
-        run_e2e({"machine": machine}, env, "floating::", "--test-threads=1")
   '';
 }

@@ -1,20 +1,15 @@
 # Python for a NixOS testScript: waits without a deadline. The driver's own
 # waits (wait_for_unit, wait_until_succeeds, wait_for_open_port, retry) and
 # its execute all take one, 15 minutes unless given another. An event that
-# never comes hangs the wait here; that hang is the failure to diagnose. A
+# never comes hangs the wait here, until the test's globalTimeout ends it. A
 # client the wait names that ends first fails it, with its journal.
 #
-# The whole test keeps one bound, its globalTimeout, so that a hang ends and
-# frees the machine it holds. The driver's own timer counts wall time, which
-# a build the farm's CPU arbiter freezes spends without running. Here a
-# clock ticks every 0.05 s, and a tick that comes more than 0.1 s after the
-# last counts 0.1 s: each freeze (or other stop) adds at most 0.1 s to the
-# count, whatever the arbiter's policy. Time the test is not stopped but
-# starved of CPU on a loaded host counts in full; the bounds' margin is for
-# that. At the bound the test fails with where its script is. Each test
-# sets its globalTimeout to three times its longest passing run on the farm
-# (wall time, so no less than its running time), rounded up to 300 s, at
-# least 600 s, and never below the value upstream gives it.
+# The driver's own timer counts wall time, which a test spends without
+# running while its builder is stopped (frozen). Here a clock ticks every
+# 0.05 s, and a tick that comes more than 0.1 s after the last counts 0.1 s:
+# each stop adds at most 0.1 s to the count. Time the test is not stopped
+# but starved of CPU counts in full. At the bound the test fails with where
+# its script is.
 ''
   import shlex
   import signal
@@ -27,17 +22,25 @@
   class RunningBound(threading.Timer):
       # Stands in for the driver's race_timer, so the driver cancels it as it
       # would its own once the test script is over (join_all, cleanup).
-      def __init__(self, bound, tick=0.05, most=0.1):
+      # tick: how often the clock looks, so how late past the bound the test
+      # ends (0.05 s) and how often it wakes the driver (20 times a second).
+      # most: what one gap between looks may add; twice the tick, so a look
+      # that is merely late still counts in full while a stop of any length
+      # counts 0.1 s.
+      tick = 0.05
+      most = 2 * tick
+
+      def __init__(self, bound):
           super().__init__(bound, lambda: None)
-          self.tick, self.most = tick, most
+          self.ran = 0.0  # the running time counted so far
 
       def run(self):
-          ran, last = 0.0, time.monotonic()
-          while ran < self.interval:
+          last = time.monotonic()
+          while self.ran < self.interval:
               if self.finished.wait(self.tick):
                   return
               now = time.monotonic()
-              ran, last = ran + min(now - last, self.most), now
+              self.ran, last = self.ran + min(now - last, self.most), now
           # The finally ends the test however the report goes;
           # log_test_error keeps the report itself free of log.error's
           # sys.exit.
@@ -100,17 +103,16 @@
       return out[0]
 
   def listening(*ports):
-      # A shell test that something listens on each of ports, as listening
-      # in tests/e2e/harness.rs. Not a connect (nc -z): a connect to a port
-      # in the ephemeral range (32768-60999 by default) that nothing listens
-      # on can be given that same port as its source and meet itself, a TCP
-      # simultaneous open, which finds the port open. Nor does it start a
-      # socket-activated service. If ss fails, so does the test, as when
-      # nothing listens.
+      # A shell test that something listens on each of ports. Not a connect
+      # (nc -z): a connect to a port in the ephemeral range (32768-60999 by
+      # default) that nothing listens on can be given that same port as its
+      # source and meet itself, a TCP simultaneous open, which finds the port
+      # open. Nor does it start a socket-activated service. If ss fails, so
+      # does the test, as when nothing listens.
       return " && ".join(f"out=$(ss -Hltn 'sport = :{p}') && [ -n \"$out\" ]" for p in ports)
 
-  def wait_listening(m, *ports, clients=()):
-      wait_succeeds(m, listening(*ports), clients)
+  def wait_listening(m, *ports):
+      wait_succeeds(m, listening(*ports))
 
   def wait_unit(m, unit):
       # wait_for_unit's: failed, or inactive with no job to start it, ends it.

@@ -67,6 +67,15 @@ struct SpoolFile
     }
 };
 
+// The stream cannot go on with the path cut off: the server does not say it
+// resumes (one from before offsets would send the start a second time), or
+// it has another NAR of the path.
+class NarNotResumed : public nix::Error
+{
+public:
+    using nix::Error::Error;
+};
+
 // One path's range of the session file. The reader thread appends while
 // fetchInto() streams it out, so a large NAR never has to fit in memory.
 class NarSpool
@@ -86,14 +95,15 @@ public:
     {
     }
 
-    // A resumed path must go on with the NAR it started with, and a start
-    // from a server that did not name its NAR cannot be resumed.
-    void identify(const std::string & hash)
+    // Whether `hash` names the NAR this path started with. A start from a
+    // server that did not name its NAR cannot be resumed.
+    [[nodiscard]] auto identify(const std::string & hash) -> bool
     {
-        if (written != 0 && (narHash.empty() || hash != narHash)) {
-            throw nix::Error("gRPC FetchNars resumed with NAR %s instead of %s", hash, narHash);
+        if (written != 0) {
+            return !narHash.empty() && hash == narHash;
         }
         narHash = hash;
+        return true;
     }
 
     void append(std::string_view data)
@@ -208,7 +218,7 @@ public:
 
 // Decode one FetchNars stream (server-controlled path_index/data/eof) into
 // the per-path spools, the first resumed at `offset`. Throws on malformed
-// input; the caller fails all targets.
+// input; the caller fails all targets, for NarNotResumed the first alone.
 template<class Reader>
 inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<NarSpool>> & targets, uint64_t offset = 0)
 {
@@ -217,21 +227,21 @@ inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<Na
     nix::remote::NarFrame frame;
     bool first = true;
     while (reader.Read(&frame)) {
-        // A server that starts over would add the NAR's start a second time.
-        if (std::exchange(first, false)) {
-            if (frame.offset() != offset) {
-                throw nix::Error("gRPC FetchNars resumed at byte %d instead of %d", frame.offset(), offset);
-            }
-            if (offset != 0) {
-                targets.front()->identify(frame.nar_hash());
-            }
+        // A fresh stream starts at the NAR's first byte, or the client would
+        // put the rest behind bytes it never had.
+        if (first && offset == 0 && frame.offset() != 0) {
+            throw nix::Error("gRPC FetchNars started at byte %d instead of 0", frame.offset());
+        }
+        if (std::exchange(first, false) && offset != 0
+            && (frame.offset() != offset || !targets.front()->identify(frame.nar_hash()))) {
+            throw NarNotResumed("gRPC FetchNars did not resume at byte %d of the same NAR", offset);
         }
         if (frame.path_index() >= targets.size()) {
             throw nix::Error("gRPC FetchNars sent path index %d for %d requested paths", frame.path_index(), targets.size());
         }
         const auto & target = targets.at(frame.path_index());
-        if (!frame.nar_hash().empty()) {
-            target->identify(frame.nar_hash());
+        if (!frame.nar_hash().empty() && !target->identify(frame.nar_hash())) {
+            throw nix::Error("gRPC FetchNars sent another NAR hash for a path it had begun");
         }
         ZSTD_inBuffer zin{.src = frame.data().data(), .size = frame.data().size(), .pos = 0};
         while (true) {
@@ -385,7 +395,8 @@ private:
             if (!reader) {
                 throw nix::Error("failed to open gRPC FetchNars stream to '%s'", fetcher.authority);
             }
-            demuxNarFrames(*reader, pending | std::views::transform(&Pending::spool) | std::ranges::to<std::vector>(), request.offset());
+            demuxNarFrames(
+                *reader, pending | std::views::transform(&Pending::spool) | std::ranges::to<std::vector>(), request.offset());
             return reader->Finish();
         }
 
@@ -415,21 +426,25 @@ private:
 
         void attempts(const std::stop_token & stop)
         {
-            // As GrpcStore::retryingWithProgress: the budget counts from the
-            // first failure, and anew after an attempt that delivered bytes:
-            // the server was reachable.
+            // From the first failure, and anew after an attempt that
+            // delivered: the server was reachable.
             std::optional<Backoff> backoff;
-            auto const received = [&] -> uint64_t {
-                return std::ranges::fold_left(
-                    pending | std::views::transform([](const Pending & item) -> uint64_t { return item.spool->received(); }),
-                    uint64_t{0}, std::plus{});
-            };
             try {
                 for (;;) {
-                    auto const before = received();
-                    auto const status = fetchOnce(stop);
-                    if (!backoff || received() > before) {
-                        backoff.emplace(fetcher.retry.budget());
+                    auto const had = pending.front().spool->received();
+                    grpc::Status status;
+                    try {
+                        status = fetchOnce(stop);
+                    } catch (NarNotResumed &) {
+                        // As before offsets: the path cut off fails, the
+                        // ones not started yet go on a fresh stream.
+                        releaseCall();
+                        failAll(std::span(pending).first(1), std::current_exception());
+                        pending.erase(pending.begin());
+                        if (pending.empty()) {
+                            return;
+                        }
+                        continue;
                     }
                     releaseCall();
                     if (!status.ok()) {
@@ -441,10 +456,18 @@ private:
                     // A stream sends its paths in order: past the whole ones,
                     // only the first can be cut off mid-NAR. A fresh stream
                     // resumes it where it ended, then sends the rest.
-                    std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->delivered(); });
-                    auto const later = std::ranges::subrange(pending.begin() + (pending.empty() ? 0 : 1), pending.end());
+                    bool const whole =
+                        std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->delivered(); }) != 0;
+                    if (pending.empty()) {
+                        return;
+                    }
+                    bool const delivered = whole || pending.front().spool->received() > had;
+                    auto const later = std::ranges::subrange(pending.begin() + 1, pending.end());
                     auto const cutOff = std::ranges::stable_partition(later, &NarSpool::untouched, &Pending::spool);
-                    if (pending.empty() || stop.stop_requested() || !fetcher.retry.shouldRetry(status, *backoff)) {
+                    if (!backoff || delivered) {
+                        backoff.emplace(fetcher.retry.budget());
+                    }
+                    if (stop.stop_requested() || !fetcher.retry.shouldRetry(status, *backoff)) {
                         failAll(pending, cause);
                         return;
                     }

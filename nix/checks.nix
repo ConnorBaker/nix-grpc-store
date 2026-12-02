@@ -19,16 +19,6 @@ let
     nixPkgs = nixPackages;
     clientModule = nixosModule;
   };
-  # One check per part of tests/farm.nix, so each fits in one build client.
-  farm =
-    part:
-    import ../tests/farm.nix {
-      e2eTests = pkgs.callPackage ../tests/e2e { };
-      inherit pkgs niks3 part;
-      mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;
-      nixPkgs = nixPackages;
-      module = nixosModule;
-    };
   # Drop once NixOS/nixpkgs#563394 reaches nixos-unstable.
   clangTools = pkgs.llvmPackages_22.clang-tools.overrideAttrs (old: {
     buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.bash ];
@@ -63,6 +53,32 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     HOME=$TMPDIR ${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command \
       store info --store 'grpc://127.0.0.1:1?insecure=1' 2>log || true
     grep -q "gRPC StoreInfo" log
+
+    # grpc-linger: an --option read before the plugin is loaded reaches the
+    # setting and the environment a build hook inherits, the default comes
+    # from that environment, and NIX_CONFIG sets it too.
+    nix="${packages.nix-with-plugin}/bin/nix --extra-experimental-features nix-command"
+    sent=$(HOME=$TMPDIR $nix --option grpc-linger 7 eval --impure --raw --store dummy:// \
+      --expr 'builtins.getEnv "NIX_GRPC_LINGER"')
+    taken=$(HOME=$TMPDIR NIX_GRPC_LINGER=9 $nix config show grpc-linger)
+    conf=$(HOME=$TMPDIR NIX_CONFIG='grpc-linger = 5' $nix config show grpc-linger)
+    echo "grpc-linger: sent $sent, taken $taken, conf $conf"
+    test "$sent $taken $conf" = "7 9 5"
+
+    # grpc-lease travels the same way. release-lease needs it, and a
+    # scheduler that does not answer fails the release within connect-timeout
+    # plus 10 s, naming only the id's first 8 characters.
+    sent=$(HOME=$TMPDIR $nix --option grpc-lease chain-7 eval --impure --raw --store dummy:// \
+      --expr 'builtins.getEnv "NIX_GRPC_LEASE"')
+    taken=$(HOME=$TMPDIR NIX_GRPC_LEASE=chain-9 $nix config show grpc-lease)
+    echo "grpc-lease: sent $sent, taken $taken"
+    test "$sent $taken" = "chain-7 chain-9"
+    HOME=$TMPDIR $nix store info --store 'grpc://127.0.0.1:1?insecure=1&release-lease=true' 2>none.log && exit 1
+    grep -q "no lease to end" none.log
+    HOME=$TMPDIR NIX_CONFIG='grpc-lease = abcdefgh-secret' $nix store info \
+      --store 'grpc://127.0.0.1:1?insecure=1&release-lease=true&connect-timeout=1' 2>silent.log && exit 1
+    grep -q "did not answer the release of lease 'abcdefgh'" silent.log
+    if grep -q secret silent.log; then exit 1; fi
     touch $out
   '';
   nix-tools-with-plugin = pkgs.runCommand "nix-tools-with-plugin-check" { } ''
@@ -100,8 +116,8 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     quint typecheck scheduler.qnt
     quint typecheck push.qnt
     quint run scheduler.qnt --main schedFixed --invariant=safety --max-steps=30 --max-samples=30000
-    ! quint run scheduler.qnt --main schedNoPush --invariant=safety --max-steps=30 --max-samples=30000
-    ! quint run scheduler.qnt --main schedTerminal --invariant=safety --max-steps=30 --max-samples=30000
+    if quint run scheduler.qnt --main schedNoPush --invariant=safety --max-steps=30 --max-samples=30000 --seed=1; then echo "schedNoPush must break safety" >&2; exit 1; fi
+    if quint run scheduler.qnt --main schedTerminal --invariant=safety --max-steps=30 --max-samples=30000 --seed=1; then echo "schedTerminal must break safety" >&2; exit 1; fi
     # The scripted traces state what each of these variants breaks.
     quint test scheduler.qnt --main schedFixed --max-samples=100
     quint test scheduler.qnt --main schedNoRevoke --match dupBuildTest --max-samples=100
@@ -120,9 +136,13 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
   # tests/lazy-plugin-test.cc on the installed dispatcher, opened through a
-  # symlink (as from a profile) that is switched to an output with a broken
+  # symlink (as from a profile) that is switched to an install with a broken
   # client after the plugin is loaded: the client must come from the output
-  # the plugin was mapped from.
+  # the plugin was mapped from. That client's entry calls a function nothing
+  # defines and is linked lazily, so only RTLD_NOW makes it the store's error,
+  # whose reason must name the client's file (as glibc and musl word it). Then:
+  # under another Nix version there is no store type; a plugin whose file is
+  # gone, or for which dladdr() fails (a preload shim), says so at open.
   lazy-plugin =
     pkgs.runCommandCC "nix-grpc-store-lazy-plugin"
       {
@@ -132,12 +152,28 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
       ''
         $CXX -std=c++23 -UNDEBUG -o lazy-plugin-test ${../tests/lazy-plugin-test.cc} \
           $(pkg-config --cflags --libs nix-store) -ldl
-        other=other/lib/nix/nix-grpc-store-versions/$(basename ${packages.default}/lib/nix/nix-grpc-store-versions/*)
-        mkdir -p $other
-        echo broken > $other/nix-grpc-store-impl.so
+        versions=lib/nix/nix-grpc-store-versions/$(basename ${packages.default}/lib/nix/nix-grpc-store-versions/*)
+        mkdir -p other/lib/nix/plugins other/$versions
+        cp ${packages.default}/lib/nix/plugins/nix-grpc-store-loader.so other/lib/nix/plugins/
+        cp ${packages.default}/$versions/nix-grpc-store.so other/$versions/
+        echo 'void absent(void); void nix_grpc_store_open(void) { absent(); }' > client.c
+        $CC -shared -fPIC -Wl,-z,lazy -o other/$versions/nix-grpc-store-impl.so client.c
+        readelf -d other/$versions/nix-grpc-store-impl.so > dynamic
+        if grep NOW dynamic; then exit 1; fi
         ln -s ${packages.plugin-dispatcher} current
-        HOME=$TMPDIR NIX_STATE_DIR=$TMPDIR/state \
-          ./lazy-plugin-test current/lib/nix/plugins/nix-grpc-store-loader.so current other
+        export HOME=$TMPDIR NIX_STATE_DIR=$TMPDIR/state
+        ./lazy-plugin-test current/lib/nix/plugins/nix-grpc-store-loader.so current other
+        fails() { local status=0; "$@" 2> log || status=$?; echo "exit status $status"; [ $status = 1 ]; }
+        fails ./lazy-plugin-test other/lib/nix/plugins/nix-grpc-store-loader.so
+        grep "could not load '.*nix-grpc-store-impl.so': .*nix-grpc-store-impl.so: [[:alpha:]]" log
+        ./lazy-plugin-test other/lib/nix/plugins/nix-grpc-store-loader.so other-nix
+        cp other/$versions/nix-grpc-store.so gone.so
+        fails ./lazy-plugin-test ./gone.so gone
+        grep "could not resolve the plugin's own file: .*gone.so': [[:alpha:]]" log
+        echo 'int dladdr(const void *address, void *info) { return 0; }' > no-dladdr.c
+        $CC -shared -fPIC -o no-dladdr.so no-dladdr.c
+        fails env LD_PRELOAD=$PWD/no-dladdr.so ./lazy-plugin-test other/$versions/nix-grpc-store.so
+        grep "could not resolve the plugin's own file: dladdr() names no file" log
         touch $out
       '';
 
@@ -154,6 +190,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     });
   };
 
+  session-cap = import ../tests/session-cap.nix {
+    inherit pkgs;
+    nix = nixPackages.nix-everything;
+    package = packages.default;
+  };
+
   # Smoke run so the fuzz targets keep compiling and do not crash on an
   # empty input. Real campaigns run locally via scripts/fuzz.sh.
   fuzz = pkgs.runCommand "nix-grpc-store-fuzz-smoke" { } ''
@@ -163,6 +205,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     done
     touch $out
   '';
+
+  query-hold = import ../tests/query-hold.nix {
+    inherit pkgs;
+    nix = nixPackages.nix-everything;
+    package = packages.default;
+  };
 
   # Exercises the README ACME/step-ca substituter example.
   acme-vm = import ../tests/acme-substituter-test.nix {
@@ -189,57 +237,27 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     phase = "upload";
   };
 
-  vm-floating = import ../tests/nixos-test.nix {
-    e2eTests = pkgs.callPackage ../tests/e2e { };
-    mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;
-    inherit pkgs;
-    nixPkgs = nixPackages;
-    module = nixosModule;
-    phase = "floating";
-  };
-
-  handover-upgrade = import ../tests/handover.nix {
+  # A reload hands a node that is its own only builder over to its successor.
+  handover = import ../tests/handover.nix {
     e2eTests = pkgs.callPackage ../tests/e2e { };
     inherit pkgs;
     nixPkgs = nixPackages;
     module = nixosModule;
-    part = "upgrade";
   };
 
-  handover-failures = import ../tests/handover.nix {
-    e2eTests = pkgs.callPackage ../tests/e2e { };
-    inherit pkgs;
-    nixPkgs = nixPackages;
-    module = nixosModule;
-    part = "failures";
-  };
+  waits-bound = import ../tests/waits-bound.nix { inherit pkgs; };
 
-  handover-gc = import ../tests/handover.nix {
-    e2eTests = pkgs.callPackage ../tests/e2e { };
-    inherit pkgs;
-    nixPkgs = nixPackages;
-    module = nixosModule;
-    part = "gc";
-  };
-
+  # Reloads while older generations still build, among them a rollback.
   handover-chain = import ../tests/handover.nix {
     e2eTests = pkgs.callPackage ../tests/e2e { };
     inherit pkgs;
     nixPkgs = nixPackages;
     module = nixosModule;
-    part = "chain";
-    # A daemon that predates the links between generations (takeover.hh), as
-    # a rollback starts one: the integration branch as deployed before them.
+    # A daemon that predates the links between generations (takeover.hh),
+    # as a rollback starts one: the takeover before them.
     oldDaemon =
-      (builtins.getFlake "github:ConnorBaker/nix-grpc-store/d279c64cdecf4c601e7fa253e0a115c51f402fd8")
+      (builtins.getFlake "github:Mic92/nix-grpc-store/4a1f866c92cd3181544d449ccfa30ee7f959e8eb")
       .packages.${pkgs.stdenv.hostPlatform.system}.default;
-  };
-
-  bounce = import ../tests/bounce.nix {
-    e2eTests = pkgs.callPackage ../tests/e2e { };
-    inherit pkgs niks3;
-    nixPkgs = nixPackages;
-    module = nixosModule;
   };
 
   helm = import ../tests/helm.nix {
@@ -247,6 +265,12 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     chart = ../deploy/helm/nix-grpc-farm;
     lbModule = ../nixos/lb.nix;
     extraValues = [ k3s.chartValues ];
+  };
+
+  disk-room = import ../tests/disk-room-test.nix {
+    inherit pkgs niks3;
+    nixPkgs = nixPackages;
+    module = nixosModule;
   };
 
   flakelet = import ../tests/flakelet.nix {
@@ -266,12 +290,33 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
     module = nixosModule;
   };
 
-  waits-bound = import ../tests/waits-bound.nix { inherit pkgs; };
+  bounce = import ../tests/bounce.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs niks3;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
 
-  farm-scheduling = farm "scheduling";
-  farm-restarts = farm "restarts";
-  farm-cutoffs = farm "cutoffs";
-  farm-ca = farm "ca";
+  farm = import ../tests/farm.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs niks3;
+    mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+  };
+
+  # The daemon the images carry, built against nixpkgs' Nix, without
+  # building the images or booting k3s.
+  image-daemon = packages.image-daemon;
+
+  farm-restarts = import ../tests/farm.nix {
+    e2eTests = pkgs.callPackage ../tests/e2e { };
+    inherit pkgs niks3;
+    mockOidc = niks3.packages.${pkgs.stdenv.hostPlatform.system}.mock-oidc-server;
+    nixPkgs = nixPackages;
+    module = nixosModule;
+    phase = "restarts";
+  };
 }
 // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") (
   let
@@ -291,9 +336,6 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
   in
   {
     inherit k3s;
-    # The daemon the images carry, built against nixpkgs' Nix, without
-    # building the images or booting k3s.
-    image-daemon = packages.image-daemon;
     lease = lease "chain";
     lease-queue = lease "queue";
   }

@@ -2,21 +2,21 @@
 # A client waiting on its Schedule stream with nothing to send must notice by
 # itself that the daemon is gone when no FIN reaches it. After a partition, or
 # with the daemon's host gone, the daemon pings its end of the connection
-# closed and lets the client's builds go (keepalive-test.py), but its FIN is
+# closed and lets the client's builds go (client-gone-test.py), but its FIN is
 # lost: without pings of its own the client would wait forever for builds
-# nobody runs. Its pings must not get it thrown out either (GOAWAY
+# nobody runs (a daemon silent from the start is keepalive-test.py's case
+# "client"). Its pings must not get it thrown out either (GOAWAY
 # too_many_pings), and a store query they cut off must be asked again.
 #
-# Runs three keepalive-clients (the channel arguments and the Schedule call the
-# plugin uses) and a store-query-client (the plugin itself, as nix loads it)
+# Runs two keepalive-clients (the channel arguments and the Schedule call the
+# plugin uses) and a plugin-client (the plugin itself, as nix loads it)
 # against a real nix-grpc-daemon, each through a TCP proxy here:
-#   partitioned: once the client has its Assigned, the proxy stops forwarding
-#     in both directions but keeps both sockets open, and does not pass the
-#     daemon's close on. The client must end its stream itself, UNAVAILABLE.
-#   idle: the same, but the proxy stops forwarding IDLE_S after the Assigned.
-#     By then the client has pinged twice without sending data, and gRPC
-#     sends such a client one ping a minute (ping_rate_policy.cc:72-81): its
-#     next ping comes up to a minute into the partition, and gRPC drops the
+#   idle: IDLE_S after the client's Assigned, the proxy stops forwarding in
+#     both directions but keeps both sockets open, and does not pass the
+#     daemon's close on. By then the client has pinged twice without sending
+#     data, and gRPC sends such a client one ping a minute
+#     (ping_rate_policy.cc:72-81): its next ping comes up to a minute into
+#     the partition, and gRPC drops the
 #     connection when that ping has gone a minute unanswered. The client must
 #     end its stream, UNAVAILABLE. The daemon closed its end long before,
 #     which the proxy keeps from it.
@@ -34,7 +34,7 @@
 #     connections it has and the client asks again. That query must be
 #     answered, over a connection the proxy took after it stopped forwarding.
 #
-# usage: client-keepalive-test.py <nix-grpc-daemon> <keepalive-client> <store-query-client> <plugin>
+# usage: client-keepalive-test.py <nix-grpc-daemon> <keepalive-client> <plugin-client> <plugin>
 # exit 0: pass, 1: fail, 2: the test never reached the state it tests.
 import re
 import socket
@@ -48,15 +48,14 @@ import urllib.request
 
 import testdaemon
 
-ALIVE_S = 3  # forward this long after Assigned, like a live connection
 IDLE_S = 44  # after the client's keepalive pings at +20 s and +40 s
+PING_RATE_S = 60  # gRPC's one ping a minute for a client that sends no data (ping_rate_policy.cc:72-81)
 MAX_STRIKES = 2  # gRPC's default GRPC_ARG_HTTP2_MAX_PING_STRIKES; the daemon sets none
 UNAVAILABLE = 14
 
 DATA, HEADERS, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0x0, 0x1, 0x4, 0x6, 0x7, 0x8
 ACK = 0x1
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-DRV_PARTITIONED = "/nix/store/" + "0" * 32 + "-client-keepalive-partitioned.drv"
 DRV_HEALTHY = "/nix/store/" + "1" * 32 + "-client-keepalive-healthy.drv"
 DRV_IDLE = "/nix/store/" + "2" * 32 + "-client-keepalive-idle.drv"
 SYSTEM_NOWHERE = "client-keepalive-nowhere"  # no worker offers it
@@ -269,7 +268,9 @@ class Client:
 
 def scrape(port):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
+        # One step (testdaemon.TICK_S): an answer that does not come is asked
+        # for again, as one that failed.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=testdaemon.TICK_S) as resp:
             text = resp.read().decode()
     except OSError:
         return None
@@ -289,14 +290,17 @@ def main():
     daemon, client_exe, query_exe, plugin = sys.argv[1:5]
     tmp = tempfile.mkdtemp()
     # Store queries get an answer without a nix-daemon (nothing is valid); a
-    # slot for each client's build.
-    proc, log = testdaemon.start(daemon, tmp, "--proxy-store", "dummy://", "--max-jobs", "3")
+    # slot for each client's build, which a greeter lets the builder take.
+    proc, log = testdaemon.start(
+        daemon, tmp, "--listen", "127.0.0.1:0", "--metrics-listen", "127.0.0.1:0",
+        "--proxy-store", "dummy://", "--max-jobs", "3", greet=True,
+    )
     clients = {}
     proxies = []
 
     def daemon_log():
-        log.seek(0)
-        return f"--- daemon log ---\n{log.read()}"
+        with open(log) as f:
+            return f"--- daemon log ---\n{f.read()}"
 
     def client_logs():
         return "\n".join(f"--- {name} client ---\n{c.output()}" for name, c in clients.items())
@@ -307,12 +311,14 @@ def main():
 
     try:
         # Its startup line names the ports it bound: wait for it, or its exit.
-        ports = testdaemon.bound(proc, log)
-        if ports is None:
+        fields = testdaemon.startup(proc, log) or {}
+        port, mport = fields.get("port", ""), fields.get("metrics_port", "")
+        if not port.isdigit() or not mport.isdigit():
             return setup_fail(f"no startup line with the bound ports; daemon exit {proc.poll()}")
-        port, mport = ports
+        port, mport = int(port), int(mport)
         # The metrics say when the in-process worker is there, and nothing
-        # tells of it: ask until they do.
+        # tells of it: ask until they do, for testdaemon.PATIENCE.
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while True:
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
@@ -320,46 +326,55 @@ def main():
             if vals and vals.get(("nix_grpc_sched", "workers"), 0) >= 1:
                 break
             time.sleep(0.2)
+            if steps.over():
+                return setup_fail(f"no worker within {testdaemon.PATIENCE} s: {vals}")
 
-        partitioned, healthy, quiet, queried = Proxy(port), Proxy(port), Proxy(port), Proxy(port)
-        proxies += [partitioned, healthy, quiet, queried]
-        part = clients["partitioned"] = Client([client_exe, f"127.0.0.1:{partitioned.port}", DRV_PARTITIONED])
+        healthy, quiet, queried = Proxy(port), Proxy(port), Proxy(port)
+        proxies += [healthy, quiet, queried]
         heal = clients["healthy"] = Client([client_exe, f"127.0.0.1:{healthy.port}", DRV_HEALTHY, SYSTEM_NOWHERE])
         idle = clients["idle"] = Client([client_exe, f"127.0.0.1:{quiet.port}", DRV_IDLE])
-        query = clients["query"] = Client([query_exe, plugin, f"127.0.0.1:{queried.port}"])
-        # The clients' lines are read on threads of their own: look until they are there.
+        query = clients["query"] = Client([query_exe, plugin, f"grpc://127.0.0.1:{queried.port}?insecure=true"])
+        # The clients' lines are read on threads of their own: look until they
+        # are there, for testdaemon.PATIENCE.
+        steps = testdaemon.Steps(testdaemon.PATIENCE)
         while True:
             # Before the lines: a client seen gone has all its lines read.
             gone = {c: c.exited() for c in clients.values()}
-            part_assigned, idle_assigned = (c.first("assigned ") for c in (part, idle))
+            idle_assigned = idle.first("assigned ")
             heal_unplaced = heal.first("unplaceable ")
             answered = query.first("answered ")
-            if part_assigned and heal_unplaced and idle_assigned and answered:
+            if heal_unplaced and idle_assigned and answered:
                 break
-            if any(c.first("ended ") or gone[c] for c in (part, heal, idle)):
+            if any(c.first("ended ") or gone[c] for c in (heal, idle)):
                 return setup_fail("a client's stream ended before its Assigned or Unplaceable")
             if query.first("failed ") or gone[query]:
                 return setup_fail("the first store query was not answered")
             if proc.poll() is not None:
                 return setup_fail(f"daemon exited with {proc.returncode}")
             time.sleep(0.1)
-        part_assigned, heal_unplaced, idle_assigned = part_assigned[0], heal_unplaced[0], idle_assigned[0]
-        print(f"two clients have their Assigned, the third its Unplaceable; the first store query was {answered[1]!r}")
+            if steps.over():
+                return setup_fail(f"no Assigned, Unplaceable and first answer within {testdaemon.PATIENCE} s")
+        heal_unplaced, idle_assigned = heal_unplaced[0], idle_assigned[0]
+        print(f"one client has its Assigned, the other its Unplaceable; the first store query was {answered[1]!r}")
 
-        time.sleep(max(0.0, part_assigned + ALIVE_S - time.monotonic()))
-        holed = partitioned.hole()
-        print("partitioned: the proxy stops forwarding, both sockets stay open")
         query_holed = queried.hole()
         query_links = queried.count()
         query.say("again")
         print(f"query: the proxy stops forwarding its {query_links} connections; the client asks again")
 
-        part_verdict = heal_verdict = idle_verdict = query_verdict = None
+        heal_verdict = idle_verdict = query_verdict = None
         idle_holed = None
-        told_close = False
         # Each verdict waits for its client's line, the proxy's frames or an
-        # exit, read on threads of their own: look until all are in.
-        while part_verdict is None or heal_verdict is None or idle_verdict is None or query_verdict is None:
+        # exit, read on threads of their own: look until all are in. The idle
+        # client's ping comes up to PING_RATE_S into the partition and goes
+        # unanswered as long: IDLE_S, two of those, and PATIENCE more.
+        verdict_s = IDLE_S + 2 * PING_RATE_S + testdaemon.PATIENCE
+        steps = testdaemon.Steps(verdict_s)
+        while heal_verdict is None or idle_verdict is None or query_verdict is None:
+            if steps.over():
+                missing = [n for n, v in (("healthy", heal_verdict), ("idle", idle_verdict), ("query", query_verdict)) if v is None]
+                print(f"FAIL: no verdict for {', '.join(missing)} within {verdict_s} s\n{client_logs()}\n{daemon_log()}")
+                return 1
             now = time.monotonic()
             if proc.poll() is not None:
                 print(f"FAIL: the daemon exited with {proc.returncode}\n{client_logs()}\n{daemon_log()}")
@@ -401,31 +416,6 @@ def main():
                     )
                 if idle_verdict is not None:
                     print(f"idle: {'PASS' if idle_verdict[0] else 'FAIL'}: {idle_verdict[1]}")
-            if part_verdict is None:
-                st = partitioned.link(0).state()
-                closed = st["server_closed"]
-                if closed is not None and not told_close:
-                    told_close = True
-                    print(f"partitioned: the daemon closed its end at +{closed - holed:.1f}s; the proxy keeps it from the client")
-                ended = part.first("ended ")
-                if ended is not None:
-                    at, line = ended
-                    fields = line.split(" ", 2)
-                    code = int(fields[1])
-                    msg = fields[2] if len(fields) > 2 else ""
-                    what = f"client ended its stream at +{at - holed:.1f}s: code {code} {msg!r}"
-                    if st["client_closed"] is not None:
-                        what += f", closed its connection at +{st['client_closed'] - holed:.1f}s"
-                    if closed is not None:
-                        what += f" (daemon closed at +{closed - holed:.1f}s)"
-                    part_verdict = (code == UNAVAILABLE, what if code == UNAVAILABLE else f"{what}, not UNAVAILABLE")
-                elif gone[part]:
-                    part_verdict = (
-                        False,
-                        f"client exited without ending its stream, {len(st['pings'])} client pings ({since(st['pings'], holed)})",
-                    )
-                if part_verdict is not None:
-                    print(f"partitioned: {'PASS' if part_verdict[0] else 'FAIL'}: {part_verdict[1]}")
             if heal_verdict is None:
                 st = healthy.link(0).state()
                 pings = st["pings"]
@@ -453,7 +443,7 @@ def main():
             if query_verdict is None:
                 answers = query.starting("answered ")
                 failed = query.first("failed ")
-                # GrpcStore::retryingWithProgress says so before each retry.
+                # GrpcStore::retrying says so before each retry.
                 retried = sum(1 for _, line in query.starting("") if line.endswith(", retrying"))
                 if len(answers) >= 2:
                     at, line = answers[1]
@@ -473,7 +463,7 @@ def main():
         if proc.poll() is not None:
             print(f"FAIL: the daemon exited with {proc.returncode}\n{daemon_log()}")
             return 1
-        if part_verdict[0] and heal_verdict[0] and idle_verdict[0] and query_verdict[0]:
+        if heal_verdict[0] and idle_verdict[0] and query_verdict[0]:
             print("PASS")
             return 0
         print(f"FAIL\n{client_logs()}\n{daemon_log()}")

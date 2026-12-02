@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <signal.h> // NOLINT(modernize-deprecated-headers): SIGPIPE is POSIX, not in <csignal>.
 #include <sys/socket.h>
 #include <sys/stat.h> // NOLINT(misc-include-cleaner): which header has S_IRWXU differs per platform.
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <nix/store/derivations.hh>
@@ -32,6 +34,7 @@
 #include <nix/util/hash.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
+#include <nix/util/file-system.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/terminal.hh>
 #include <nix/util/unix-domain-socket.hh>
@@ -102,6 +105,17 @@ auto longNarIsLost() -> bool
     }
 }
 
+// Whether the error nix throws for a write to `path` counts as a full disk.
+auto writeIsOutOfSpace(const std::string & path) -> bool
+{
+    try {
+        nix::writeFile(path, "x");
+    } catch (const std::exception & err) {
+        return LocalStore::outOfSpace(err);
+    }
+    return false;
+}
+
 // A drv with these outputs, written to `store`, and its path as clients name
 // it (StorePath::to_string); none of the outputs valid yet.
 auto writeDrv(nix::Store & store, const std::vector<std::string> & outputs) -> std::pair<nix::Derivation, std::string>
@@ -111,6 +125,7 @@ auto writeDrv(nix::Store & store, const std::vector<std::string> & outputs) -> s
     drv.platform = "x86_64-linux";
     drv.builder = "/bin/sh";
     for (const auto & output : outputs) {
+        // NOLINTNEXTLINE(misc-include-cleaner): which header has DerivationOutput differs per Nix version.
         drv.outputs.emplace(output, nix::DerivationOutput::Deferred{});
         // As the evaluator does: each output's variable, empty until its path is in.
         drv.env.emplace(output, "");
@@ -126,6 +141,7 @@ auto addOutput(nix::Store & store, const nix::Derivation & drv, const std::strin
 {
     nix::StringSink nar;
     nix::dumpString(output, nar);
+    // NOLINTNEXTLINE(misc-include-cleaner): as in writeDrv.
     auto const path = std::get<nix::DerivationOutput::InputAddressed>(drv.outputs.at(output).raw).path;
     nix::ValidPathInfo info(path, nix::UnkeyedValidPathInfo(store, nix::hashString(nix::HashAlgorithm::SHA256, nar.s)));
     info.narSize = nar.s.size();
@@ -161,23 +177,6 @@ auto builtHereNeedsEveryOutput(const std::filesystem::path & root) -> bool
     auto want = LocalStore::Outputs{out, dev};
     std::ranges::sort(want);
     return *built == want;
-}
-
-// A store that failed to connect refuses every later attempt (errorsOf): a
-// lost nix-daemon must leave the next ask a fresh pool.
-auto aLostDaemonDropsThePool(const std::filesystem::path & socket) -> bool
-{
-    LocalStore local("unix://" + socket.string());
-    auto const first = local.shared();
-    try {
-        local.builtHere("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv");
-        return false;
-    } catch (const std::exception & err) {
-        if (!LocalStore::lost(err)) {
-            return false;
-        }
-    }
-    return local.shared().get() != first.get();
 }
 
 auto run() -> int
@@ -230,6 +229,52 @@ auto run() -> int
         status = EXIT_FAILURE;
     }
 
+#ifdef __linux__
+    // Linux's /dev/full answers every write with ENOSPC.
+    if (!writeIsOutOfSpace("/dev/full")) {
+        std::println("FAIL a write the disk has no room for does not count as out of space");
+        status = EXIT_FAILURE;
+    }
+#endif
+    // NOLINTNEXTLINE(misc-include-cleaner): EDQUOT is POSIX, <cerrno> has it.
+    if (!LocalStore::outOfSpace(nix::SysError(EDQUOT, "writing to file '/nix/store/x'"))) {
+        std::println("FAIL a quota exceeded does not count as out of space");
+        status = EXIT_FAILURE;
+    }
+    if (writeIsOutOfSpace((dir / "absent" / "file").string())) {
+        std::println("FAIL a write into a missing directory counts as out of space");
+        status = EXIT_FAILURE;
+    }
+    // What statvfs reports for a filesystem that counts no files: all zero.
+    if (LocalStore::outOfInodes({})) {
+        std::println("FAIL a filesystem that counts no files counts as out of inodes");
+        status = EXIT_FAILURE;
+    }
+    // Some blocks of 4 KiB left out of more.
+    constexpr uint64_t blockSize = 4096;
+    constexpr uint64_t blocksLeft = 10;
+    constexpr uint64_t bytesLeft = blockSize * blocksLeft;
+    struct statvfs left{};
+    left.f_blocks = blocksLeft * 2;
+    left.f_bavail = blocksLeft;
+    left.f_frsize = blockSize;
+    if (LocalStore::tooSmallFor(left, bytesLeft - 1)) {
+        std::println("FAIL a NAR smaller than what is left does not fit");
+        status = EXIT_FAILURE;
+    }
+    if (!LocalStore::tooSmallFor(left, bytesLeft)) {
+        std::println("FAIL a NAR of exactly what is left fits");
+        status = EXIT_FAILURE;
+    }
+    if (!LocalStore::tooSmallFor(left, bytesLeft + 1)) {
+        std::println("FAIL a NAR bigger than what is left fits");
+        status = EXIT_FAILURE;
+    }
+    if (LocalStore::tooSmallFor({}, UINT64_MAX)) {
+        std::println("FAIL a filesystem that counts no blocks has no room");
+        status = EXIT_FAILURE;
+    }
+
     bool needsEvery = false;
     try {
         needsEvery = builtHereNeedsEveryOutput(dir / "root");
@@ -240,11 +285,6 @@ auto run() -> int
         std::println("FAIL a drv counts as built here with an output missing, or not with all of them");
         status = EXIT_FAILURE;
     }
-    if (!aLostDaemonDropsThePool(dir / "missing")) {
-        std::println("FAIL asking a lost nix-daemon whether a drv was built keeps the dead pool");
-        status = EXIT_FAILURE;
-    }
-
     if (endedUploadIsLost()) {
         std::println("FAIL an upload that ends early counts as a lost nix-daemon");
         status = EXIT_FAILURE;

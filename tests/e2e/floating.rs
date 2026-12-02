@@ -5,7 +5,7 @@
 //! and a build trace the GC left behind meets a rebuild.
 
 use crate::fixtures::*;
-use crate::harness::{MACHINE, journal, retry, strs, unit_result};
+use crate::harness::{MACHINE, journal, retry, unit_result};
 
 const EXPR: &str = "/tmp/floating.nix";
 /// The client's own store, so that only the builder's /nix/store has what
@@ -18,58 +18,58 @@ fn slow(tag: &str) -> String {
     format!("{tag}-holdin[g]$")
 }
 
+fn strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
 fn write_expr() {
-    write_file(
-        EXPR,
-        r#"{ tag }:
-let
-  ca = name: script: derivation {
-    inherit name;
-    system = builtins.currentSystem;
-    builder = "/bin/sh";
-    args = [ "-c" script ];
-    __contentAddressed = true;
-    outputHashMode = "recursive";
-    outputHashAlgo = "sha256";
-  };
-in
-rec {
-  dep = derivation {
-    name = "floating-dep-${tag}";
-    system = builtins.currentSystem;
-    builder = "/bin/sh";
-    args = [ "-c" "echo dep-${tag} > $out" ];
-  };
-  # Inner sh, which runs until pkill lets the build end: a read of a pipe
-  # it also holds open for writing, which never ends nor spins.
-  slow = ca "floating-slow-${tag}" "read x < ${dep}; /bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' ${tag}-holding; echo slow-${tag} > $out";
-  nondet = ca "floating-nondet-${tag}" "read u < /proc/sys/kernel/random/uuid; echo $u > $out";
-  # Fails, and its log says what nix-daemon says of another derivation's
-  # stale build trace.
-  liar = ca "floating-liar-${tag}" "echo \"Trying to register a realisation of 'ffffffffffffffffffffffffffffffff-other.drv^out', but we already have another one locally.\"; exit 1";
-}"#,
-    );
+    write_file(EXPR, include_str!("ca.nix"));
 }
 
 /// `nix build` of `attr` for `tag` into `store` through the build hook and
 /// the mTLS node, as argv, with `params` for the hook's store.
 fn build_argv(store: &str, attr: &str, tag: &str, params: &str) -> Vec<String> {
-    let sys = succeed(&["nix", "config", "show", "system"]).trim().to_string();
-    let builders = format!("{}{params} {sys} - 1 1 ca-derivations", cert_store("client"));
+    let sys = succeed(&["nix", "config", "show", "system"])
+        .trim()
+        .to_string();
+    let builders = format!(
+        "{}{params} {sys} - 1 1 ca-derivations",
+        cert_store("client")
+    );
     [
-        "nix", "build", "-L", "--print-out-paths", "--no-link", "--store", store, "--max-jobs", "0",
-        "--builders", &builders, "-f", EXPR, attr, "--argstr", "tag", tag,
+        "nix",
+        "build",
+        "-L",
+        "--print-out-paths",
+        "--no-link",
+        "--store",
+        store,
+        "--max-jobs",
+        "0",
+        "--builders",
+        &builders,
+        "-f",
+        EXPR,
+        attr,
+        "--argstr",
+        "tag",
+        tag,
     ]
     .map(String::from)
     .into()
 }
 
-/// Starts `tag`'s slow build into `store` as `unit` and waits until it runs.
-fn spawn_slow(unit: &str, store: &str, tag: &str) {
+/// Starts `tag`'s slow build into `store` as `unit`.
+fn spawn(unit: &str, store: &str, tag: &str) {
     let mut cmd = Vec::from(["systemd-run", "--unit", unit].map(String::from));
     cmd.extend(build_argv(store, "slow", tag, ""));
     succeed(&strs(&cmd));
-    retry(&[(MACHINE, unit)],"the slow build runs", || {
+}
+
+/// Starts `tag`'s slow build into `store` as `unit` and waits until it runs.
+fn spawn_slow(unit: &str, store: &str, tag: &str) {
+    spawn(unit, store, tag);
+    retry(&[(MACHINE, unit)], "the slow build runs", || {
         run(&["pgrep", "-f", &slow(tag)]).code == 0
     });
 }
@@ -82,7 +82,12 @@ fn finish_slow(unit: &str, store: &str, tag: &str, out: &str) {
     });
     run(&["pkill", "-f", &slow(tag)]);
     retry(&[], &format!("{unit} ended"), || ended(unit));
-    assert_eq!(unit_result(MACHINE, unit), "success", "{}", journal(MACHINE, unit));
+    assert_eq!(
+        unit_result(MACHINE, unit),
+        "success",
+        "{}",
+        journal(MACHINE, unit)
+    );
     assert_eq!(
         succeed(&["nix", "store", "cat", "--store", store, out]).trim(),
         format!("slow-{tag}")
@@ -105,9 +110,19 @@ fn given_back() -> i64 {
 /// The path of a floating output named `name` that holds the line `line`.
 fn ca_path(name: &str, line: &str) -> String {
     write_file("/tmp/floating-line", line);
-    succeed(&["nix", "store", "add", "--dry-run", "--mode", "nar", "--name", name, "/tmp/floating-line"])
-        .trim()
-        .to_string()
+    succeed(&[
+        "nix",
+        "store",
+        "add",
+        "--dry-run",
+        "--mode",
+        "nar",
+        "--name",
+        name,
+        "/tmp/floating-line",
+    ])
+    .trim()
+    .to_string()
 }
 
 /// The live nix-daemon connections, in the order they were opened, whose
@@ -117,7 +132,7 @@ fn connections(tag: &str, named: &str) -> Vec<String> {
     succeed(&[
         "sh",
         "-c",
-        r#"b=$(pgrep -f "$1" | head -n1); anc=" "; p=$b
+        r#"b=$(pgrep -f "$1" | head -n1); anc=" "; p=${b:-1}
 while [ "$p" -gt 1 ]; do anc="$anc$p "; p=$(awk '/^PPid:/{print $2}' /proc/$p/status); done
 for f in $(grep -lF -e "$2" /nix/var/nix/temproots/*); do pid=${f##*/}
   [ -d "/proc/$pid" ] || continue
@@ -168,15 +183,9 @@ impl Drop for Stopped {
     }
 }
 
-fn still_alive(out: &str) {
-    let gc = run(&["nix", "store", "delete", out]);
-    assert_ne!(gc.code, 0, "the GC took {out}: {}", gc.combined());
-    assert!(gc.combined().contains("still alive"), "{}", gc.combined());
-}
-
 /// nix-daemon does not root a floating output, so the builder roots it on
-/// the build's own connection and then checks it is still there. With that
-/// connection stopped, the root waits, and the GC takes the output first:
+/// the build RPC's root connection and then checks it is still there. With
+/// that connection stopped, the root waits, and the GC takes the output first:
 /// the builder gives the build back, which the scheduler records, and its
 /// build trace still names that path, so a reproducible build is made
 /// again here.
@@ -185,11 +194,22 @@ fn a_floating_output_the_gc_took_before_it_was_rooted_is_given_back() {
     wait_for_unit(UNIT);
     write_expr();
     let out = ca_path("floating-slow-gc", "slow-gc");
-    let dep = succeed(&["nix", "eval", "--raw", "-f", EXPR, "dep.outPath", "--argstr", "tag", "gc"]);
+    let dep = succeed(&[
+        "nix",
+        "eval",
+        "--raw",
+        "-f",
+        EXPR,
+        "dep.outPath",
+        "--argstr",
+        "tag",
+        "gc",
+    ]);
     let before = given_back();
     spawn_slow("floating-gc", CLIENT_STORE, "gc");
     {
-        // The build's own connection roots its input, and names no derivation.
+        // The build RPC's root connection roots its input, and names no
+        // derivation.
         let stopped = Stopped::new(connections("gc", &dep));
         succeed(&["pkill", "-f", &slow("gc")]);
         stopped.wait_request();
@@ -201,8 +221,8 @@ fn a_floating_output_the_gc_took_before_it_was_rooted_is_given_back() {
 }
 
 /// The builder holds a floating output for the client's session, over that
-/// session's own connection, while the build's own connection still roots
-/// it: with the session's connection stopped, the hold waits, and the GC
+/// session's own connection, while the build RPC's root connection still
+/// roots it: with the session's connection stopped, the hold waits, and the GC
 /// still cannot take the output.
 #[test]
 fn a_floating_output_is_rooted_until_it_is_held() {
@@ -214,9 +234,40 @@ fn a_floating_output_is_rooted_until_it_is_held() {
         let stopped = Stopped::new(connections("gap", "-floating-slow-gap.drv"));
         succeed(&["pkill", "-f", &slow("gap")]);
         stopped.wait_request();
-        still_alive(&out);
+        let gc = run(&["nix", "store", "delete", &out]);
+        assert_ne!(gc.code, 0, "the GC took {out}: {}", gc.combined());
+        assert!(gc.combined().contains("still alive"), "{}", gc.combined());
     }
     finish_slow("floating-gap", CLIENT_STORE, "gap", &out);
+}
+
+/// Two clients build the same floating derivation at once: the second
+/// attaches to the first's build, and both get its output, built once.
+#[test]
+fn a_second_client_attaches_to_a_floating_build() {
+    wait_for_unit(UNIT);
+    write_expr();
+    let out = ca_path("floating-slow-attach", "slow-attach");
+    let other = "/root/floating-client-attach";
+    let attached = events("attached");
+    spawn_slow("floating-attach-a", CLIENT_STORE, "attach");
+    spawn("floating-attach-b", other, "attach");
+    retry(&[(MACHINE, "floating-attach-b")], "the second client attached", || {
+        events("attached") > attached
+    });
+    // Both clients have their input by now: what is built from here on is
+    // the slow build, or a rebuild of it.
+    let built = events("built");
+    finish_slow("floating-attach-a", CLIENT_STORE, "attach", &out);
+    finish_slow("floating-attach-b", other, "attach", &out);
+    assert_eq!(events("built"), built + 1);
+    // Each client's store records the realisation of the one build.
+    for store in [CLIENT_STORE, other] {
+        let info = succeed(&[
+            "nix", "store", "build-trace", "info", "--store", store, "-f", EXPR, "slow", "--argstr", "tag", "attach",
+        ]);
+        assert_eq!(info.split_whitespace().last(), Some(out.as_str()), "{store}: {info}");
+    }
 }
 
 /// A second client attached to the build learns its floating output only
@@ -232,10 +283,8 @@ fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_agai
     let other = "/root/floating-client-b";
     let attached = events("attached");
     spawn_slow("floating-share-a", CLIENT_STORE, "share");
-    let mut cmd = Vec::from(["systemd-run", "--unit", "floating-share-b"].map(String::from));
-    cmd.extend(build_argv(other, "slow", "share", ""));
-    succeed(&strs(&cmd));
-    retry(&[(MACHINE, "floating-share-b")],"the second client attached", || {
+    spawn("floating-share-b", other, "share");
+    retry(&[(MACHINE, "floating-share-b")], "the second client attached", || {
         events("attached") > attached
     });
     // Each session's connection, the owner's opened first.
@@ -251,16 +300,30 @@ fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_agai
         wait_until_succeeds(&["nix", "store", "delete", &out]);
     }
     finish_slow("floating-share-b", other, "share", &out);
-    assert_journal("floating-share-b", "was garbage-collected before it was held");
+    assert_journal(
+        "floating-share-b",
+        "was garbage-collected before it was held",
+    );
 }
 
 /// Whether the node's nix-daemon, building an output again after the GC took
-/// it, replaces the stale build trace (ConnorBaker/nix's
-/// nix-fix/h1-build-traces) rather than refusing the other bytes (Nix 2.35
-/// through current master). Asked of the nix-daemon itself, with nothing of
-/// ours in between: a build, its output deleted, and the build again.
+/// it, replaces the stale build trace rather than refusing the other bytes
+/// (Nix 2.35 through current master). Asked of the nix-daemon itself, with
+/// nothing of ours in between: a build, its output deleted, and the build
+/// again.
 fn rebuild_replaces_stale_trace() -> bool {
-    let argv = ["nix", "build", "--no-link", "--print-out-paths", "-f", EXPR, "nondet", "--argstr", "tag", "probe"];
+    let argv = [
+        "nix",
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "-f",
+        EXPR,
+        "nondet",
+        "--argstr",
+        "tag",
+        "probe",
+    ];
     let first = succeed(&argv);
     wait_until_succeeds(&["nix", "store", "delete", first.trim()]);
     let again = run(&argv);
@@ -268,7 +331,13 @@ fn rebuild_replaces_stale_trace() -> bool {
         assert_ne!(again.stdout.trim(), first.trim(), "{}", again.combined());
         return true;
     }
-    assert!(again.combined().contains("Trying to register a realisation of '"), "{}", again.combined());
+    assert!(
+        again
+            .combined()
+            .contains("Trying to register a realisation of '"),
+        "{}",
+        again.combined()
+    );
     false
 }
 
@@ -276,9 +345,9 @@ fn rebuild_replaces_stale_trace() -> bool {
 /// build trace, and a client without the realisation asks for it again: the
 /// builder makes other bytes. A nix-daemon 2.35 through current master
 /// refuses them: the builder gives the build back, so that another builder
-/// may make it, and deleting the trace lets it through. A nix-daemon with
-/// nix-fix/h1-build-traces replaces the trace: the client gets the new
-/// output, and nothing is given back.
+/// may make it, and deleting the trace lets it through. A nix-daemon that
+/// replaces the trace instead gives the client the new output, and nothing
+/// is given back.
 #[test]
 fn a_rebuild_over_a_stale_build_trace() {
     wait_for_unit(UNIT);
@@ -292,21 +361,57 @@ fn a_rebuild_over_a_stale_build_trace() {
     wait_until_succeeds(&["nix", "store", "delete", first.trim()]);
     let before = given_back();
     // With one builder, a refused build is given up after asking once more.
-    let again = build_argv("/root/floating-client-stale", "nondet", "stale", "&reschedule-retries=0");
+    let again = build_argv(
+        "/root/floating-client-stale",
+        "nondet",
+        "stale",
+        "&reschedule-retries=0",
+    );
     let o = run(&strs(&again));
     if replaces {
         assert_eq!(o.code, 0, "{}", o.combined());
         assert_ne!(o.stdout.trim(), first.trim(), "{}", o.combined());
-        assert!(!o.combined().contains("names an output it no longer has"), "{}", o.combined());
+        assert!(
+            !o.combined().contains("names an output it no longer has"),
+            "{}",
+            o.combined()
+        );
         assert_eq!(given_back(), before);
         return;
     }
     assert_ne!(o.code, 0, "{}", o.combined());
-    assert!(o.combined().contains("names an output it no longer has"), "{}", o.combined());
+    assert!(
+        o.combined().contains("names an output it no longer has"),
+        "{}",
+        o.combined()
+    );
     assert!(given_back() > before);
-    let drv = succeed(&["nix", "eval", "--raw", "-f", EXPR, "nondet.drvPath", "--argstr", "tag", "stale"]);
-    succeed(&["nix", "store", "build-trace", "delete", "--store", "local", &format!("{}^out", drv.trim())]);
-    succeed(&strs(&build_argv("/root/floating-client-stale-2", "nondet", "stale", "")));
+    let drv = succeed(&[
+        "nix",
+        "eval",
+        "--raw",
+        "-f",
+        EXPR,
+        "nondet.drvPath",
+        "--argstr",
+        "tag",
+        "stale",
+    ]);
+    succeed(&[
+        "nix",
+        "store",
+        "build-trace",
+        "delete",
+        "--store",
+        "local",
+        &format!("{}^out", drv.trim()),
+    ]);
+    succeed(&strs(&build_argv(
+        "/root/floating-client-stale-2",
+        "nondet",
+        "stale",
+        "",
+    )));
 }
 
 /// A floating build that fails is a failure, whatever its log prints, here
@@ -317,9 +422,18 @@ fn a_failed_build_that_prints_what_a_stale_build_trace_says_is_not_given_back() 
     wait_for_unit(UNIT);
     write_expr();
     let before = given_back();
-    let argv = build_argv("/root/floating-client-liar", "liar", "liar", "&reschedule-retries=0");
+    let argv = build_argv(
+        "/root/floating-client-liar",
+        "liar",
+        "liar",
+        "&reschedule-retries=0",
+    );
     let o = run(&strs(&argv));
     assert_ne!(o.code, 0, "{}", o.combined());
-    assert!(!o.combined().contains("names an output it no longer has"), "{}", o.combined());
+    assert!(
+        !o.combined().contains("names an output it no longer has"),
+        "{}",
+        o.combined()
+    );
     assert_eq!(given_back(), before);
 }

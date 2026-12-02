@@ -4,47 +4,36 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <thread>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
-#include <optional>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <stdlib.h> // NOLINT(modernize-deprecated-headers): setenv is POSIX, not in <cstdlib>.
 
 #include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
-// Late 2.36 moved SysError out of error.hh.
-#if __has_include(<nix/util/system-error.hh>)
-#  include <nix/util/system-error.hh>
-#endif
 
 #include "logfmt.hh"
-
-#ifdef __linux__
-#  include <cstdlib>
-#  include <iterator>
-#  include <thread>
-#  include <utility>
-
-#  include <sys/poll.h>
-#  include <sys/socket.h>
-#  include <sys/types.h>
-#  include <sys/un.h>
-#  include <sys/wait.h>
-#  include <unistd.h>
-
-#  include "sd-notify.hh"
-#endif
-
-#include <stdlib.h> // NOLINT(modernize-deprecated-headers): setenv is POSIX, not in <cstdlib>.
+#include "socket-activation.hh"
 
 namespace nixgrpc::takeover {
 
 namespace {
-constexpr std::string_view readyMsg = "ready";
-constexpr std::string_view okMsg = "ok";
 constexpr std::array<std::string_view, 2> notifyVars = {"NOTIFY_SOCKET", "WATCHDOG_USEC"};
 } // namespace
 
@@ -66,6 +55,7 @@ void applyNotifyEnv(std::string_view env)
         auto const line = env.substr(0, end);
         env.remove_prefix(std::min(end + 1, env.size()));
         auto const sep = line.find('=');
+        // A line without '=' sets nothing.
         if (sep == std::string_view::npos || std::ranges::find(notifyVars, line.substr(0, sep)) == notifyVars.end()) {
             continue;
         }
@@ -77,21 +67,18 @@ void applyNotifyEnv(std::string_view env)
 #ifdef __linux__
 
 namespace {
-// Every pending takeover is the reload systemd runs right now, and its
-// timeout (TimeoutStartSec=, 90 s by default) kills the successor before
-// this runs out, which ends the connection.
-constexpr std::chrono::seconds readyTimeout{120};
-// The steps of the other side that do not wait for a whole daemon start.
-constexpr std::chrono::seconds stepTimeout{30};
+constexpr std::string_view readyMsg = "ready";
+constexpr std::string_view okMsg = "ok";
 constexpr size_t maxFds = 16;
 // Links to older generations: as many as one message carries (SCM_MAX_FD).
 constexpr size_t maxLinks = 253;
-// "ready" and "ok" fit, and so does the sd_notify environment.
-constexpr size_t maxMsg = 64;
+// "ready" and "ok" fit.
+constexpr size_t maxMsg = 8;
+// The sd_notify environment fits.
 constexpr size_t maxEnv = 4096;
 
 // In the abstract namespace: it goes away with the process, and the name
-// says which main process listens. The peer checks below decide who may use it.
+// says which main process listens. The peer checks decide who may use it.
 // NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
 auto address(pid_t pid) -> std::pair<sockaddr_un, socklen_t>
 {
@@ -109,12 +96,14 @@ auto peerCred(int sock) -> ucred
     socklen_t len = sizeof(cred);
     // NOLINTNEXTLINE(misc-include-cleaner): SOL_SOCKET and SO_PEERCRED come from <sys/socket.h>.
     if (::getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        // NOLINTNEXTLINE(misc-include-cleaner): which header has SysError differs per Nix version.
         throw nix::SysError("takeover: SO_PEERCRED");
     }
     return cred;
 }
 
 // Same unit: same cgroup. Our own uid could be another service's too.
+// NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <sys/types.h>.
 auto sameCgroup(pid_t pid) -> bool
 {
     try {
@@ -125,8 +114,8 @@ auto sameCgroup(pid_t pid) -> bool
     }
 }
 
-// Waits for `sock` to become readable. False on timeout. Throws if `reload`,
-// unless -1, hangs up first.
+// Whether `sock` gets readable within `timeout` (negative: no limit); a
+// signal ends the wait early. Throws if `reload`, unless -1, hangs up first.
 auto readable(int sock, std::chrono::milliseconds timeout, int reload = -1) -> bool
 {
     // poll() skips a negative fd.
@@ -134,19 +123,21 @@ auto readable(int sock, std::chrono::milliseconds timeout, int reload = -1) -> b
         {.fd = sock, .events = POLLIN, .revents = 0},
         {.fd = reload, .events = POLLIN, .revents = 0},
     }};
-    for (;;) {
-        int const res = ::poll(fds.data(), fds.size(), static_cast<int>(timeout.count()));
-        if (res < 0 && errno == EINTR) {
-            continue;
-        }
-        if (res < 0) {
-            throw nix::SysError("takeover: poll");
-        }
-        if (std::get<1>(fds).revents != 0) {
-            throw nix::Error("takeover: systemd gave up on the reload");
-        }
-        return res > 0;
+    int const res = ::poll(fds.data(), fds.size(), static_cast<int>(timeout.count()));
+    if (res < 0 && errno != EINTR) {
+        throw nix::SysError("takeover: poll");
     }
+    if (std::get<1>(fds).revents != 0) {
+        throw nix::Error("takeover: systemd gave up on the reload");
+    }
+    return res > 0;
+}
+
+// Whether the peer of `sock` has gone. For a connection on which no message
+// is due: only a hang-up makes it readable.
+auto gone(int sock) -> bool
+{
+    return readable(sock, std::chrono::milliseconds(0));
 }
 
 // `msg` with `fds` attached.
@@ -167,16 +158,16 @@ void sendFds(int sock, std::string_view msg, const std::vector<int> & fds)
         cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
         std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
     }
-    if (::sendmsg(sock, &hdr, MSG_NOSIGNAL) != static_cast<ssize_t>(msg.size())) {
+    if (::sendmsg(sock, &hdr, 0) != static_cast<ssize_t>(msg.size())) {
         throw nix::SysError("takeover: send");
     }
 }
 
-// One message, and the fds attached to it (closed on exec); nullopt if the
-// peer has gone. Throws if either did not fit.
-auto receiveWithFds(int sock) -> std::optional<std::pair<std::string, std::vector<nix::AutoCloseFD>>>
+// One message, empty if the peer has gone, and the fds attached to it.
+// Throws if either did not fit.
+auto receive(int sock) -> std::pair<std::string, std::vector<nix::AutoCloseFD>>
 {
-    std::string buf(maxMsg, '\0');
+    std::array<char, maxMsg> buf{};
     iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
     std::vector<char> control(CMSG_SPACE(sizeof(int) * maxLinks));
     msghdr msg{};
@@ -197,14 +188,10 @@ auto receiveWithFds(int sock) -> std::optional<std::pair<std::string, std::vecto
             }
         }
     }
-    if (len <= 0) {
-        return std::nullopt;
-    }
-    if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+    if (len > 0 && (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         throw nix::Error("takeover: a message did not fit");
     }
-    buf.resize(static_cast<size_t>(len));
-    return std::pair{std::move(buf), std::move(fds)};
+    return {std::string(buf.data(), static_cast<size_t>(std::max<ssize_t>(len, 0))), std::move(fds)};
 }
 
 } // namespace
@@ -212,9 +199,6 @@ auto receiveWithFds(int sock) -> std::optional<std::pair<std::string, std::vecto
 Offer::Offer()
     : listener(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0))
 {
-    if (!listener) {
-        throw nix::SysError("takeover: socket");
-    }
     auto const [addr, len] = address(::getpid());
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
     if (::bind(listener.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0
@@ -225,117 +209,74 @@ Offer::Offer()
 
 auto Offer::wait(std::chrono::milliseconds timeout) -> Event
 {
-    switch (state) {
-    case State::idle: {
-        if (!readable(listener.get(), timeout)) {
-            return Event::none;
-        }
-        nix::AutoCloseFD fresh(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
-        if (!fresh) {
-            return Event::none;
-        }
-        auto const cred = peerCred(fresh.get());
-        if (cred.uid != ::geteuid() || !sameCgroup(cred.pid)) {
-            logLine(
-                LogLevel::info,
-                {{"event", "takeover_refused"}, {"pid", std::to_string(cred.pid)}, {"uid", std::to_string(cred.uid)}});
-            return Event::none;
-        }
-        conn = std::move(fresh);
-        peerPid = cred.pid;
-        state = State::asked;
-        return Event::requested;
-    }
-    case State::sent: {
-        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0) {
+    if (sent) {
+        if (std::chrono::steady_clock::now() >= deadline) {
             return Event::gone;
         }
-        if (!readable(conn.get(), std::min(timeout, left))) {
+        if (!readable(conn.get(), timeout)) {
             return Event::none;
         }
-        auto const msg = receiveWithFds(conn.get());
-        if (!msg || msg->first != readyMsg) {
+        auto const [msg, attached] = receive(conn.get());
+        if (msg != readyMsg) {
             return Event::gone;
         }
-        watchesOlder = !msg->second.empty();
+        watchesOlder = !attached.empty();
         return Event::ready;
     }
-    case State::asked:
-    case State::done:
-        readable(-1, timeout);
+    if (!readable(listener.get(), timeout)) {
         return Event::none;
     }
-    return Event::none;
+    nix::AutoCloseFD fresh(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+    auto const cred = peerCred(fresh.get());
+    // Every local user can connect to the name, and every unit of our user.
+    if (cred.uid != ::geteuid() || !sameCgroup(cred.pid)) {
+        logLine(
+            LogLevel::info,
+            {{"event", "takeover_refused"}, {"pid", std::to_string(cred.pid)}, {"uid", std::to_string(cred.uid)}});
+        return Event::none;
+    }
+    conn = std::move(fresh);
+    peerPid = cred.pid;
+    return Event::requested;
 }
 
-void Offer::send(const std::vector<int> & fds, std::string_view env)
+void Offer::send(const std::vector<int> & fds, std::string_view env, std::chrono::milliseconds patience)
 {
     if (fds.empty() || fds.size() > maxFds) {
         throw nix::Error("takeover: cannot pass %d sockets", fds.size());
     }
-    // The env is never empty-length on the wire: a zero-length seqpacket reads as EOF.
-    std::string const payload = "\n" + std::string(env);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast,misc-include-cleaner): sendmsg only reads it; iovec comes from <sys/socket.h>.
-    iovec iov{.iov_base = const_cast<char *>(payload.data()), .iov_len = payload.size()};
-    std::vector<char> control(CMSG_SPACE(sizeof(int) * fds.size()));
-    msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.data();
-    msg.msg_controllen = control.size();
-    cmsghdr * cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
-    std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(int) * fds.size());
-    if (::sendmsg(conn.get(), &msg, MSG_NOSIGNAL) != static_cast<ssize_t>(payload.size())) {
-        throw nix::SysError("takeover: sending the sockets");
-    }
-    state = State::sent;
-    deadline = std::chrono::steady_clock::now() + readyTimeout;
-}
-
-auto Offer::peerGone() -> bool
-{
-    if (!readable(conn.get(), std::chrono::milliseconds(0))) {
-        return false;
-    }
-    char byte = 0;
-    auto const len = ::recv(conn.get(), &byte, 1, MSG_DONTWAIT | MSG_PEEK);
-    return len == 0 || (len < 0 && errno != EAGAIN && errno != EINTR);
+    // Never empty on the wire: a zero-length seqpacket reads as EOF.
+    sendFds(conn.get(), "\n" + std::string(env), fds);
+    sent = true;
+    deadline = std::chrono::steady_clock::now() + patience;
 }
 
 auto Offer::makeMain(std::chrono::milliseconds timeout) -> bool
 {
     sdNotify("MAINPID=" + std::to_string(peerPid));
-    return sdNotifyBarrier(timeout) && !peerGone();
+    return sdNotifyBarrier(timeout) && !gone(conn.get());
 }
 
 void Offer::accept(const std::vector<int> & older)
 {
     // A successor that predates links reads the message with recv(), which
-    // drops (closes) what is attached: it watches this process alone, as before.
+    // drops (closes) what is attached: it watches this process alone.
     sendFds(conn.get(), okMsg, older);
-    state = State::done;
+    // Nothing connects to this generation any more.
     listener.close();
 }
 
 void Offer::reject()
 {
     conn.close();
-    peerPid = 0;
+    sent = false;
     watchesOlder = false;
-    state = State::idle;
 }
 
-Predecessor::Predecessor(pid_t pid, const Detached * reload)
+Predecessor::Predecessor(pid_t pid, const Detached * reload, std::chrono::milliseconds patience)
     : pid_(pid)
     , sock(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0))
 {
-    if (!sock) {
-        throw nix::SysError("takeover: socket");
-    }
     auto const [addr, len] = address(pid);
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr API.
     if (::connect(sock.get(), reinterpret_cast<const sockaddr *>(&addr), len) != 0) {
@@ -344,12 +285,24 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
             "scheduler's only builder, or an older nix-grpc-daemon)",
             pid);
     }
-    // The name is no proof: anyone can listen on it while the real one is not.
+    // The name is no proof: anyone can listen on it while that process does not.
     if (auto const cred = peerCred(sock.get()); cred.pid != pid || cred.uid != ::geteuid()) {
         throw nix::Error("takeover: process %d (uid %d) answered for process %d", cred.pid, cred.uid, pid);
     }
-    if (!readable(sock.get(), stepTimeout, reload != nullptr ? reload->reloadFd() : -1)) {
-        throw nix::Error("takeover: process %d sent no sockets", pid);
+    // Until the sockets come, systemd gives up on the reload, or `patience`
+    // is over. Not until a signal: the read below would wait on without a
+    // look at the reload.
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    for (;;) {
+        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        auto const reloadFd = reload != nullptr ? reload->reloadFd() : -1;
+        if (readable(sock.get(), std::max(left, std::chrono::milliseconds(0)), reloadFd)) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw nix::Error("takeover: process %d sent no sockets", pid);
+        }
     }
     std::array<char, maxEnv> buf{};
     iovec iov{.iov_base = buf.data(), .iov_len = buf.size()};
@@ -359,24 +312,20 @@ Predecessor::Predecessor(pid_t pid, const Detached * reload)
     msg.msg_iovlen = 1;
     msg.msg_control = control.data();
     msg.msg_controllen = control.size();
-    auto const len2 = ::recvmsg(sock.get(), &msg, MSG_CMSG_CLOEXEC);
-    if (len2 < 0) {
-        throw nix::SysError("takeover: receiving the sockets");
-    }
+    auto const got = ::recvmsg(sock.get(), &msg, MSG_CMSG_CLOEXEC);
     for (cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            auto const count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            fds_.resize(count);
-            std::memcpy(fds_.data(), CMSG_DATA(cmsg), count * sizeof(int));
+            fds_.resize((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            std::memcpy(fds_.data(), CMSG_DATA(cmsg), fds_.size() * sizeof(int));
         }
     }
-    if (len2 == 0 || fds_.empty() || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+    if (got <= 0 || fds_.empty() || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         throw nix::Error("takeover: process %d did not hand over its sockets", pid);
     }
-    env_ = std::string_view(buf.data(), static_cast<size_t>(len2)).substr(1);
+    env_ = std::string_view(buf.data(), static_cast<size_t>(got)).substr(1);
 }
 
-auto Predecessor::ready() -> std::vector<Link>
+auto Predecessor::ready(std::chrono::milliseconds patience) -> std::vector<Link>
 {
     // In the same record, so that it comes with "ready" or not at all: an fd,
     // which says that we watch the links passed to us. A predecessor that
@@ -384,14 +333,26 @@ auto Predecessor::ready() -> std::vector<Link>
     nix::Pipe token;
     token.create();
     sendFds(sock.get(), readyMsg, {token.readSide.get()});
-    auto answer = readable(sock.get(), stepTimeout) ? receiveWithFds(sock.get()) : std::nullopt;
-    if (!answer || answer->first != okMsg) {
+    // A signal ends a wait early: wait on until `patience` is over.
+    auto const deadline = std::chrono::steady_clock::now() + patience;
+    for (;;) {
+        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (readable(sock.get(), std::max(left, std::chrono::milliseconds(0)))) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw nix::Error("takeover: process %d did not let go", pid_);
+        }
+    }
+    auto [msg, passed] = receive(sock.get());
+    if (msg != okMsg) {
         throw nix::Error("takeover: process %d did not let go", pid_);
     }
     std::vector<Link> links;
     links.emplace_back(std::move(sock));
-    for (auto & passed : answer->second) {
-        links.emplace_back(std::move(passed));
+    for (auto & older : passed) {
+        links.emplace_back(std::move(older));
     }
     return links;
 }
@@ -405,18 +366,7 @@ Link::Link(nix::AutoCloseFD sock_)
 
 auto Link::alive() -> bool
 {
-    if (!sock) {
-        return false;
-    }
-    if (readable(sock.get(), std::chrono::milliseconds(0))) {
-        std::array<char, 1> byte{};
-        auto const len = ::recv(sock.get(), byte.data(), byte.size(), MSG_DONTWAIT);
-        if (len == 0 || (len < 0 && errno != EAGAIN && errno != EINTR)) {
-            sock.close();
-            return false;
-        }
-    }
-    return true;
+    return !gone(sock.get());
 }
 
 Detached::Detached()
@@ -426,26 +376,19 @@ Detached::Detached()
     // The control process holds the write side: its exit hangs it up.
     nix::Pipe reloadPipe;
     reloadPipe.create();
-    // What was logged goes out before: this process becomes systemd's
-    // control process, which leaves with _exit; the daemon, its grandchild,
-    // starts with none of it.
-    flushLog();
+    char byte = 0;
     auto const child = ::fork();
     if (child < 0) {
         throw nix::SysError("takeover: fork");
     }
     if (child > 0) {
-        // systemd's control process.
+        // systemd's control process. A signal does not end its waits: only
+        // the daemon's verdict, or systemd's SIGKILL, ends the reload.
         verdictPipe.writeSide.close();
         reloadPipe.readSide.close();
-        int status = 0;
-        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
         }
-        char byte = 1;
         for (;;) {
-            // flushLog above let go of the log queue's lock; the analyzer
-            // does not follow it through the condition variable's wait.
-            // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
             auto const len = ::read(verdictPipe.readSide.get(), &byte, 1);
             if (len < 0 && errno == EINTR) {
                 continue;
@@ -453,17 +396,14 @@ Detached::Detached()
             ::_exit(len == 1 && byte == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
         }
     }
-    // The child between them: forks the daemon and leaves, so the kernel gives
-    // the daemon to the manager. Only the control process may hold the write
-    // side of `reload`: the daemon must see it hang up as soon as that process
-    // is gone, whenever this one gets to exit.
+    // The child between them: forks the daemon and leaves, so the kernel
+    // gives the daemon to the manager. Only the control process may hold the
+    // write side of `reload`.
     reloadPipe.writeSide.close();
     middle = ::getpid();
     if (auto const daemon = ::fork(); daemon != 0) {
         ::_exit(daemon > 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
-    verdictPipe.readSide.close();
-    reloadPipe.writeSide.close();
     verdict = std::move(verdictPipe.writeSide);
     reload = std::move(reloadPipe.readSide);
 }
@@ -471,7 +411,8 @@ Detached::Detached()
 void Detached::adopted() const
 {
     constexpr std::chrono::milliseconds step{10};
-    auto const deadline = std::chrono::steady_clock::now() + stepTimeout;
+    constexpr std::chrono::seconds patience{30};
+    auto const deadline = std::chrono::steady_clock::now() + patience;
     while (::getppid() == middle) {
         ensureReloadWaits();
         if (std::chrono::steady_clock::now() > deadline) {
@@ -483,9 +424,7 @@ void Detached::adopted() const
 
 void Detached::ensureReloadWaits() const
 {
-    if (readable(reload.get(), std::chrono::milliseconds(0))) {
-        throw nix::Error("takeover: systemd gave up on the reload");
-    }
+    readable(-1, std::chrono::milliseconds(0), reload.get());
 }
 
 void Detached::report(bool succeeded)
@@ -497,9 +436,11 @@ void Detached::report(bool succeeded)
 
 #else
 
+// The handshake is written for Linux: elsewhere no offer is made, and
+// --take-over is refused.
 Offer::Offer()
 {
-    throw nix::Error("takeover needs Linux");
+    throw nix::Error("a takeover needs Linux");
 }
 
 auto Offer::wait(std::chrono::milliseconds /*timeout*/) -> Event
@@ -507,29 +448,24 @@ auto Offer::wait(std::chrono::milliseconds /*timeout*/) -> Event
     return Event::none;
 }
 
-void Offer::send(const std::vector<int> & /*fds*/, std::string_view /*env*/) {}
+void Offer::send(const std::vector<int> & /*fds*/, std::string_view /*env*/, std::chrono::milliseconds /*patience*/) {}
 
 auto Offer::makeMain(std::chrono::milliseconds /*timeout*/) -> bool
 {
     return false;
 }
 
-auto Offer::peerGone() -> bool
-{
-    return true;
-}
-
 void Offer::accept(const std::vector<int> & /*older*/) {}
 
 void Offer::reject() {}
 
-Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/)
+Predecessor::Predecessor(pid_t pid, const Detached * /*reload*/, std::chrono::milliseconds /*patience*/)
     : pid_(pid)
 {
     throw nix::Error("--take-over needs Linux");
 }
 
-auto Predecessor::ready() -> std::vector<Link>
+auto Predecessor::ready(std::chrono::milliseconds /*patience*/) -> std::vector<Link>
 {
     return {};
 }

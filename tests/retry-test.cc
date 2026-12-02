@@ -2,12 +2,15 @@
 
 #include <cassert>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/credentials.h>
@@ -17,7 +20,6 @@
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
 #include "bounce.hh"
-#include "build-answer.hh"
 #include "executor.hh"
 #include "retry.hh"
 
@@ -25,79 +27,41 @@ namespace {
 
 auto unavailable(const char * msg) -> grpc::Status { return {grpc::StatusCode::UNAVAILABLE, msg}; }
 
-// Messages as seen in nixbot build logs.
-void classifiesFarmErrors()
+// A BuildDerivation that fails on our own credentials fails the build at
+// once (buildAssigned), as no other worker takes them either; a worker's
+// UNAVAILABLE hands the build back, and an error it answers fails it.
+void aBuildOnOurOwnCredentialsFails()
 {
-    assert(nixgrpc::goneAway(unavailable(
-        "failed to connect to all addresses; last error: UNKNOWN: ipv4:65.21.215.17:50051: handshaker shutdown")));
-    assert(nixgrpc::goneAway(unavailable(
-        "failed to connect to all addresses; last error: UNKNOWN: ipv4:65.21.215.17:50051: tcp handshaker shutdown")));
-    assert(nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
-                                         "ipv4:65.21.215.17:50051: connection attempt timed out before "
-                                         "receiving SETTINGS frame")));
-    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
-                                          "ipv4:65.21.215.17:50051: Ssl handshake failed: certificate verify failed")));
-    // The peer took the connection and closed it before it spoke TLS.
-    assert(nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
-                                         "ipv4:127.0.0.1:41288: Handshake read failed (Socket closed)")));
-    // The peer does not speak TLS, or refuses us with a TLS alert.
-    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
-                                          "ipv4:127.0.0.1:41916: Ssl handshake failed (TSI_PROTOCOL_FAILURE): "
-                                          "SSL_ERROR_SSL: error:0A00010B:SSL routines::wrong version number")));
-    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
-                                          "ipv4:127.0.0.1:42678: Ssl handshake failed (TSI_PROTOCOL_FAILURE): "
-                                          "SSL_ERROR_SSL: error:0A000410:SSL routines::ssl/tls alert handshake failure")));
-    assert(!nixgrpc::goneAway({grpc::StatusCode::PERMISSION_DENIED, "Connection reset"}));
-    // Whatever the daemon says with UNAVAILABLE is worth a retry.
-    assert(nixgrpc::goneAway(unavailable("publish failed: niks3 push exited with 1")));
-    assert(nixgrpc::goneAway(unavailable("no healthy upstream")));
-    // gRPC's words for a token file that cannot be read. Its text may hold any path.
-    assert(!nixgrpc::goneAway(unavailable("Getting metadata from plugin failed with error: reading token file: error: "
-                                          "opening file \"/run/unreachable/token\": No such file or directory")));
-    // A call that reached a daemon as it exited idle, before any handler took it.
-    assert(nixgrpc::goneAway({grpc::StatusCode::CANCELLED, ""}));
-    // The NAR fetcher's own status once it shut down (nar-fetcher.hh).
-    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "NAR fetcher shut down"}));
-    assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
-    assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
-    assert(!nixgrpc::workerLeft(unavailable("Getting metadata from plugin failed with error: token file '/run/token' is empty or multi-line")));
+    assert(nixgrpc::workerLeft(unavailable("no healthy upstream")));
+    assert(!nixgrpc::workerLeft(unavailable("Getting metadata from plugin failed with error: reading token file")));
+    assert(!nixgrpc::workerLeft({grpc::StatusCode::NOT_FOUND, "missing: a.drv"}));
 }
 
-// What the store calls and FetchNars retry. Schedule asks none of these:
-// schedulerGone (build.cc) reconnects on any UNAVAILABLE, UNKNOWN or
-// INTERNAL but a TLS failure.
-void classifiesWhatAWorkerAnswersApartFromCutOffs()
+// A worker that left or did not take the build: `refused` names the
+// placement in the next Want, so the scheduler places the drv elsewhere;
+// `left` makes the first such bounce per worker free (Executor::bounced).
+void readsABounce()
 {
-    // As main.cc answers an upload or query whose publish failed.
-    auto const publishFailed = unavailable("publish failed: niks3 push exited with status 1");
-    assert(nixgrpc::goneAway(publishFailed));
-    assert(!nixgrpc::cutOff(publishFailed));
-    // Still an answer when the publish error's own text quotes a broken
-    // stream: main.cc puts the cache client's message after "publish failed: ".
-    assert(!nixgrpc::cutOff(unavailable("node-a: publish failed: niks3 push: Stream removed")));
-    // As main.cc answers for a worker's full disk (noSpace).
-    auto const noSpace = unavailable("out of space: cannot add path: No space left on device");
-    assert(nixgrpc::goneAway(noSpace));
-    assert(!nixgrpc::cutOff(noSpace));
-    assert(nixgrpc::cutOff({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
-    // As a call ends once the client's own pings go unanswered
-    // (client-keepalive-test.py): a store query tries again.
-    assert(nixgrpc::goneAway(unavailable("Stream removed (ping timeout)")));
-    // The same once gRPC arms its keepalive timeout, which 1.84 never does
-    // (writing.cc:797-801, chttp2_transport.cc:2059-2060).
-    assert(nixgrpc::goneAway(unavailable("Stream removed (keepalive timeout)")));
-    // When the ping's packets are lost, the kernel drops the connection
-    // (TCP_USER_TIMEOUT) and the call ends with the socket's error, as gRPC
-    // 1.84.0 ended it in a partition that dropped packets; "sendmsg: ..."
-    // when a write gets the error first (posix_endpoint.cc:372-375, 1056).
-    assert(nixgrpc::goneAway(unavailable("Stream removed (recvmsg:Connection timed out (110))")));
-    // A TLS rejection while connecting is no broken stream.
-    assert(!nixgrpc::streamBroken(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
-                                              "ipv4:127.0.0.1:50051: Socket closed")));
-    assert(!nixgrpc::cutOff({grpc::StatusCode::PERMISSION_DENIED, "Socket closed"}));
-    // Only "Stream removed" says a stream broke, in any code.
-    assert(!nixgrpc::streamBroken({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}));
-    assert(!nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Socket closed"}));
+    // Unmarked (build-answer.hh), as gRPC ends a call it cut off.
+    auto const bounceOf = [](const grpc::Status & status) -> nixgrpc::exec::Bounce {
+        return nixgrpc::bounceOf(status, false);
+    };
+    auto const reach = bounceOf(
+        unavailable("upstream connect error or disconnect/reset before headers. reset reason: connection failure"));
+    assert(reach.refused && reach.left);
+    // The balancer routed past the unhealthy worker to one that does not
+    // expect the drv.
+    auto const notHere = bounceOf({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: a.drv"});
+    assert(notHere.refused && notHere.left);
+    // Not reached although its words read like TLS.
+    auto const tls = bounceOf(unavailable("upstream connect error or disconnect/reset before headers. reset "
+                                          "reason: connection failure, transport failure reason: TLS error: "
+                                          "Ssl handshake failed"));
+    assert(tls.left);
+    auto const shutdown = bounceOf({grpc::StatusCode::CANCELLED, "Cancelling all calls"});
+    assert(!shutdown.refused && shutdown.left);
+    auto const cut = bounceOf({grpc::StatusCode::UNKNOWN, "Stream removed"});
+    assert(!cut.refused && !cut.left);
 }
 
 // What a bounce means for its job, from how the call to the assigned worker
@@ -158,6 +122,118 @@ void classifiesBounces()
     // Another call builds it, said by the worker.
     assert(nixgrpc::bounceOf({grpc::StatusCode::ABORTED, "superseded, another worker was already building this"}, true)
                .held);
+}
+
+// What GrpcStatusError is to the store: a failed call that keeps its status.
+struct Failed : std::exception
+{
+    grpc::Status status;
+    explicit Failed(grpc::Status status)
+        : status(std::move(status))
+    {
+    }
+};
+
+// An upload to the assigned worker that fails as BuildDerivation's call does
+// when the worker leaves hands the build back (buildAssigned, Run::recover);
+// any other failure, and a token that cannot be read, fail the build.
+void anUploadTheWorkerLeftHandsTheBuildBack()
+{
+    // The status uploadOrLeft returns, or nothing if the failure got through.
+    auto const upload = [](const grpc::Status & fails) -> std::optional<grpc::Status> {
+        try {
+            return nixgrpc::uploadOrLeft<Failed>([&] -> void {
+                if (!fails.ok()) {
+                    throw Failed(fails);
+                }
+            });
+        } catch (const Failed &) {
+            return std::nullopt;
+        }
+    };
+    auto const went = upload(grpc::Status::OK);
+    assert(went && went->ok());
+    for (auto const code :
+         {grpc::StatusCode::FAILED_PRECONDITION,
+          grpc::StatusCode::ABORTED,
+          grpc::StatusCode::UNAVAILABLE,
+          grpc::StatusCode::CANCELLED,
+          grpc::StatusCode::UNKNOWN,
+          grpc::StatusCode::INTERNAL}) {
+        auto const left = upload({code, "x"});
+        assert(left && left->error_code() == code);
+    }
+    for (auto const code :
+         {grpc::StatusCode::NOT_FOUND,
+          grpc::StatusCode::PERMISSION_DENIED,
+          grpc::StatusCode::UNAUTHENTICATED,
+          grpc::StatusCode::INVALID_ARGUMENT,
+          grpc::StatusCode::RESOURCE_EXHAUSTED}) {
+        assert(!upload({code, "x"}));
+    }
+    assert(!upload(unavailable("Getting metadata from plugin failed with error: reading token file")));
+}
+
+// Messages as seen in nixbot build logs.
+void classifiesFarmErrors()
+{
+    assert(nixgrpc::goneAway(unavailable(
+        "failed to connect to all addresses; last error: UNKNOWN: ipv4:65.21.215.17:50051: handshaker shutdown")));
+    assert(nixgrpc::goneAway(unavailable(
+        "failed to connect to all addresses; last error: UNKNOWN: ipv4:65.21.215.17:50051: tcp handshaker shutdown")));
+    assert(nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                         "ipv4:65.21.215.17:50051: connection attempt timed out before "
+                                         "receiving SETTINGS frame")));
+    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                          "ipv4:65.21.215.17:50051: Ssl handshake failed: certificate verify failed")));
+    // The peer took the connection and closed it before it spoke TLS.
+    assert(nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
+                                         "ipv4:127.0.0.1:41288: Handshake read failed (Socket closed)")));
+    // The peer does not speak TLS, or refuses us with a TLS alert.
+    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                          "ipv4:127.0.0.1:41916: Ssl handshake failed (TSI_PROTOCOL_FAILURE): "
+                                          "SSL_ERROR_SSL: error:0A00010B:SSL routines::wrong version number")));
+    assert(!nixgrpc::goneAway(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                          "ipv4:127.0.0.1:42678: Ssl handshake failed (TSI_PROTOCOL_FAILURE): "
+                                          "SSL_ERROR_SSL: error:0A000410:SSL routines::ssl/tls alert handshake failure")));
+    assert(!nixgrpc::goneAway({grpc::StatusCode::PERMISSION_DENIED, "Connection reset"}));
+    // Whatever the daemon says with UNAVAILABLE is worth a retry.
+    assert(nixgrpc::goneAway(unavailable("publish failed: niks3 push exited with 1")));
+    assert(nixgrpc::goneAway(unavailable("no healthy upstream")));
+    // gRPC's words for a token file that cannot be read. Its text may hold any path.
+    assert(!nixgrpc::goneAway(unavailable("Getting metadata from plugin failed with error: reading token file: error: "
+                                          "opening file \"/run/unreachable/token\": No such file or directory")));
+    // A call that reached a daemon as it exited idle, before any handler took it.
+    assert(nixgrpc::goneAway({grpc::StatusCode::CANCELLED, ""}));
+    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "Cancelled by build hook"}));
+    // The NAR fetcher's own status once it shut down (nar-fetcher.hh).
+    assert(!nixgrpc::goneAway({grpc::StatusCode::CANCELLED, "NAR fetcher shut down"}));
+    assert(nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Stream removed (Socket closed)"}));
+    assert(!nixgrpc::streamBroken(unavailable("Getting metadata from plugin failed with error: token file '/run/Stream removed/token' is empty or multi-line")));
+}
+
+// What the store calls and FetchNars retry. Schedule asks none of these:
+// schedulerGone (build.cc) reconnects on any UNAVAILABLE, UNKNOWN or
+// INTERNAL but a TLS failure.
+void classifiesWhatAWorkerAnswersApartFromCutOffs()
+{
+    // As a call ends once the client's own pings go unanswered: a store
+    // query tries again.
+    assert(nixgrpc::goneAway(unavailable("Stream removed (ping timeout)")));
+    // The same once gRPC arms its keepalive timeout, which 1.84 never does
+    // (writing.cc:797-801, chttp2_transport.cc:2059-2060).
+    assert(nixgrpc::goneAway(unavailable("Stream removed (keepalive timeout)")));
+    // When the ping's packets are lost, the kernel drops the connection
+    // (TCP_USER_TIMEOUT) and the call ends with the socket's error, as gRPC
+    // 1.84.0 ended it in a partition that dropped packets; "sendmsg: ..."
+    // when a write gets the error first (posix_endpoint.cc:372-375, 1056).
+    assert(nixgrpc::goneAway(unavailable("Stream removed (recvmsg:Connection timed out (110))")));
+    // A TLS rejection while connecting is no broken stream.
+    assert(!nixgrpc::streamBroken(unavailable("failed to connect to all addresses; last error: UNAVAILABLE: "
+                                              "ipv4:127.0.0.1:50051: Socket closed")));
+    // Only "Stream removed" says a stream broke, in any code.
+    assert(!nixgrpc::streamBroken({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}));
+    assert(!nixgrpc::streamBroken({grpc::StatusCode::UNKNOWN, "Socket closed"}));
 }
 
 // A store query stuck on the server the way the daemon's are when nix does
@@ -226,93 +302,6 @@ void callCutOffByALeavingWorkerIsRetried()
         assert(status.error_code() == grpc::StatusCode::UNAVAILABLE);
         assert(status.error_message().contains("Cancelling all calls"));
         assert(nixgrpc::goneAway(status));
-        // Also a cut-off, not an answer. That restarts the retry window only
-        // for an upload the worker had taken: retrying() never sets
-        // `progressed`, so a store query retries within its first window.
-        assert(nixgrpc::cutOff(status));
-    }
-}
-
-// A worker whose BuildDerivation answers that it gives the build back, in
-// words that quote a broken stream; marked as main.cc marks its answers,
-// unless `marks` is off, as a worker that predates the mark.
-class GivesBack final : public nix::remote::NixRemote::Service
-{
-public:
-    explicit GivesBack(bool marks)
-        : marks(marks)
-    {
-    }
-
-    auto BuildDerivation(grpc::ServerContext * ctx, const nix::remote::BuildDerivationRequest * /*request*/,
-                         grpc::ServerWriter<nix::remote::BuildDerivationChunk> * /*writer*/) -> grpc::Status override
-    {
-        if (marks) {
-            nixgrpc::markAnswered(*ctx);
-        }
-        return unavailable("node: worker shutting down: cannot fetch: Stream removed");
-    }
-
-private:
-    bool marks;
-};
-
-// How a BuildDerivation the worker answers ends, over gRPC, as build.cc reads it.
-auto answeredBounce(bool marks) -> nixgrpc::exec::Bounce
-{
-    GivesBack service(marks);
-    grpc::ServerBuilder builder;
-    int port = 0;
-    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
-    builder.RegisterService(&service);
-    auto server = builder.BuildAndStart();
-    assert(server);
-    auto const stub = nix::remote::NixRemote::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials()));
-    grpc::ClientContext ctx;
-    nix::remote::BuildDerivationRequest const request;
-    auto reader = stub->BuildDerivation(&ctx, request);
-    nix::remote::BuildDerivationChunk chunk;
-    while (reader->Read(&chunk)) {
-    }
-    auto const status = reader->Finish();
-    assert(status.error_code() == grpc::StatusCode::UNAVAILABLE);
-    assert(status.error_message().contains("Stream removed"));
-    server->Shutdown();
-    return nixgrpc::bounceOf(status, nixgrpc::answered(ctx));
-}
-
-// A worker's answer that gives the build back is not followed on, whatever
-// it quotes: the scheduler places the drv again at once.
-void aMarkedAnswerIsNoBrokenStream()
-{
-    assert(!answeredBounce(true).held);
-    // From a worker that predates the mark, the text alone reads as a
-    // broken stream.
-    assert(answeredBounce(false).held);
-}
-
-// An upload to the assigned worker that ends with one of these sends the
-// build to the scheduler again (buildAssigned, recover), as the same answer
-// to BuildDerivation does; NOT_FOUND and the like stay errors.
-void classifiesAWorkerThatLeft()
-{
-    for (auto const code :
-         {grpc::StatusCode::FAILED_PRECONDITION,
-          grpc::StatusCode::ABORTED,
-          grpc::StatusCode::UNAVAILABLE,
-          grpc::StatusCode::CANCELLED,
-          grpc::StatusCode::UNKNOWN,
-          grpc::StatusCode::INTERNAL}) {
-        assert(nixgrpc::workerLeft({code, "x"}));
-    }
-    for (auto const code :
-         {grpc::StatusCode::NOT_FOUND,
-          grpc::StatusCode::PERMISSION_DENIED,
-          grpc::StatusCode::UNAUTHENTICATED,
-          grpc::StatusCode::INVALID_ARGUMENT,
-          grpc::StatusCode::RESOURCE_EXHAUSTED}) {
-        assert(!nixgrpc::workerLeft({code, "x"}));
     }
 }
 
@@ -376,7 +365,7 @@ struct HeldQuery
     auto status() -> grpc::Status { return ended.get_future().get(); }
 };
 
-// A daemon handing over to its successor calls Shutdown(). A call that had
+// A daemon that exits idle or is stopped calls Shutdown(). A call that had
 // arrived but that no handler had taken yet never ran, so it is retried.
 void retriesACallNoHandlerTookAtShutdown()
 {
@@ -398,18 +387,114 @@ void ownCancelReadsAsGoneAway()
     assert(nixgrpc::goneAway(status));
 }
 
+constexpr std::chrono::seconds budget{10};
+constexpr std::chrono::seconds each{12};
+// Ends a loop that would not end.
+constexpr int most = 100;
+
+// The attempts retryWithin() makes on this test's own clock when every
+// attempt takes `each` and fails with `failure`. `accepts`: the server
+// accepted each.
+auto attemptsMade(bool accepts, const grpc::Status & failure) -> int
+{
+    std::chrono::steady_clock::time_point clock;
+    int made = 0;
+    auto const last = nixgrpc::retryWithin(
+        [] -> std::chrono::milliseconds { return budget; },
+        [&](bool & accepted) -> grpc::Status {
+            accepted = accepts;
+            clock += each;
+            return ++made < most ? failure : grpc::Status::OK;
+        },
+        [&] -> std::chrono::steady_clock::time_point { return clock; },
+        [&](const grpc::Status & /*failed*/, std::chrono::milliseconds pause) -> void { clock += pause; });
+    // What it gave up with is what the caller reports.
+    assert(last.error_code() == failure.error_code() && last.error_message() == failure.error_message());
+    return made;
+}
+
+void retriesEndWithinTheBudget()
+{
+    // A cut behind a proxy, once the server's headers are out.
+    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"};
+    // Accepted and cut off every time: the attempts' own time never counts,
+    // the pauses do, and 0.5 + 1 + 2 + 4 s fit in 10 s where 4 s more do not.
+    assert(attemptsMade(true, cut) == 5);
+    // What the server answers counts as before, a failed publish too.
+    assert(attemptsMade(true, unavailable("publish failed: niks3 push exited with 1")) == 2);
+    // Even when the cache client's message after it quotes a broken stream.
+    assert(attemptsMade(true, unavailable("node: publish failed: niks3 push: Stream removed")) == 2);
+    // As the daemon answers for a worker's full disk: an answer as well.
+    auto const noSpace = unavailable("out of space: cannot add path: No space left on device");
+    assert(nixgrpc::goneAway(noSpace) && !nixgrpc::cutOff(noSpace));
+    assert(attemptsMade(true, noSpace) == 2);
+    // A worker that leaves cuts the upload it took: the same as a broken stream.
+    assert(attemptsMade(true, unavailable("Cancelling all calls")) == 5);
+    // A stream that broke before the server accepted is not retried.
+    assert(attemptsMade(false, cut) == 1);
+}
+
+// Which ends of a build call leave the build going on at the worker
+// (bounce.hh), unmarked as gRPC ends a call it cut off, and marked as the
+// worker marks its own answers (build-answer.hh).
+void tellsACutFromAnAnswer()
+{
+    // A stream that broke mid-build, in each code gRPC gives it.
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::UNKNOWN, "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))"}, false));
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"}, false));
+    // The client's keepalive pings went unanswered, or the kernel dropped
+    // the connection whose packets were lost.
+    assert(nixgrpc::buildGoesOn(unavailable("Stream removed (ping timeout)"), false));
+    assert(nixgrpc::buildGoesOn(unavailable("Stream removed (recvmsg:Connection timed out (110))"), false));
+    // The worker shut down under the call; another call builds the drv.
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::CANCELLED, "Cancelling all calls"}, false));
+    assert(nixgrpc::buildGoesOn({grpc::StatusCode::ABORTED, "superseded"}, true));
+    // Not reached, or not built there.
+    assert(!nixgrpc::buildGoesOn(unavailable("failed to connect to all addresses; last error: UNKNOWN: "
+                                             "ipv4:127.0.0.1:50051: connection failure"), false));
+    assert(!nixgrpc::buildGoesOn({grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here"}, true));
+    // Whatever words gRPC puts together: a worker never reached holds nothing.
+    assert(!nixgrpc::buildGoesOn(unavailable("Stream removed (connection failure)"), false));
+    // A worker that predates the mark, whose own upload's stream broke
+    // (main.cc's "publish failed: ..."): its answer, not a cut.
+    assert(!nixgrpc::buildGoesOn(unavailable("node: publish failed: niks3 push: Stream removed"), false));
+    // The worker's own answers in the codes a cut also ends with, whatever
+    // they quote: the build ended there.
+    for (auto const & answer :
+         {unavailable("node: worker shutting down: cannot fetch: Stream removed"),
+          grpc::Status{grpc::StatusCode::INTERNAL, "node: corrupt shared result"},
+          grpc::Status{grpc::StatusCode::UNKNOWN, "node: Stream removed"},
+          grpc::Status{grpc::StatusCode::CANCELLED, "Cancelling all calls"}}) {
+        assert(!nixgrpc::buildGoesOn(answer, true));
+    }
+}
+
+// The store's retry budget is restart-grace once the server was reached
+// (store.hh retryBudget): an accepted call that then broke reached it.
+void anAcceptedCallReachedTheServer()
+{
+    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"};
+    assert(nixgrpc::reached(grpc::Status::OK, false));
+    assert(nixgrpc::reached(cut, true));
+    assert(!nixgrpc::reached(cut, false));
+}
+
 } // namespace
 
 auto main() -> int
 try {
+    aBuildOnOurOwnCredentialsFails();
+    readsABounce();
+    classifiesBounces();
+    anUploadTheWorkerLeftHandsTheBuildBack();
     classifiesFarmErrors();
     classifiesWhatAWorkerAnswersApartFromCutOffs();
-    classifiesBounces();
-    aMarkedAnswerIsNoBrokenStream();
     callCutOffByALeavingWorkerIsRetried();
-    classifiesAWorkerThatLeft();
     retriesACallNoHandlerTookAtShutdown();
+    retriesEndWithinTheBudget();
     ownCancelReadsAsGoneAway();
+    tellsACutFromAnAnswer();
+    anAcceptedCallReachedTheServer();
     return 0;
 } catch (...) {
     return 1;

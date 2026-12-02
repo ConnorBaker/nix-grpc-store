@@ -1,6 +1,226 @@
 # The `integration` branch
 
-This branch is upstream `main` (Mic92/nix-grpc-store) with this fork's topic branches merged into it, one `git merge --no-ff` per branch, in the order below. It is what the farm builds and runs; it is not meant to go upstream as a whole. Each topic branch is its own unit and goes upstream (or not) on its own.
+Our integration branch is what the farm builds and runs. It is not meant to go upstream as a whole. Its history has two parts. Up to `b892622e` it is upstream `main` (Mic92/nix-grpc-store) with this fork's topic branches merged into it, one `git merge --no-ff` per branch ("History up to the landing merge" below). On `b892622e` sits one merge, the landing merge, whose tree is its second parent's: a line built from upstream `main`, every open draft pull request of ours on Mic92/nix-grpc-store, and follow-ups. Each draft is its own unit and goes upstream (or not) on its own.
+
+## The landing merge
+
+Landing merge first parent: `b892622eb26bfcfb639096ded1b70c104b8a46b1`
+
+Landing merge upstream `main`: `9b62e79c3b40f3a0d2679d48e69ac66e00826bb1`
+
+The second parent's first-parent line starts at upstream `main` `576c2ad0` and has 228 merges, one per head taken, stacked drafts after their bases; upstream `main` `9b62e79c` is one of them. Where inputs overlap, the merge resolves toward the behaviour our integration branch had, and its message names the files. The line's other commits adapt the inputs to each other (includes, test helpers, clang-tidy, tests moved onto the line's waits), restore this file and the script from `b892622e`, and carry commits of our integration branch that are in no draft: `daemon: load the OIDC config outside main` and two of the pins below. #448 documents upstream's behaviour (a builder stops a build once its last caller is gone), which our integration branch changes on purpose: its paragraph in docs/farm.md is superseded by #451's, and an empty commit on the line marks that. #449 and #414 are open upstream but not ours, and not inputs.
+
+"Drafts" lists every open draft of ours at the landing, with its branch and head. "Other heads" lists the heads merged on the line that no draft holds: follow-ups in no draft yet, and earlier heads of drafts and follow-ups that a later head replaced, kept as ancestors.
+
+Pins: niks3 from the fork at its lost-NAR fix, as row 43; nixpkgs at our integration branch's revision, not upstream `main`'s bump; the plugin built against the farm's Nix with Nix pull request 16433, as row 4; Tribuchet at `cef31c92` (was `05a14690`, a commit on no branch), which the lease test needs, so flake.lock differs from `b892622e` only by Tribuchet and its inputs; the handover-chain check's old daemon at #462's head `4a1f866c` (was ConnorBaker's `d279c64c`).
+
+Behaviour that differs from `b892622e` on purpose (the tree diff is 152 files, this file and maintainers/integration-status.sh included):
+
+- Upstream `main`'s changes that our integration branch predates, such as per-system tunnel routing.
+- A placement nobody claims is asked about at the node's store only after the expect timeout (60 s), each batch on a connection of its own, and given back at twice that (#529, #530); `b892622e` asked after 10 s from a thread of its own.
+- A non-root nix-daemon is not held to 0 slots by the build-users group (#431).
+- A NAR fetch a builder restarts at byte 0 fails only the cut-off path (#440), not every pending one.
+- The daemon sends `x-nix-accepted` only to a client that asks for it (#415).
+- A bounce is refunded only if it was not held or the worker took the build; `b892622e`'s refund could loop on a held cut.
+- The client forgets a cached absence once the daemon reports the path valid (#518).
+- Fatal errors and logfmt values carry no colour codes (#503); max-jobs 0 counts as 1 (#491).
+- An idle exit stops accepting first; a connection that arrives then waits for the next activation (#511, #512).
+- No log flush before a reload's fork and no `stopLogWriter`: the log writer starts after both.
+- Some takeover failures (accept4, an offer off Linux, a signal in the offer's wait) differ in a log line or an earlier wake, not in outcome.
+- The farm VM tests stay one farm check as upstream has them (plus farm-restarts); the vm and vm-upload checks run the daemon without systemd's watchdog (tests/nixos-test.nix:101), while the other VMs keep the unit's 30 s (nixos/daemon-unit.nix:53) and handover.rs checks its pings; the lease test's worker has 3 GiB; the push test keeps an alarm on Linux.
+- Load's repeated machine field is `machines` of `Machine` (src/daemon/machines.hh), wire-compatible with `farm` of `FarmMachine`.
+
+Four tests on the line take our integration branch's form: #497's test of a user that misses a rebuilt input again expects the job placed again with the input unnamed; #431's VM subtest "no more slots than nix-daemon has build users" runs where our integration branch applies that bound (transient builder units, after startup); #469's lifecycle test is our integration branch's (an input collected after the plan is built again), with every wait bounded; and the farm test of a repeat answered from the cache collects its output through the same helper as that test, our integration branch's collect(), now in tests/e2e/harness.rs. #413's farm test of a max-jobs read again on SIGHUP waits for worker1's outage and for the counted slots, every wait bounded, and every journal wait (wait_journal_above in tests/e2e/harness.rs) ends after STEP_SECS.
+
+The "Open" and "Not tested" items under the history were written at `b892622e`. Read again on the line, all four still hold: src/client/build.cc:171 and :420; src/client/bounce.hh:22; src/daemon/cache.hh:161-172 with src/daemon/main.cc:948; src/daemon/main.cc:935 before :948. Whether a test now covers the last one was not checked again.
+
+Coverage: the landing merge is gated before it is pushed (lint, package, and every x86_64-linux check, all VM checks included), with the results in the close records. This file claims no result.
+
+## Drafts
+
+| Pull request | Branch | Head sha |
+| --- | --- | --- |
+| #260 | `daemon-floating-ca` | `5113e970046a7bca913c0b9c2082f6624e2d3875` |
+| #390 | `vm-test-units-notify` | `7adc877cd7559d04bceaa1e73cd3d4aab071b6d8` |
+| #391 | `wait-port-listening` | `cdedb7c74f1e34c1cb3298f6f45db0c6b8536a65` |
+| #392 | `derivation-options-header` | `a7c82023e4ff3ca95f305cf550732946bbf63bb8` |
+| #393 | `build-log-whole-test` | `61acd6908222559d6154e134a76b03db77fb0c92` |
+| #394 | `call-test-interrupt-comment` | `27fecec3c4708ca14205e9bc7f28ac0a2bd0ea56` |
+| #395 | `builder-greet-with-drain` | `974b6aaa80711876c96fa1eca7a3f4d8856a0a60` |
+| #396 | `build-log-drop-outside-lock` | `808277b1b730fc6632403ebb600bfbb3d0fe42d9` |
+| #397 | `push-log-test-room` | `13531d4f9ac7ba7b45512523985f9ca5ffb8e965` |
+| #398 | `k3s-drain-counts-own-bounces` | `e4a4240dbc28dbdbaad9b46179a40167f12a0fd8` |
+| #399 | `scheduler-test-givers-take-turns` | `3cc2349d372f87d7642893c3f4941a5927f3094e` |
+| #400 | `check-image-daemon` | `57d4fd97c3828094e88a89148b7c07e5a5fa202e` |
+| #401 | `client-output-map-on-first-use` | `e53b3ae42ed31ec29d37df86e3d415c35f45504a` |
+| #402 | `drop-unneeded-code` | `bd046ce4c20807e00fa1d2dead22d5625535ff6a` |
+| #403 | `drop-drv-ref-test` | `df7edad06dfe1e0f66a9ebb24c070a21a5446c1f` |
+| #404 | `tunnel-test-no-sleep` | `2a5e3b8a1e0b2f9a65d74c0334bc8d16e85eff50` |
+| #405 | `worker-latest-placement-id` | `0e6ac05094357f874423cb5fcf1f85e7a3b5219f` |
+| #406 | `client-retry-shutdown-cancelled` | `9a8a1b8a5ed5af9508c767d34d894f93565c7413` |
+| #407 | `client-drop-query-missing-fallback` | `bf5d0b93393deaee202dd2725d22c648d9810b10` |
+| #408 | `dispatcher-replaced-session-tests` | `a8a902469ffedf2875c1aca0aa112c5d892c4e16` |
+| #409 | `attached-caller-other-limits` | `2aa654c887a7dbc3584e86934ff838cacfaead35` |
+| #410 | `daemon-survives-sighup` | `5ec842add1b8c600748690bebf8b1414b63b6d81` |
+| #411 | `drain-lets-uploads-land` | `69f54de67c3492506d4d10d2aeb3864eb1c86931` |
+| #412 | `nix-2-34-floor` | `c5548c9d337834fe83aec483d96dc1033ccb43d8` |
+| #413 | `daemon-max-jobs-on-sighup` | `af7a83b95fd876f5f32cb8fc75a85e4177691adf` |
+| #415 | `upload-counts-from-accept` | `1c4d3010eb89dcadc1333c04d4dfc193dbb3eb27` |
+| #416 | `hook-job-lost-input-producer` | `18ffd3779e86c809956099771f8d04aeb2c684cd` |
+| #419 | `session-holds-planned-inputs` | `00d34d900f64a97d695b6604150ea920662ba155` |
+| #420 | `bench-latency-min-free` | `0ca4409569ddf4b8ac09aadce8a7c0f3ba35e730` |
+| #421 | `spec-negated-runs-fail-the-check` | `1c39993e8e437cdb3f0dd6862db7828a942ed107` |
+| #422 | `farm-drain-attach-test` | `7c82e1d797f15139deac9e0cae875fb2803a868b` |
+| #423 | `bench-latency-counted-steps` | `f82fd13f1a86e82731dd82825f9ff612cae98142` |
+| #424 | `nar-fetch-budget-renews` | `4f190057ed3cea7a321a14e0bca914f0a49c871a` |
+| #425 | `scheduler-pass-over-publish-failing` | `46e646891f6ca0a721e5cb6fed203aa0dc078e2f` |
+| #426 | `builder-claim-flag-test` | `24e7cb16d3ec099b60e00f5f76f0148dfa3c35e1` |
+| #427 | `client-load-grpc-on-open` | `2178a0e95daa7419fc233b7e222a3a12930aaadb` |
+| #428 | `topo-sort-skip-absent` | `6c980b1bb161d166b2c12658e5dcd7a94341ce4f` |
+| #429 | `query-valid-again-once-held` | `0a665648a8e4f5c76f31330c3197fc676cf5d8ae` |
+| #430 | `daemon-bound-ports` | `5286087d8972224be0e7a22ed61cb1c37c9df497` |
+| #431 | `scheduler-max-jobs-as-stated` | `65ae358c4c5be2ae2ee2a3dd0c91f50aa5306841` |
+| #432 | `takeover-handshake` | `d1732a9aea2350c7e50f926ba54f93f6e91d2907` |
+| #433 | `single-node-reload-takes-over` | `979f09fee295a2027623d19c15b04c5242308c68` |
+| #434 | `takeover-stops-tunnels` | `c3a751d87e910b99c62ab72095f8ae756de15776` |
+| #435 | `client-output-map-not-trusted` | `9926aa75da89f876b2958a07ce4a83bd58aeebc8` |
+| #436 | `store-hh-unused-includes` | `90f2a02ce13df8049bf872271d35a9468cab5519` |
+| #437 | `lifecycle-test-wait-active` | `de6c505b20044cb2a2fd173f5e0216e405b778b5` |
+| #438 | `builder-full-disk-gives-back` | `59e13c3e70a0e23010d49890f134bdff0ae1afc5` |
+| #439 | `drain-expires-sessions` | `fd8f3b98c60132b8c8fb9970e4c0121fe16ebb89` |
+| #440 | `nar-fetch-resumes-at-offset` | `6857452e6f532a643791d46473bd391db320a014` |
+| #441 | `keep-queued-build-after-clients-left` | `a9fa2b268ab33a5216338ba1ade7b2b2cf6461e3` |
+| #442 | `client-cancels-bounced-job-in-order` | `d96a81992a445e1f547c6ce54a9ef20964e9510b` |
+| #443 | `placed-build-ends-earlier-running-on` | `eb4785e81538ce123b28ac5decd45c0338ec927c` |
+| #444 | `daemon-log-writer-thread` | `b56dfcb67b66e51255d1362c507438610d7cdfde` |
+| #445 | `client-grpc-linger-setting` | `5c4a7e4c66d0504464e00fff0e3fbe700c3c1f00` |
+| #446 | `push-child-own-stderr` | `87d731f8170abfd3e3aac55aead4249db83417b3` |
+| #447 | `builder-machines-file` | `21e4c277aab4943a3d7146db364e723a83f34c2c` |
+| #448 | `docs-build-ends-with-last-caller` | `7271fd8cd63d00994cad1328d380e0286ceda2c1` |
+| #450 | `farm-restarts-check` | `c39370c75460e5605e77538f30d138bed0e32343` |
+| #451 | `builder-keeps-build-across-cut-stream` | `67c6a19b01888ab7c0d6187b7bc94405a6a52d56` |
+| #452 | `retry-zero-narinfo-ttl` | `1e3c2ccf185d7b609eb108b2003de74ff1cb939f` |
+| #453 | `floating-ca-tests` | `3abd59bd268fd4693001a9e23986cf7c6f3abc02` |
+| #454 | `stale-trace-reading` | `9b253be8291ddc283a230be5dfa1f9814a25d4eb` |
+| #455 | `dispatcher-session-left-tests` | `fbd9bfa8b8831abb8d2f9c56bfebadf06e268566` |
+| #456 | `startup-wait-idle` | `76cf300748676e508645c8715b3620fc366d6609` |
+| #457 | `keepalive-cases` | `a5c694c6e4e43abf8ee493799f04b2f54e373d1c` |
+| #458 | `lease-ids-and-release` | `793b59a3512c6b2ddaee1b75f335fad9f8ceaed5` |
+| #459 | `retry-test-stopping-server` | `3a2f71fc893f060784056d3b492290e60ec5afa4` |
+| #460 | `load-max-jobs-membership-test` | `a84f7a23b46b924991a6756ea4b968296ac17be6` |
+| #461 | `farm-killed-builder-cutoff-tests` | `c003aab120a0e2ad97123fd058f00a411d125598` |
+| #462 | `offer-refuses-other-unit` | `4a1f866c92cd3181544d449ccfa30ee7f959e8eb` |
+| #463 | `successor-sockets-bound` | `f18cd55d139761ec0e557a5a7d483803109f8b82` |
+| #464 | `linger-cap-max-linger` | `36efa96bc82926044283b82bb6066a40b9846a97` |
+| #465 | `build-client-script` | `da73c383c51a0250a007eeebcbf278b0a77cda0f` |
+| #466 | `takeover-older-links` | `0cdaffb2bab8d9eb1c1906ed9e48a81462338652` |
+| #467 | `session-ttl-flag` | `5a89b043124b373b8a8395206012665d4bccbc12` |
+| #468 | `build-users-none-no-slots` | `4ca67d545ec72ee1a66e922a05088b23ecfa68d9` |
+| #469 | `builder-names-only-lost-inputs` | `f431e7e0d33a603516b8bad25d75db58e18d5ac0` |
+| #470 | `takeover-follow-ups` | `ec559e055be17dfd533fade0076810a7f1e0c78e` |
+| #471 | `hook-job-producer-first-miss` | `306731d2618a1d7aa73cb6128d142f9273e0f6a1` |
+| #472 | `load-max-jobs-field-3` | `b41a6525a403acffe53e394e7d4b971a5287578e` |
+| #473 | `load-publish-failing-field-2` | `33673c91d97c1f87190e9afd2d9ad7d357f8d303` |
+| #474 | `machines-repeated-fields` | `013e727f8ea242f084cd9e4883e5f9278af47c0b` |
+| #475 | `takeover-guards` | `a756336830bb4c471adecc07068dabb4f46d3b00` |
+| #476 | `first-bounce-of-leaving-worker` | `33eea08aab2f38e6b1edae83797a7e2804aaddf8` |
+| #477 | `leaving-worker-upload-hand-back` | `1545cd98f555dd5a4792f236070ce6daf3edc8e7` |
+| #478 | `quiet-client-expect-give-back` | `08a49f8b0e5bf093f4f5b02e73fe8cb9f9245976` |
+| #479 | `own-credentials-fail-at-once` | `4d1f0a837e9cdafa382771923a476f78b69d3ec0` |
+| #480 | `follow-cut-build-call` | `078d37ecbf27455c46434953b08bfd5773b77354` |
+| #481 | `keep-broken-call-builds` | `0a59db0cde6b052c06b32d7eda73f6f50515520a` |
+| #482 | `takeover-orphan-hold-revoke` | `746b3fab8d899f3004fe16db40285ef9862e7e9a` |
+| #483 | `log-writer-fork-safety` | `5b9c20affa40f60f0c6a2959857fbc68518bc5e8` |
+| #484 | `log-time-without-gmtime` | `155e3f654c7feccd53ae0e73678a2c7d66c560f1` |
+| #485 | `push-child-stderr-ack-reader` | `9401009f0c3885add285047326f6418a000fb49e` |
+| #486 | `log-writer-write2` | `76d4ebcfb822d075e4096cf059f9cc65c1681ec5` |
+| #487 | `retry-test-fetcher-shutdown` | `5152b5252be92c65354bb34774d753a93f6db08d` |
+| #488 | `docs-session-ttl-min` | `280b08c5bfd85b351e3ee3149ff1b7bf82fe680b` |
+| #489 | `docs-lost-input-republish` | `3c57052d59eaff27b02aecd3bfe6827756456ebd` |
+| #490 | `docs-narinfo-refetch` | `4fd42c85881322e580c26f98dcceacbc479c85e1` |
+| #491 | `daemon-max-jobs-zero-one-slot` | `07e3bd119e44dc2bc617ab11ff7c027936e536c9` |
+| #492 | `scheduler-publish-failing-worker-key` | `ceda1012d3689ea59554d530b73fe15affb7f1a9` |
+| #493 | `docs-lease-keeps-state` | `6bbaa2faeb8ba451ed071ca21d8251202a6f9af1` |
+| #494 | `tests-lazy-plugin-client` | `bf0ae387ec40bd0e825d03c86f14bbb38d1ffff9` |
+| #495 | `lazy-plugin-grpc-linger` | `e62fbb15b362da0829e34e20713564704026f86a` |
+| #496 | `tests-machines-file-unreachable` | `60deff2efdd13ddeb8d1e7f09e20eac8bfc1e4cc` |
+| #497 | `client-give-back-missed-recovered-input` | `2f1e0fabd9ec6c3c60218b9ca1fae6748c48704f` |
+| #498 | `client-refuse-fresh-nar-offset` | `95645757e2d67fb240f6df28f455f4e3ec913be8` |
+| #499 | `client-interrupt-cancels-nothing` | `cb85e67160010237c7164e9ada30683136aeac0a` |
+| #500 | `client-cancel-refused-read-unreached` | `927c5847f592b49139a73b2df4edefc2b4b13fc3` |
+| #501 | `tests-lease-revokes-reach-workers` | `52c17536ce65cec8f9b90b89fe57bd3e2fcb25c3` |
+| #502 | `logfmt-tests-for-thread-order-the-exit` | `845f54d233fc5e9877f3935ccce0adfabcef52ea` |
+| #503 | `daemon-keep-nix-s-colour-codes-out` | `278d9e6654c722e68227039f7f863c7bac943eec` |
+| #504 | `revoke-a-kept-build-once-uncalled-while` | `a233e215a257c2f7d3ce5cf2af2263d433a3a019` |
+| #505 | `tests-the-takeover-across-a-rollback-an` | `9fdaae2e0e16c45507ff3c8147b074fdff72801a` |
+| #506 | `takeover-a-reload-from-a-process-that` | `4bf076c48c339264c5964603c84e743bb022a975` |
+| #507 | `takeover-the-daemon-checks-that-the-manager` | `67f3cb33ea0025de8ec9906019d4de4bbec3c3f6` |
+| #508 | `tests-a-build-followed-across-a-takeover` | `67d15bca8e1e7f731f39b46239c1aa6278dc6250` |
+| #509 | `tests-a-stop-after-a-takeover-drains` | `8158334c2820aecbdd05c7d99ca07a7b3939ed4a` |
+| #510 | `daemon-give-a-fetch-back-when-the` | `49309d174bd781dd65a9256c1e0f69b9d6d559bf` |
+| #511 | `daemon-stop-accepting-before-an-idle-exit` | `3f79c42d8ac47438c104a4c7dd2d969cca7860ec` |
+| #512 | `daemon-stop-accepting-before-an-idle-exit-acceptor` | `8c84c6e7f2e65e3e486cba026036c81a630734f7` |
+| #513 | `daemon-a-quota-exceeded-is-a-full` | `d1f754dfc29e0c39e23a00542013219ddc65c81c` |
+| #514 | `daemon-a-store-with-no-inode-or` | `56a320c500702587902723370ac7e8b44a53d275` |
+| #515 | `daemon-a-full-builder-answers-a-path` | `866c807839ff2df6d735762805cddab0a44b1451` |
+| #516 | `scheduler-log-a-held-build-revoked-at` | `7fd41918fb542b02a20379d6fe24f67cfe69555c` |
+| #517 | `daemon-name-a-build-s-client-session` | `ae601caa25bcff8906bf62793023600517dd9480` |
+| #518 | `client-sort-the-paths-the-daemon-lacks` | `d66ec4bd6734377fe1ce0bf96cf6862c49337910` |
+| #519 | `client-name-a-floating-derivation-s-outputs` | `1846dc17e56a5209328c7f11e631ff972c895c49` |
+| #520 | `client-ask-querymissing-s-validity-in-batches` | `2564ec334ddb897096fdfc2d151bac1746c217a1` |
+| #521 | `tests-wait-on-events-not-deadlines-bound` | `bbd2be3e44a4086ce02dd17a114e3ddd7d77c79f` |
+| #522 | `client-ask-every-queryvalidpaths-for-this-client` | `80615b5a809b74d1d2070a8b458ef2960defc0c0` |
+| #523 | `tests-wait-for-a-vm-s-port` | `594e6a301758eafba8a7e7bb55c1b33b2e6ef6fd` |
+| #524 | `tests-lease-chains-through-a-tribuchet-hub` | `98024c1f589ce645af79c7f6b40db2594fc26471` |
+| #525 | `scheduler-client-read-and-send-the-refused` | `b7fd89e81d697a413631ebb777f9b77c0ba99b91` |
+| #526 | `takeover-a-reload-exits-with-the-verdict` | `897af943974919ab11d901345b7997e792fa18e6` |
+| #527 | `tests-a-bounced-job-s-placements-do` | `8d8352c96baa33759a3d36a0a238a048b03dda3a` |
+| #528 | `tests-find-a-build-log-waiting-on` | `2543fb2b9984431d4c01ca34921e4c07ce715acd` |
+| #529 | `builder-settle-a-placement-nobody-claims-from` | `228af94636a42c40ffec9feab19a10beb5044d7b` |
+| #530 | `tests-a-placement-nobody-claims-is-settled` | `f4d69e5744a459fbc0c041b53b23fa65c2595dd7` |
+| #531 | `builder-count-an-attached-call-from-its` | `254f5ed5021679f86e6a0d6ede55c27149d90357` |
+
+## Other heads
+
+| Head sha | Subject |
+| --- | --- |
+| `028703a599d6e9b690e18ded4131352ba6b50383` | tests: the client binds the plugin's grpc-linger |
+| `04e7640e728e1980dd237c3498e1528df5ab7e36` | takeover: the daemon checks that the manager adopted it before it serves |
+| `0acae39e368fe5eaef0615fcd1f5c50863c125c5` | daemon: print a fatal error without nix's colour codes |
+| `188c3f58b2cb318fa1d24c0bbcf3f56870a6aa98` | tests: a placement nobody claims is settled from the node's store |
+| `1e22beb10a1fb8db2c8bfe2b4ab4d5878eb03158` | daemon: stop accepting before an idle exit, with the takeover's acceptor |
+| `1ef8bbbf3939421f5ec3938cce04446ac918b2e8` | daemon: stop accepting before an idle exit |
+| `2da87469eaefb6744c57c295e0f4bd760429c6e1` | tests: a stop after a takeover drains both generations' builds |
+| `336d4c39750b320476361811871392d967732e4f` | daemon: stop accepting before an idle exit |
+| `35af75b7a0b2f8fc6fd6ef930de7294a2a180fe7` | builder: settle a placement nobody claims from the node's own store |
+| `37395bcfc83a7e137169e498eaa4999325fc2154` | tests: a build followed across a takeover outlives the old linger |
+| `3afe8eac794bbad2766f4cd208534122671f34dd` | client: a worker out of space answers, it does not cut an upload |
+| `3b875825d9b94ccc7d9cd4f0dbc0955e59f5bcbf` | tests: the stats series waits end by a deadline |
+| `51ecd0619e2a71aeeb34e8b53130f0b4f52f9011` | takeover: the daemon checks that the manager adopted it before it serves |
+| `5a7f7ff03ffdd219de8e261cb6d9bd6a466887db` | lease-test: the chain's held builds fit the worker, and their waits end |
+| `664e31bd4767854d690b5891604b9b16b0382c58` | takeover: the daemon checks that the manager adopted it before it serves |
+| `70397998d94d3000357a8ab0c3ecaa44ac0dcd87` | client: a worker's full disk is an answer, not a cut |
+| `7a7455b8a0df208ce9ff6d7f69c996d17dfad6eb` | tests: a build followed across a takeover outlives the old linger |
+| `7e69c8c89f9de5a954476cd90d58126a04674f8b` | tests: lease chains through a Tribuchet hub and worker |
+| `8864df91550dd83ad01b67fe2fe02b5338f0407f` | tests, docs: a full worker still names an input the cache lost |
+| `889a68da69b7b3972d4dcbbb1da334714060f79e` | daemon: stop accepting before an idle exit |
+| `8a9c27ab297bd5699018edab25a6e198bfc92d63` | tests: a call is answered while the daemon's stderr is full |
+| `90ee5d186530987eb16a843b2f10288fb9c9f095` | daemon: stop accepting before an idle exit, with the takeover's acceptor |
+| `921b6c329f5420c765c9e0b639e23ebed1b1b672` | tests: a reconnect keeps its build, a late Done its new placement |
+| `a0350f6b263edf75f94caaf050a1b135133ac978` | takeover: the daemon checks that the manager adopted it before it serves |
+| `a4e54dc4a61b06180bc7ebf95337c0e4d4048475` | daemon: stop accepting before an idle exit, with the takeover's acceptor |
+| `a7330cff2eaf62999611e735b058fc65cd2dee41` | tests, docs: a full worker still names an input the cache lost |
+| `ac9bdbacc1bd07e6a57de2d1db4c407d173bf43a` | docs: a lease keeps a build in whatever state it is |
+| `c950154f57ddf20e9af2b6b109e7a179bbd58883` | proto: a lingering build stays assigned and running |
+| `cfdbada497a093a9cb21fb0164fc002504f1fc3c` | tests: a machines file that cannot be reached is unreadable |
+| `da04077e5253385313180381600467b81ba78af1` | tests: the takeover across a rollback, an idle exit and a crash |
+| `ef07904fdb6e18013451330fef54e96bff44b393` | client: a server that accepted a call was reached |
+| `f1228467e9857e72964bf0bd6bb34a787c671351` | tests: bench-latency asserts round-trip steps, not wall time |
+| `f194e3af4b3426d6cefd6ef97b60bb5e5d35d233` | client: a worker's full disk is an answer, not a cut |
+
+## History up to the landing merge
+
+Up to `b892622e`, this branch is upstream `main` with this fork's topic branches merged into it, one `git merge --no-ff` per branch, in the order below. Each topic branch is its own unit. A row whose branch is now a draft above has a later head there; the row keeps the head it merged.
 
 Each topic branch is a linear stack of commits on upstream `main`, or on the topic it depends on ("Stacked on"). A topic that depends on two or more topics sits on a merge of them; the reason is in the table. When two independent topics touch the same lines, the integration merge of the later one resolves it, and that merge commit's message names the files.
 
@@ -113,7 +333,7 @@ Base `main` commit: `01cabbdb45165d355cae4e0c16053d0581dfba71`
 
 The `integration: describe the merged branches` commit only adds or updates this file and `maintainers/integration-status.sh`.
 
-`maintainers/integration-status.sh [<integration commit>]` checks this file against that commit's history: the base is in `origin/main`; each merge above the base is the next row, upstream `main` merge or second merge named above, at the head named for it, and nothing named lacks its merge; each upstream `main` merged is in `origin/main`; every other commit above the base is an `integration: describe the merged branches` commit that changes only this file and the script, or a commit whose subject is listed under "Reverts" below. Each row's head must be its branch's `fork` tip; a local branch elsewhere is only noted (fetch first; it does not use the network). It exits 1 on any difference.
+`maintainers/integration-status.sh [<integration commit>]` checks this file against that commit's history: the base is in `origin/main`; each merge above the base but the landing merge is the next row, upstream `main` merge or second merge named above, at the head named for it, and nothing named lacks its merge; each upstream `main` merged is in `origin/main`; every other commit above the base is an `integration: describe the merged branches` commit that changes only this file and the script, or a commit whose subject is listed under "Reverts" below. The landing merge is the merge whose first parent is the one named above; its second parent must hold the upstream `main` named there (which must be in `origin/main`) and every head under "Drafts" and "Other heads", and each merge on its first-parent line above that upstream `main` must take only commits one of them holds. Each row's and each draft's head must be its branch's `fork` tip, except a row whose branch is a draft; a local branch elsewhere is only noted (fetch first; it does not use the network). It exits 1 on any difference. The script checks only that what this file names is held; it does not check that the "Drafts" table is complete or that the landing's upstream `main` is current. Both are checked at each landing, outside the script: the table against the open drafts listed by `gh pr list --repo Mic92/nix-grpc-store --author ConnorBaker --state open`, and the "Landing merge upstream `main`" commit (`9b62e79c` at this landing) against `origin/main` after a fetch.
 
 ## Reverts
 

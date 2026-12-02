@@ -1,5 +1,5 @@
 // A Schedule client as the plugin's (build.cc: scheduleUntilDone, readSchedule):
-// the channel arguments of every client of the daemon, a Call, one Want, and
+// the plugin's channel arguments, a Call, one Want, and
 // then a wait on the stream until it ends, with nothing more to send. One line
 // per event on stdout, for client-keepalive-test.py. With a system no worker
 // offers, the Want waits unplaced: one Unplaceable, then nothing either way.

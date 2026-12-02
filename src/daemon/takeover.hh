@@ -1,33 +1,24 @@
 #pragma once
 // Hands a socket-activated daemon over to its next generation inside the
-// same systemd unit, for a node that is its own scheduler's only builder:
-// draining there would refuse every new build until the slowest running one
-// is done, since nobody else takes them, and systemd starts no second process
-// of the unit from the socket while the old one lives.
+// same systemd unit. `systemctl reload` runs the new generation as ExecReload
+// with the main process's PID. It forks twice (Detached): the parent is
+// systemd's control process and exits once the takeover is done, the
+// grandchild goes on as the daemon.
 //
-// `systemctl reload` runs the new generation as ExecReload with
-// `--take-over $MAINPID`. It forks twice (Detached): the parent is systemd's
-// control process and exits once the takeover is done, the grandchild goes on
-// as the daemon, and the child between them leaves at once, so that the
-// daemon becomes a child of systemd's manager. systemd treats a main process
-// that is not its child as an alien: on stop it does not wait for it to exit
-// but goes on to SIGKILL, which KillMode=mixed sends to the whole unit.
-//
-// The daemon connects to the main process (Predecessor -> Offer), which stops
-// accepting and sends the listening sockets plus the sd_notify environment
-// systemd gave it. When the daemon serves, it says so. The old process then
-// makes it the unit's main process (MAINPID=), and once systemd has read that
-// and the new one still lives, drains as an ordinary process of the unit;
-// otherwise it serves on. The connection between the two stays open for as
-// long as the old process lives: a Link. systemd kills the rest of the unit
-// (KillMode=mixed) as soon as the main process exits, so the main process
-// neither idles out nor stops while any older generation lives. With its
-// confirmation the old process passes on its links to the older generations
-// still alive, so the new main process watches each of them itself, and a
-// generation that is no longer the main process exits once it has drained,
-// whatever older generations still build. Only if the successor said it
-// watches them: one that predates links (a rollback) watches its
-// predecessor alone, which then waits for the older generations as before.
+// The daemon connects to the main process (Predecessor -> Offer), which sends
+// its listening sockets and the sd_notify environment systemd gave it. When
+// the daemon serves, it says so. The old process then makes it the unit's
+// main process (MAINPID=) and, once systemd has read that and the new one
+// still lives, confirms; otherwise it serves on. The connection between the
+// two stays open for as long as the old process lives: a Link. systemd kills
+// the rest of the unit (KillMode=mixed) as soon as the main process exits, so
+// the main process neither idles out nor stops while any older generation
+// lives. With its confirmation the old process passes on its links to the
+// older generations still alive, so the new main process watches each of
+// them itself, and a generation that is no longer the main process exits once
+// it has drained, whatever older generations still build. Only if the
+// successor said it watches them: one that predates links (a rollback)
+// watches its predecessor alone, which then waits for the older generations.
 
 #include <chrono>
 #include <cstdint>
@@ -43,13 +34,17 @@ namespace nixgrpc::takeover {
 
 class Detached;
 
-#ifdef __linux__
-constexpr bool supported = true;
-#else
-constexpr bool supported = false;
-#endif
+// How long a successor may take to serve. systemd's timeout for the reload
+// ends only the control process, not a daemon that hangs.
+constexpr std::chrono::seconds readyPatience{120};
+// How long the old process may take to confirm.
+constexpr std::chrono::seconds okPatience{30};
+// How long the old process may take to send its sockets. A reload without a
+// timeout (TimeoutStartSec=infinity) would otherwise leave the successor
+// waiting for good on an old process that hangs.
+constexpr std::chrono::seconds socketsPatience{30};
 
-// The main process's side. The serve loop drives it, from one thread.
+// The main process's side, driven from one thread.
 class Offer
 {
 public:
@@ -58,9 +53,9 @@ public:
 
     enum class Event : uint8_t {
         none,      // nothing happened within the timeout
-        requested, // a process of this unit asks: send() or reject()
-        ready,     // it serves now: accept() or reject()
-        gone,      // it left or did not get ready in time: reject() and serve again
+        requested, // a process of this user and unit asks: send() or reject()
+        ready,     // it serves now: makeMain(), then accept() or reject()
+        gone,      // it left or did not get ready in time: reject()
     };
 
     auto wait(std::chrono::milliseconds timeout) -> Event;
@@ -71,46 +66,43 @@ public:
         return peerPid;
     }
 
-    // After `ready`: whether the successor watches the links accept()
-    // passes it. One that predates links does not.
+    // After `ready`: whether the successor watches the links accept() passes
+    // it. One that predates links does not.
     [[nodiscard]] auto peerWatchesOlder() const -> bool
     {
         return watchesOlder;
     }
 
-    void send(const std::vector<int> & fds, std::string_view env);
+    void send(const std::vector<int> & fds, std::string_view env, std::chrono::milliseconds patience = readyPatience);
     // After `ready`: asks systemd to make the successor the unit's main
-    // process and waits up to `timeout` (negative: no limit) until systemd
-    // has read that. True if the successor lives then, so it lived when
-    // systemd checked it. False if it is gone, which systemd refuses, so this
-    // one is still the main process: reject() and serve on.
+    // process and waits up to `timeout` until systemd has read that. True if
+    // the successor lives then, so it lived when systemd checked it. False if
+    // it is gone, which systemd refuses, or if systemd did not answer.
     auto makeMain(std::chrono::milliseconds timeout) -> bool;
-    // Confirms to the successor that it is the main process now, passing
-    // it `older`, this process's links that still live. The connection
-    // stays open until this process exits.
-    void accept(const std::vector<int> & older);
+    // Confirms to the successor that it is the main process now, passing it
+    // `older`, this process's links that still live.
+    void accept(const std::vector<int> & older = {});
     void reject();
 
 private:
-    auto peerGone() -> bool;
-
-    enum class State : uint8_t {
-        idle,
-        asked,
-        sent,
-        done,
-    };
-
     nix::AutoCloseFD listener;
     nix::AutoCloseFD conn;
     pid_t peerPid = 0;
+    bool sent = false;
     bool watchesOlder = false;
-    State state = State::idle;
     std::chrono::steady_clock::time_point deadline;
 };
 
-// A connection to an older generation of this unit, open for as long as
-// that generation lives.
+// Whether a generation may not end while an older one lives: it is the main
+// process (`handedTo` is null), or it handed over (`handedTo` is the offer it
+// accepted on) to a successor that predates links and watches it alone.
+inline auto mustOutliveOlder(const Offer * handedTo) -> bool
+{
+    return handedTo == nullptr || !handedTo->peerWatchesOlder();
+}
+
+// A connection to an older generation of this unit, open for as long as that
+// generation lives.
 class Link
 {
 public:
@@ -140,8 +132,11 @@ class Predecessor
 {
 public:
     // Connects to main process `pid` and receives what Offer::send() sent.
-    // Throws if systemd gives up on `reload`, if any, meanwhile.
-    explicit Predecessor(pid_t pid, const Detached * reload = nullptr);
+    // Throws if nothing listens there, as with a main process from before
+    // takeovers, which then serves on, or if systemd gives up on `reload`,
+    // if any, meanwhile, or if the sockets do not come within `patience`.
+    explicit Predecessor(
+        pid_t pid, const Detached * reload = nullptr, std::chrono::milliseconds patience = socketsPatience);
 
     [[nodiscard]] auto fds() const -> const std::vector<int> &
     {
@@ -159,9 +154,9 @@ public:
     }
 
     // We serve. Returns once the predecessor has made us the main process,
-    // with the links to the predecessor and to the older generations it
-    // passed on.
-    auto ready() -> std::vector<Link>;
+    // with the links to it and to the older generations it passed on;
+    // throws if it has not within `patience`.
+    auto ready(std::chrono::milliseconds patience = okPatience) -> std::vector<Link>;
 
 private:
     pid_t pid_;
@@ -171,21 +166,17 @@ private:
 };
 
 // The forks for ExecReload, before any thread exists. The parent is systemd's
-// control process: it exits with what the daemon reports. The daemon, its
-// grandchild, returns. systemd kills only the control process of a reload
-// that runs out of time; the daemon then gives up. PR_SET_PDEATHSIG cannot
-// tie it to the control process, whose child it no longer is. A thread
-// watching for it would have to start after sandbox::apply, which refuses to
-// confine threads that already run, and so after the wait for the sockets,
-// where a reload most likely runs out of time. Instead that wait watches the
-// control process, and the daemon checks again before it says it serves; a
-// daemon that hangs in between is not ended.
+// control process: it exits with what the daemon reports, with failure if
+// the daemon ends without a report. The daemon, its grandchild, returns;
+// the child between them leaves at once, so that the daemon becomes a child
+// of systemd's manager: systemd does not wait on stop for a main process that
+// is not.
 class Detached
 {
 public:
     Detached();
-    // Hangs up once the control process is gone: for Predecessor to watch
-    // while it waits.
+    // Hangs up once the control process is gone, as when systemd gives up on
+    // the reload and kills it.
     [[nodiscard]] auto reloadFd() const -> int
     {
         return reload.get();
@@ -194,9 +185,9 @@ public:
     // a main process only then (see above). Throws if the control process is
     // gone.
     void adopted() const;
-    // Throws if the control process is gone, so a daemon whose reload systemd
-    // gave up on does not take over.
+    // Throws if the control process is gone.
     void ensureReloadWaits() const;
+    // Whether the takeover succeeded: the reload's exit status.
     void report(bool succeeded);
 
 private:
@@ -204,6 +195,7 @@ private:
     nix::AutoCloseFD verdict;
     nix::AutoCloseFD reload;
 };
+
 
 // What systemd told this process about sd_notify, as Offer::send() passes it.
 auto notifyEnv() -> std::string;

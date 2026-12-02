@@ -8,15 +8,15 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <cerrno>
 #include <cstdint>
-#include <cstdio>
+#include <cerrno>
+#include <cstdlib>
 #include <format>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -31,11 +31,16 @@
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/grpcpp.h>
 
+#include <nix/util/terminal.hh>
+
 namespace nixgrpc {
 
 // Quote a value if it contains characters that would break key=value parsing.
-inline auto logfmtValue(std::string_view value) -> std::string
+// Values are plain text: nix colours its messages, the journal wants none.
+inline auto logfmtValue(std::string_view raw) -> std::string
 {
+    auto const plain = nix::filterANSIEscapes(raw, true);
+    std::string_view const value = plain;
     bool needsQuotes = value.empty();
     for (char const chr : value) {
         if (chr == ' ' || chr == '"' || chr == '=' || chr == '\\' || chr == '\n') {
@@ -67,11 +72,10 @@ enum class LogLevel : std::uint8_t { info, debug };
 
 using LogField = std::pair<std::string_view, std::string>;
 
-// Append one logfmt line to `line`: ts=… level=… key=value …, with its
-// newline. Its time is UTC by std::chrono's arithmetic, not gmtime_r: glibc
-// takes its time-zone lock for that, which a child of fork has as the
-// thread that forked found it, held for good if another thread held it then
-// (logfmt-test's aChildForkedWhileTheTimeZoneIsReadLogs).
+// Append one logfmt line to `line`: ts=… level=… key=value …
+// The time is UTC by std::chrono's arithmetic, not gmtime_r: glibc takes its
+// time-zone lock for that, and a child of fork finds that lock held for good
+// if another thread held it at the fork.
 inline void appendLogLine(std::string & line, LogLevel level, std::span<const LogField> fields)
 {
     line += std::format("ts={:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
@@ -85,152 +89,83 @@ inline void appendLogLine(std::string & line, LogLevel level, std::span<const Lo
     line += '\n';
 }
 
-// Our stderr, written by a thread of its own: a write there that its reader
-// holds up (journald under systemd) holds up that thread, and no thread that
-// logs. Lines go out in the order they were queued, so a thread's own lines
-// in the order it logged them. The process's one writer of the lines it logs.
+// The log lines for stderr and, once start() has run, the thread that writes
+// them: a stderr whose reader holds it up then holds up that thread, and no
+// thread that logs. Lines leave in the order they were queued. The queue has
+// no bound: while stderr is held up it grows by every line logged.
 class StderrLines
 {
 public:
     // Never destroyed: a static destructor may still log.
     static auto get() -> StderrLines &
     {
-        static auto * const lines = [] -> StderrLines * {
-            auto * const made = new StderrLines; // NOLINT(cppcoreguidelines-owning-memory): never freed
-            instance = made;
-            return made;
-        }();
+        static auto * const lines = new StderrLines; // NOLINT(cppcoreguidelines-owning-memory): never freed
         return *lines;
     }
 
-    // `line` ends in its newline.
-    void add(std::string line)
+    // `text` is whole lines, each with its newline. It is written as it
+    // is, by its length.
+    void add(std::string text)
     {
         std::unique_lock lock(mutex);
-        // While stopWriter lets the writer go, a line waits: one that started
-        // a writer then would build it where the one being let go still is.
-        // It sleeps on `retiring` itself, not the queue's lock, for as long
-        // as the writer takes to write what is queued and end: while
-        // stderr's reader holds stderr up, as long as that. The one caller
-        // of stopWriter runs before the sandbox, at startup, with no other
-        // thread logging. That it sleeps, rather than spins, is what lets a
-        // waiter that will never be woken be told from one that is slow
-        // (aChildForkedWhileTheWriterGoesLogs finds such a child asleep on a
-        // futex); no test tells a sleeping waiter from a spinning one that
-        // is woken in time.
-        while (retiring) {
-            lock.unlock();
-            retiring.wait(true);
-            lock.lock();
-        }
-        if (closed) {
-            // Exiting: written here, after every line queued before.
-            drained.wait(lock, [&] -> bool { return written >= pushed; });
-            put(line);
+        if (!running) {
+            // No writer, not yet or no more: written by its caller, one
+            // write at a time, after every line queued before.
+            put(text);
             return;
         }
-        if (writer == nullptr) {
-            try {
-                start();
-            } catch (std::system_error &) {
-                // No thread for a writer (EAGAIN, at a limit of threads): the
-                // line is written by its caller, as each was before there was
-                // a writer, and holds up its caller while stderr's reader
-                // holds it up. None is queued: the writer goes only once what
-                // was queued is written, and a child of fork has none of its
-                // parent's.
-                put(line);
-                ++pushed;
-                ++written;
-                return;
-            }
-        }
-        lines.push_back(std::move(line));
+        lines.push_back(std::move(text));
         ++pushed;
         lock.unlock();
         queued.notify_one();
     }
 
-    // Returns once every line queued before it is written: however long our
+    // Returns once every line queued before it is written, however long
     // stderr's reader holds it up.
-    void flush() noexcept
+    void flush()
     {
         std::unique_lock lock(mutex);
-        auto const target = pushed.load();
-        drained.wait(lock, [&] -> bool { return written >= target; });
+        drained.wait(lock, [target = pushed.load()] -> bool { return written >= target; });
     }
 
-    // Writes what is queued and lets the writer go; the next line starts
-    // another: for the sandbox, which wants the process to have one thread
-    // when it applies, since a thread already running would escape it. A
-    // line logged meanwhile waits for it to be done, then starts a writer.
-    void stopWriter() noexcept
+    // Once. A normal exit then writes what is queued before it goes on.
+    // The thread first: if it cannot be made, lines stay with their callers.
+    void start(std::chrono::milliseconds crashGrace)
     {
-        std::thread * running = nullptr;
-        pid_t tid = 0;
-        {
-            std::unique_lock lock(mutex);
-            drained.wait(lock, [&] -> bool { return written >= pushed; });
-            running = std::exchange(writer, nullptr);
-            tid = writerTid;
-            retiring = true;
-        }
-        queued.notify_all();
-        if (auto * const hook = whileWriterGoes.load()) {
-            hook();
-        }
-        if (running != nullptr) {
-            running->join();
-            std::destroy_at(running);
-            // A joined thread can still be listed while the kernel finishes
-            // its exit, and the sandbox counts the listed ones.
-            auto const task = "/proc/self/task/" + std::to_string(tid);
-            while (tid != 0 && ::access(task.c_str(), F_OK) == 0) {
-                std::this_thread::yield();
-            }
-        }
-        {
-            std::scoped_lock const lock(mutex);
-            retiring = false;
-        }
-        retiring.notify_all();
-    }
-
-    // For tests only: called by stopWriter once it has told the writer to
-    // go, before it joins it, where a line logged by another thread would
-    // find no writer.
-    static inline std::atomic<void (*)()> whileWriterGoes = nullptr;
-
-    // How many polls of a crash's wait may pass with no line written
-    // before the wait gives up: a choice, not a measurement. A test that
-    // reads what a crash writes lengthens it, so that it is not failed by
-    // being held off the CPU.
-    static constexpr int defaultCrashPatience = 1000;
-    static inline std::atomic<int> crashPatience = defaultCrashPatience;
-
-    // On a fatal signal, from its handler: waits as flush does, for the
-    // writer to write what was queued before, but only while it writes. A
-    // crash must end the process: one whose stderr's reader holds it up for
-    // good, or that left a lock the writer needs held for good (an abort
-    // inside malloc keeps its arena's lock, and the writer frees lines the
-    // crashing thread allocated), would otherwise wait for good, and never
-    // dump its core nor be restarted. So the wait gives up after
-    // crashPatience polls of a millisecond with no line written, and what is
-    // left in the queue is lost. Only atomics and poll: what a signal
-    // handler may use.
-    static void flushOnCrash() noexcept
-    {
-        auto const * const self = instance.load();
-        if (self == nullptr) {
+        std::scoped_lock const lock(mutex);
+        try {
+            writer = std::thread([this] -> void { write(); });
+        } catch (std::system_error &) {
+            // No thread for a writer (EAGAIN, at a limit of threads): each
+            // line is written by its caller, as before the writer starts.
             return;
         }
-        auto const target = self->pushed.load();
-        auto last = self->written.load();
-        int const patience = crashPatience.load();
-        for (int idle = 0; last < target && idle < patience;) {
+        running = true;
+        crashTicks = crashGrace.count();
+        static_cast<void>(std::atexit([] -> void { get().close(); }));
+        // A child of fork has neither the writer nor the lines queued: they
+        // are its parent's. It writes its own lines itself.
+        static_cast<void>(::pthread_atfork(
+            [] -> void { get().mutex.lock(); }, [] -> void { get().mutex.unlock(); }, [] -> void { get().forked(); }));
+    }
+
+    // From a fatal signal's handler: waits for the writer to write what was
+    // queued, but only while it writes. A crash must end the process, and
+    // stderr's reader can hold the writer up for good, as can a lock the
+    // thread that crashed holds. So the wait gives up after one look for
+    // each millisecond of `crashGrace` with no line written, and a line
+    // written starts the count again: a reader that reads on holds the crash
+    // up for as long as it reads. The looks are at least a millisecond
+    // apart. What is queued then is lost. Only atomics and poll, which a
+    // signal handler may use.
+    static void flushOnCrash() noexcept
+    {
+        auto const target = pushed.load();
+        auto last = written.load();
+        for (auto left = crashTicks.load(); last < target && left > 0;) {
             static_cast<void>(::poll(nullptr, 0, 1));
-            auto const now = self->written.load();
-            idle = now != last ? 0 : idle + 1;
+            auto const now = written.load();
+            left = now != last ? crashTicks.load() : left - 1;
             last = now;
         }
     }
@@ -238,74 +173,52 @@ public:
 private:
     StderrLines() = default;
 
-    static inline std::atomic<StderrLines *> instance = nullptr;
+    static inline std::atomic<uint64_t> pushed = 0;
+    static inline std::atomic<uint64_t> written = 0;
+    static inline std::atomic<int64_t> crashTicks = 0;
 
     std::mutex mutex;
     std::condition_variable queued;
     std::condition_variable drained;
     std::deque<std::string> lines;
-    std::atomic<uint64_t> pushed = 0;
-    std::atomic<uint64_t> written = 0;
-    std::atomic<pid_t> writerTid = 0;
+    bool running = false;
     bool closed = false;
-    std::atomic<bool> retiring = false;
-    // Started with the first line, in writerBytes: a child of fork, which
-    // has no such thread, drops it without destroying it (that would end the
-    // process) and without leaking it.
-    alignas(std::thread) std::array<std::byte, sizeof(std::thread)> writerBytes{};
-    std::thread * writer = nullptr;
-
-    // Under the lock.
-    void start()
-    {
-        static bool const once = [] -> bool {
-            // Normal exit (exit, or a return from main) writes what is queued.
-            static_cast<void>(std::atexit([] -> void { get().close(); }));
-            // A child of fork has neither the writer nor its lines: they are
-            // its parent's. One that goes on logging starts its own.
-            static_cast<void>(::pthread_atfork(
-                [] -> void { get().mutex.lock(); },
-                [] -> void { get().mutex.unlock(); },
-                [] -> void { get().forked(); }));
-            return true;
-        }();
-        static_cast<void>(once);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): storage for the one writer
-        writer = std::construct_at(reinterpret_cast<std::thread *>(writerBytes.data()), [this] -> void { write(); });
-    }
+    std::thread writer;
 
     // With write(2), not stdio: while our stderr's reader holds this up, it
     // holds no lock another writer of stderr would wait for, so a thread that
     // waits for stderr sleeps in a write of its own. A line that cannot be
-    // written is lost, as fputs loses it.
-    static void put(std::string_view line) noexcept
+    // written is lost, as fwrite loses it.
+    static void put(std::string_view text) noexcept
     {
-        while (!line.empty()) {
-            auto const wrote = ::write(STDERR_FILENO, line.data(), line.size());
+        while (!text.empty()) {
+            auto const wrote = ::write(STDERR_FILENO, text.data(), text.size());
             if (wrote < 0 && errno == EINTR) {
                 continue;
             }
             if (wrote <= 0) {
                 return;
             }
-            line.remove_prefix(static_cast<size_t>(wrote));
+            text.remove_prefix(static_cast<size_t>(wrote));
         }
     }
 
     void write()
     {
+#ifdef __linux__ // macOS names only the calling thread, with one argument
         static_cast<void>(::pthread_setname_np(::pthread_self(), "log-writer"));
-        writerTid = ::gettid();
+#endif
         std::unique_lock lock(mutex);
         for (;;) {
-            queued.wait(lock, [&] -> bool { return !lines.empty() || closed || retiring; });
+            queued.wait(lock, [this] -> bool { return !lines.empty() || closed; });
             if (lines.empty()) {
+                running = false;
                 return;
             }
-            std::string const line = std::move(lines.front());
+            std::string const text = std::move(lines.front());
             lines.pop_front();
             lock.unlock();
-            put(line);
+            put(text);
             lock.lock();
             ++written;
             drained.notify_all();
@@ -314,47 +227,37 @@ private:
 
     void close()
     {
-        std::thread * running = nullptr;
         {
             std::scoped_lock const lock(mutex);
             closed = true;
-            running = writer;
         }
         queued.notify_all();
-        if (running != nullptr) {
-            running->join();
+        if (writer.joinable()) {
+            writer.join();
         }
     }
 
-    // In the child of fork, whose one thread forked while it held the lock.
+    // In the child of fork, whose one thread forked holding the lock.
     void forked()
     {
         lines.clear();
         written = pushed.load();
-        writer = nullptr;
-        writerTid = 0;
-        // A fork while stopWriter let the writer go: the child has no
-        // writer to wait for, and its lines would wait for good
-        // (logfmt-test's aChildForkedWhileTheWriterGoesLogs).
-        retiring = false;
-        // POSIX leaves the state of a mutex or condition variable undefined
-        // in the child of fork. The mutex was locked by the fork's prepare
-        // handler, in the thread that forked; the condition variables may
-        // count the parent's waiters (its writer on `queued`, a flush on
-        // `drained`), to whom glibc's group switching could give a child's
-        // wakeup, or hold their internal lock as another thread left it.
-        // All anew. No test fails with the condition variables kept
-        // (aForkedChildsWriterWakes passes either way on this glibc).
+        running = false;
+        // The parent's thread: dropped, neither joined nor destroyed.
+        std::construct_at(&writer);
+        // A condition variable may count the parent's waiters, or hold its
+        // internal lock as a thread of the parent left it in a notify: anew,
+        // for the exit's notify.
         std::construct_at(&queued);
         std::construct_at(&drained);
-        std::construct_at(&mutex);
+        mutex.unlock();
     }
 };
 
-// Queues `line`, which ends in its newline, for our stderr.
-inline void logText(std::string line)
+// Hands `text` to the log writer: whole lines, each with its newline.
+inline void logText(std::string text)
 {
-    StderrLines::get().add(std::move(line));
+    StderrLines::get().add(std::move(text));
 }
 
 // Emit one logfmt line on stderr. Formatted now, so its time is the event's.
@@ -370,46 +273,47 @@ inline void logLine(LogLevel level, std::initializer_list<LogField> fields)
     logLine(level, std::span<const LogField>(fields.begin(), fields.size()));
 }
 
-// Writes what is queued and lets the log writer go, so that the process has
-// no thread of its own but the caller's; the next line starts another writer.
-inline void stopLogWriter() noexcept
-{
-    StderrLines::get().stopWriter();
-}
-
-// Returns once every line logged before it is on our stderr.
-inline void flushLog() noexcept
+// Returns once every line logged before it is on stderr.
+inline void flushLog()
 {
     StderrLines::get().flush();
 }
 
-// Leaves the process at once, as std::_Exit does, once every line logged
-// before is on our stderr.
+// Leaves at once, as std::_Exit does, once every line logged before is on
+// stderr.
 [[noreturn]] inline void exitLogged(int status) noexcept
 {
     flushLog();
     std::_Exit(status);
 }
 
-// On a fatal signal, the lines logged before it go out first: a crash leaves
-// them, as it did while each line was written by its caller. The signal then
-// takes its course: its previous action again, raised anew unless the fault
-// itself raises it again: one the kernel raised (si_code > 0) recurs once the
-// handler returns, with its own siginfo, but for a memory error that needs no
-// action (BUS_MCEERR_AO), which is raised anew. The handler runs on the
-// crashing thread's stack: a thread that overflowed its stack has none for
-// it, and dies at once, without what is queued.
-inline void flushLogOnCrash()
+// Starts the thread that writes the lines logged from now on; until then
+// each is written by its caller. From now on a normal exit writes the lines
+// logged before it goes on, and so does one of five fatal signals, while
+// they are written: until `crashGrace` or somewhat longer passes with no
+// line written. The signal then takes its previous action: raised anew,
+// unless the fault itself recurs, with its own siginfo, once the handler
+// returns, as one the kernel raised (si_code > 0) does but for a memory
+// error that needs no action (BUS_MCEERR_AO). Call it once, where a thread
+// may start: the sandbox refuses to apply once a second thread runs.
+inline void startLogWriter(std::chrono::milliseconds crashGrace)
 {
+    StderrLines::get().start(crashGrace);
     static std::array<struct sigaction, NSIG> previous{}; // NOLINT(misc-include-cleaner): <signal.h>
     for (int const sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) {
         struct sigaction act{};
         act.sa_flags = SA_SIGINFO;
-        act.sa_sigaction = [](int sig, siginfo_t * info, void *) -> void {
+        act.sa_sigaction = [](int signo, siginfo_t * info, void *) -> void {
             StderrLines::flushOnCrash();
-            sigaction(sig, &previous.at(static_cast<size_t>(sig)), nullptr);
-            if (info == nullptr || info->si_code <= 0 || (sig == SIGBUS && info->si_code == BUS_MCEERR_AO)) {
-                static_cast<void>(::raise(sig));
+            sigaction(signo, &previous.at(static_cast<size_t>(signo)), nullptr);
+            bool const recurs = info != nullptr && info->si_code > 0;
+#ifdef __linux__ // macOS has no memory error that needs no action
+            bool const needsNoAction = signo == SIGBUS && info != nullptr && info->si_code == BUS_MCEERR_AO;
+#else
+            bool const needsNoAction = false;
+#endif
+            if (!recurs || needsNoAction) {
+                static_cast<void>(::raise(signo));
             }
         };
         sigemptyset(&act.sa_mask);

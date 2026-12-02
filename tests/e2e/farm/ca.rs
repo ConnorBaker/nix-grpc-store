@@ -1,88 +1,100 @@
-//! Floating content-addressed derivations, and a dynamic one, through the
-//! build hook: the client's nix-daemon resolves them and hands the farm one
-//! at a time, and registers the realisations of what the farm built.
+//! Content-addressed derivations through the build hook, which the client
+//! builds into a store of its own with the experimental features they need:
+//! in NIX_CONFIG, so that the hook gets them too.
 
 use super::helpers::*;
 use crate::harness::*;
 
-/// `nix build` of CA's `attr` for `tag` through the build hook, as argv
-/// after `prefix`. The builder offers `ca-derivations`, which nix requires
-/// of a floating content-addressed derivation; an unplaceable build fails
-/// at once.
-fn ca_build(prefix: &[&str], tag: &str, attr: &str) -> Vec<String> {
+const EXPR: &str = "/root/ca.nix";
+const STORE: &str = "/root/ca-client";
+
+/// `nix build` of ca.nix's `attr` for `tag` through the build hook. The
+/// hook's machine supports `ca-derivations`, which nix requires of a
+/// content-addressed derivation; an unplaceable build fails at once.
+fn build_ca(attr: &str, tag: &str) -> Out {
+    write_file(CLIENT, EXPR, include_str!("../ca.nix"));
     let sys = system();
-    let builders = format!("{}&system={sys}&restart-grace=5 {sys} - 4 1 ca-derivations", envoy());
-    let ca = expr("CA");
-    let build = [
-        "nix", "build", "-L", "--print-out-paths", "--no-link", "--max-jobs", "0", "--builders", &builders, "-f",
-        &ca, attr, "--argstr", "tag", tag,
-    ];
-    prefix.iter().chain(&build).map(|arg| arg.to_string()).collect()
-}
-
-/// The output of `ca_build` through the client's nix-daemon.
-fn build_ca(tag: &str, attr: &str) -> String {
-    let built = run(CLIENT, &strs(&ca_build(&["env", "NIX_REMOTE=daemon"], tag, attr)));
-    assert_eq!(built.code, 0, "building {attr} failed: {}", built.combined());
-    built.stdout.trim().to_string()
-}
-
-/// The output path the client's store has a realisation for, of CA's `attr`
-/// for `tag`. Nothing is built for this: a missing one fails.
-fn realised(store: &str, tag: &str, attr: &str) -> String {
-    let ca = expr("CA");
-    let info = run(
+    let builders = format!(
+        "{}&system={sys}&restart-grace=5 {sys} - 4 1 ca-derivations",
+        envoy()
+    );
+    run(
         CLIENT,
         &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations dynamic-derivations impure-derivations",
+            "nix",
+            "build",
+            "-L",
+            "--print-out-paths",
+            "--no-link",
+            "--store",
+            STORE,
+            "--max-jobs",
+            "0",
+            "--builders",
+            &builders,
+            "-f",
+            EXPR,
+            attr,
+            "--argstr",
+            "tag",
+            tag,
+        ],
+    )
+}
+
+/// The output path STORE has a realisation for, of ca.nix's `attr` for
+/// `tag`. Nothing is built for this: a missing one fails.
+fn realised(attr: &str, tag: &str) -> String {
+    let info = succeed(
+        CLIENT,
+        &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
             "nix",
             "store",
             "build-trace",
             "info",
             "--store",
-            store,
+            STORE,
             "-f",
-            &ca,
+            EXPR,
             attr,
             "--argstr",
             "tag",
             tag,
         ],
     );
-    assert_eq!(
-        info.code,
-        0,
-        "no realisation of {attr}: {}",
-        info.combined()
-    );
-    info.stdout
-        .split_whitespace()
-        .last()
-        .unwrap_or_default()
-        .to_string()
+    info.split_whitespace().last().unwrap_or_default().to_string()
 }
 
-fn content(store: &str, path: &str) -> String {
-    succeed(CLIENT, &["nix", "store", "cat", "--store", store, path])
+fn content(path: &str) -> String {
+    succeed(CLIENT, &["nix", "store", "cat", "--store", STORE, path])
         .trim()
         .to_string()
 }
 
-/// The client resolves `b`, on the floating `a`, and the farm builds both.
+/// The client resolves `b`, on the floating `a`, and the farm builds both;
+/// the client's store records the realisations of both.
 #[test]
 fn a_floating_derivation_on_another_is_resolved_by_the_client() {
     farm_ready();
-    // Unchanged: the farm's own planner needs output paths before the build.
+    // The farm's own planner needs output paths before the build.
+    write_file(CLIENT, EXPR, include_str!("../ca.nix"));
     let planned = run(
         CLIENT,
         &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
             "nix",
             "build",
             "--store",
             &envoy(),
             "--eval-store",
-            "auto",
+            STORE,
             "-f",
-            &expr("CA"),
+            EXPR,
             "a",
             "--argstr",
             "tag",
@@ -98,91 +110,71 @@ fn a_floating_derivation_on_another_is_resolved_by_the_client() {
         planned.combined()
     );
 
-    let out = build_ca("fb", "b");
-    assert_eq!(content("auto", &out), "b-a-fb");
-    assert_eq!(realised("auto", "fb", "b"), out);
-    assert_eq!(content("auto", &realised("auto", "fb", "a")), "a-fb");
+    let o = build_ca("b", "fb");
+    assert_eq!(o.code, 0, "{}", o.combined());
+    let out = o.stdout.trim();
+    assert_eq!(content(out), "b-a-fb");
+    assert_eq!(realised("b", "fb"), out);
+    assert_eq!(content(&realised("a", "fb")), "a-fb");
 }
 
+/// The farm builds the floating, text-hashed producer, the floating
+/// derivation it outputs, and the derivation that reads that one's output,
+/// each resolved by the client.
 #[test]
 fn a_dynamic_derivation_is_built_on_the_farm() {
     farm_ready();
-    let out = build_ca("fc", "dynamic");
-    assert_eq!(content("auto", &out), "dynamic-inner-fc");
-    assert_eq!(realised("auto", "fc", "dynamic"), out);
+    let o = build_ca("dynamic", "dyn");
+    assert_eq!(o.code, 0, "{}", o.combined());
+    let out = succeed(
+        CLIENT,
+        &["nix", "store", "cat", "--store", STORE, o.stdout.trim()],
+    );
+    assert_eq!(out.trim(), "dynamic-inner-dyn");
+    assert_eq!(realised("dynamic", "dyn"), o.stdout.trim());
     // The farm built the producer, a derivation byte for byte, and then
     // that floating derivation.
     let inner = succeed(
         CLIENT,
         &[
+            "env",
+            "NIX_CONFIG=extra-experimental-features = ca-derivations",
             "nix",
             "eval",
             "--raw",
             "-f",
-            &expr("CA"),
+            EXPR,
             "inner.drvPath",
             "--argstr",
             "tag",
-            "fc",
+            "dyn",
         ],
     );
-    assert_eq!(realised("auto", "fc", "producer"), inner);
-    assert_eq!(
-        content("auto", &realised("auto", "fc", "inner")),
-        "inner-fc"
-    );
+    assert_eq!(realised("producer", "dyn"), inner);
+    assert_eq!(content(&realised("inner", "dyn")), "inner-dyn");
 }
 
-/// Two nix stores, so two build hooks ask the farm for the same floating
-/// derivation at once: one store's nix-daemon would build it once itself.
-/// Through NIX_REMOTE: a `--store` nix-daemon takes from its client reaches
-/// its build hook too, which then registers the realisations through the
-/// daemon, which requires them signed.
-#[test]
-fn a_second_client_attaches_to_a_floating_build() {
-    farm_ready();
-    let attached = || {
-        WORKERS
-            .into_iter()
-            .map(|w| events(w, "attached"))
-            .sum::<i64>()
-    };
-    let before = attached();
-    let other = "/tmp/ca-other-store";
-    for (unit, store) in [("ca-share1", "daemon"), ("ca-share2", other)] {
-        let remote = format!("NIX_REMOTE={store}");
-        let spawn = ["systemd-run", "--unit", unit, "--setenv", &remote];
-        succeed(CLIENT, &strs(&ca_build(&spawn, "share", "slow")));
-        if unit == "ca-share1" {
-            wait_building(unit);
-        }
-    }
-    retry(&[(CLIENT, "ca-share2")],"the second client attached", || {
-        attached() - before == 1
-    });
-    release_slow();
-    wait_unit_done("ca-share1 ca-share2");
-    for unit in ["ca-share1", "ca-share2"] {
-        assert_unit_success(unit);
-    }
-    assert_eq!(attached() - before, 1);
-    for store in ["auto", other] {
-        assert_eq!(
-            content(store, &realised(store, "share", "slow")),
-            "slow-share"
-        );
-    }
-}
-
-/// nix_grpc_build_info shows the features a builder offers, ca-derivations
-/// among them here.
+/// A builder offers its `system-features` and those its experimental
+/// features add: farm.nix's enable ca-derivations, dynamic-derivations and
+/// recursive-nix.
 #[test]
 fn build_info_shows_the_features_a_builder_offers() {
     farm_ready();
     for w in WORKERS {
-        let info = build_info(w);
-        let ca = features_label(&info).is_some_and(|f| f.split(',').any(|f| f == "ca-derivations"));
-        assert!(ca, "{info}");
+        let set = succeed(w, &["nix", "config", "show", "system-features"]);
+        let mut set = set.split_whitespace().collect::<Vec<_>>();
+        set.extend(["builder-rpc-v0", "ca-derivations", "recursive-nix"]);
+        set.sort_unstable();
+        set.dedup();
+        let label = format!(r#"features="{}""#, set.join(","));
+        let metrics = worker_metrics(w);
+        assert!(
+            metrics
+                .iter()
+                .any(|l| l.starts_with("nix_grpc_build_info{") && l.contains(&label)),
+            "{} lacks {label}: {metrics:?}",
+            w.0
+        );
     }
 }
 
@@ -192,10 +184,13 @@ fn build_info_shows_the_features_a_builder_offers() {
 #[test]
 fn an_impure_derivation_finds_no_builder() {
     farm_ready();
-    let o = run(CLIENT, &strs(&ca_build(&["env", "NIX_REMOTE=daemon"], "impure", "impure")));
+    let o = build_ca("impure", "impure");
     let out = o.combined();
     assert_ne!(o.code, 0, "{out}");
-    assert!(out.contains("offers features {ca-derivations,impure-derivations}"), "{out}");
+    assert!(
+        out.contains("offers features {ca-derivations,impure-derivations}"),
+        "{out}"
+    );
 }
 
 /// A build that requires recursive-nix, which these builders offer for
@@ -204,6 +199,10 @@ fn an_impure_derivation_finds_no_builder() {
 #[test]
 fn a_build_that_requires_recursive_nix_is_placed() {
     farm_ready();
-    let top = build(&envoy(), "recursive", &["--arg", "features", r#"["recursive-nix"]"#]);
+    let top = build(
+        &envoy(),
+        "recursive",
+        &["--arg", "features", r#"["recursive-nix"]"#],
+    );
     assert!(!holders(&top).is_empty(), "{top}");
 }

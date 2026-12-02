@@ -55,9 +55,8 @@ inline auto credentialsFailed(const grpc::Status & status) -> std::optional<std:
     return msg.substr(prefix.size());
 }
 
-// A worker or the balancer restarting under us, not reachable right now, or a
-// worker out of disk. The daemon sends UNAVAILABLE only for those; TLS setup
-// failures are config errors.
+// A worker or the balancer restarting under us, or not reachable right now.
+// The daemon sends UNAVAILABLE only for that; TLS setup failures are config errors.
 inline auto goneAway(const grpc::Status & status) -> bool
 {
     auto const & msg = status.error_message();
@@ -65,34 +64,10 @@ inline auto goneAway(const grpc::Status & status) -> bool
     case grpc::StatusCode::UNAVAILABLE:
         return !credentialsFailed(status) && (transportError(msg) || !tlsRejected(msg));
     case grpc::StatusCode::CANCELLED:
-        // The daemon shut down, exiting idle or handing over to its
-        // successor, before a handler took the call. gRPC words that with
-        // no message or with its default "CANCELLED", as it does our own
-        // cancel: callers rule that out first.
+        // The daemon shut down before a handler took the call. gRPC words
+        // that with no message or with a bare "CANCELLED", as it does our
+        // own cancel: callers rule that out first.
         return msg.empty() || msg == "CANCELLED" || msg.contains("Cancelling all calls");
-    default:
-        return false;
-    }
-}
-
-// What a BuildDerivation, or the upload of its inputs, to the worker a
-// build was assigned to may answer when that worker went away or would not
-// take the call: the build goes to the scheduler again, which may place it
-// on another one.
-inline auto workerLeft(const grpc::Status & status) -> bool
-{
-    // Our own credentials, which no other worker takes either.
-    if (credentialsFailed(status)) {
-        return false;
-    }
-    switch (status.error_code()) {
-    case grpc::StatusCode::FAILED_PRECONDITION: // not expected there (any more)
-    case grpc::StatusCode::ABORTED:             // superseded: the scheduler already sent where to go
-    case grpc::StatusCode::UNAVAILABLE:         // worker gone or failing for a while
-    case grpc::StatusCode::CANCELLED:           // worker shut down (the client's own is checked first)
-    case grpc::StatusCode::UNKNOWN:             // worker died mid-stream ("Stream removed"),
-    case grpc::StatusCode::INTERNAL:            //   or RST_STREAM via the balancer
-        return true;
     default:
         return false;
     }
@@ -105,15 +80,57 @@ inline auto streamBroken(const grpc::Status & status) -> bool
     return !credentialsFailed(status) && status.error_message().contains("Stream removed");
 }
 
-// The call broke or its server left, as opposed to the server answering with
-// an error. A failed publish, or a worker out of space, is an answer: worth a
-// retry elsewhere, but not progress, so the retries end when they stop
-// getting anywhere.
+// A call the server had taken that broke or whose server left, as a worker
+// leaving cuts the uploads it still serves ("Cancelling all calls"), as
+// opposed to the server answering with an error. A failed publish, or a
+// worker out of space, is an answer, whatever the cache client's message
+// after it quotes.
 inline auto cutOff(const grpc::Status & status) -> bool
 {
     auto const & msg = status.error_message();
     return !msg.contains("publish failed") && !msg.contains("out of space: ")
            && (streamBroken(status) || goneAway(status));
+}
+
+// What a call to the worker a build was assigned to may end with when that
+// worker went away or would not take the call: the build goes to the
+// scheduler again. The codes buildAssigned bounces a BuildDerivation on.
+inline auto workerLeft(const grpc::Status & status) -> bool
+{
+    if (credentialsFailed(status)) {
+        return false;
+    }
+    switch (status.error_code()) {
+    case grpc::StatusCode::FAILED_PRECONDITION:
+    case grpc::StatusCode::ABORTED:
+    case grpc::StatusCode::UNAVAILABLE:
+    case grpc::StatusCode::CANCELLED:
+    case grpc::StatusCode::UNKNOWN:
+    case grpc::StatusCode::INTERNAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Runs `upload`, the upload of a build's inputs to its assigned worker,
+// which throws a `Failed` holding the call's `status` when the call fails.
+// Returns the status of a failure by which the worker left (workerLeft), so
+// the caller hands the build back as after the same answer to
+// BuildDerivation, and OK after an upload that went through. Any other
+// failure fails the build.
+template<typename Failed, typename Upload>
+auto uploadOrLeft(const Upload & upload) -> grpc::Status
+{
+    try {
+        upload();
+    } catch (const Failed & failed) {
+        if (!workerLeft(failed.status)) {
+            throw;
+        }
+        return failed.status;
+    }
+    return grpc::Status::OK;
 }
 
 // The pauses of one retry loop, under a deadline.
@@ -152,5 +169,44 @@ struct RetryPolicy
         return !status.ok() && retryable && retryable(status) && !backoff.exhausted();
     }
 };
+
+// The server was there: it answered, or it accepted the call before the
+// call broke. From then on a failure is a restart, not being offline.
+inline auto reached(const grpc::Status & status, bool accepted) -> bool
+{
+    return status.ok() || accepted;
+}
+
+// Calls `attempt` again while it fails with goneAway(), or is cut off after
+// the server accepted the call (`attempt` sets its argument then), and
+// returns the last status. `pause` waits before each retry. The
+// budget runs from the first failure, not the call's start, so a long upload
+// cut off late still gets all of it. The time of a later attempt that was
+// accepted and then cut off does not count either. The pauses always count,
+// so the retries end. `now` and `pause` are the caller's: tests have a clock.
+template<typename Budget, typename Attempt, typename Now, typename Pause>
+auto retryWithin(const Budget & budget, const Attempt & attempt, const Now & now, const Pause & pause)
+    -> grpc::Status
+{
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    for (unsigned retry = 1;; retry++) {
+        bool accepted = false;
+        auto const began = now();
+        auto const status = attempt(accepted);
+        bool const cut = accepted && cutOff(status);
+        if (!goneAway(status) && !cut) {
+            return status;
+        }
+        if (!deadline) {
+            deadline = now() + budget();
+        } else if (cut) {
+            *deadline += now() - began;
+        }
+        if (now() + retryPause(retry) > *deadline) {
+            return status;
+        }
+        pause(status, retryPause(retry));
+    }
+}
 
 } // namespace nixgrpc

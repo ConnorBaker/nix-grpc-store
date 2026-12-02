@@ -1,8 +1,7 @@
 #pragma once
 // The grpc:// Store: class layout. Definitions live in store.cc (setup,
 // errors, tunnel), build.cc (BuildDerivation, farm fan-out) and transfer.cc
-// (path info, NAR upload), all in nix-grpc-store-impl, which the plugin loads
-// when a store is opened. Its configuration is in store-config.hh.
+// (path info, NAR upload).
 
 #include <algorithm>
 #include <cstddef>
@@ -21,6 +20,9 @@
 #include <nix/store/derived-path.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-reference.hh>
+#include <nix/util/configuration.hh>
+#include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
 #include <nix/util/fmt.hh>
@@ -48,20 +50,22 @@
 #include <nix/store/build-result.hh>
 #include <nix/store/remote-store-connection.hh>
 #include <nix/store/remote-store.hh>
+#include <nix/store/store-registration.hh>
 #include <nix/store/worker-protocol.hh>
 // Generic definitions for the std::vector serialiser wrappers, which
 // libnixstore does not instantiate explicitly.
 #include <nix/store/worker-protocol-impl.hh> // IWYU pragma: keep
 #include <nix/util/callback.hh>
 #include <nix/util/file-descriptor.hh>
+#include <nix/util/url.hh>
 #include <utility>
 
 #include "channel.hh"
-#include "store-config.hh"
 #include "executor.hh"
 #include "nix-compat.hh"
 #include "nar-fetcher.hh"
 #include "retry.hh"
+#include "store-config.hh"
 #include "path-info-wire.hh"
 #include "nix_remote.grpc.pb.h"
 #include "nix_remote.pb.h"
@@ -71,8 +75,8 @@ using GrpcStream = grpc::ClientReaderWriter<nix::remote::Chunk, nix::remote::Chu
 
 namespace nix {
 
-// A failed RPC. Keeps the status, so that a caller can tell a worker that
-// left from a real error.
+// A failed RPC that keeps its status, so a caller can tell a worker that
+// left from a real error (nixgrpc::uploadOrLeft).
 struct GrpcStatusError : Error
 {
     grpc::Status status;
@@ -166,18 +170,16 @@ public:
     void querySubstitutablePathInfos(const StorePathCAMap & paths,
                                      SubstitutablePathInfos & infos) override;
 
-    // Same: keep read-only clients off the tunnel. A trusted one asks the
-    // daemon over it, as Nix asks a remote store; anyone else, and anyone
-    // with an eval store, gets Store's answer, which reads the derivation
-    // (the eval store's copy, or this store's over NAR fetches) and names
-    // every output with the path its realisation gives or none: a local eval
-    // store's static map leaves out floating ones, and Nix's queryMissing
-    // takes a derivation with no outputs named for one it need not build.
+    // Same: keep read-only clients off the tunnel.
+    // RemoteStore would tunnel this even with an eval store at hand.
     auto queryPartialDerivationOutputMap(const StorePath & path, Store * evalStore)
         -> std::map<std::string, std::optional<StorePath>> override {
       if ((evalStore == nullptr || evalStore == this) && isTrustedClient() == Trusted) {
         return RemoteStore::queryPartialDerivationOutputMap(path, nullptr);
       }
+      // Store's answer names every output of the derivation, with the path
+      // its realisation gives or none; a local evaluation store's static map
+      // leaves out floating ones, which reads as nothing to build.
       // NOLINTNEXTLINE(bugprone-parent-virtual-call)
       return Store::queryPartialDerivationOutputMap(path, evalStore);
     }
@@ -231,39 +233,29 @@ public:
     }
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      retryingWithProgress(what, [&](bool & /*progressed*/) -> grpc::Status { return attempt(); });
+      retryingAccepted(what, [&](bool & /*accepted*/) -> grpc::Status { return attempt(); });
     }
 
-    // `attempt` sets `progressed` once the server took the call. The budget
-    // counts from the first failure, not the call's start, so a long upload
-    // cut off late still gets all of it; and anew after an attempt that
-    // progressed and was then cut off: the server was reachable.
+    // `attempt` sets `accepted` once the server took the call: see
+    // nixgrpc::retryWithin().
     template<typename F>
-    void retryingWithProgress(const char * what, const F & attempt) {
-      std::optional<nixgrpc::Backoff> backoff;
-      for (;;) {
-        bool progressed = false;
-        auto const status = attempt(progressed);
-        checkInterrupt();
-        if (status.ok() || progressed) {
-          everConnected = true;
-        }
-        // Not when the server answered with an error after all.
-        bool const cut = progressed && nixgrpc::cutOff(status);
-        if (!(nixgrpc::goneAway(status) || cut)) {
-          checkStatus(status, what);
-          return;
-        }
-        if (!backoff || cut) {
-          backoff.emplace(retryBudget());
-        }
-        if (backoff->exhausted()) {
-          checkStatus(status, what);
-          return;
-        }
-        printError("%s: %s, retrying", config->authority.to_string(), firstLine(status.error_message()));
-        std::this_thread::sleep_for(backoff->next());
-      }
+    void retryingAccepted(const char * what, const F & attempt) {
+      auto const last = nixgrpc::retryWithin(
+          [&] -> std::chrono::milliseconds { return retryBudget(); },
+          [&](bool & accepted) -> grpc::Status {
+            auto status = attempt(accepted);
+            checkInterrupt();
+            if (nixgrpc::reached(status, accepted)) {
+              everConnected = true;
+            }
+            return status;
+          },
+          std::chrono::steady_clock::now,
+          [&](const grpc::Status & failed, std::chrono::milliseconds pause) -> void {
+            printError("%s: %s, retrying", config->authority.to_string(), firstLine(failed.error_message()));
+            std::this_thread::sleep_for(pause);
+          });
+      checkStatus(last, what);
     }
 
     auto isTrustedClient() -> std::optional<TrustedFlag> override;
@@ -341,6 +333,8 @@ public:
       BuildLogActivity(std::string text, std::vector<Logger::Field> fields)
           : text(std::move(text)), fields(std::move(fields)) {}
 
+      [[nodiscard]] auto opened() const -> bool { return act.has_value(); }
+
       template <typename Chunk> auto relay(const Chunk & msg) -> bool {
         if (!msg.has_log_line() && !msg.has_phase()) {
           return false;
@@ -392,9 +386,8 @@ public:
     }
 
     // Log lines stream, the result carries the output path infos.
-    // `answered`: the worker's handler returned the status (build-answer.hh).
         auto tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                            std::optional<BuildResult> & res, std::string & missingInput, bool & answered) -> grpc::Status;
+                            std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status;
 
     struct Job {
       StorePath drvPath;
@@ -411,7 +404,7 @@ public:
     };
     struct Run;
 
-    using Bounced = nixgrpc::exec::Bounce; // see bounce.hh
+        using Bounced = nixgrpc::exec::Bounce; // see bounce.hh
         struct MissingInput {
       StorePath path;
     };
@@ -463,20 +456,25 @@ private:
     std::mutex prefetchMutex;
     PathInfoMap prefetchedInfos;
 
+    /* The paths topoSortPaths()'s QueryPathInfos left out: this thread's
+       queryPathInfoUncached() answers them as absent while Nix's sort runs.
+       No other thread or store, and no lookup after the sort, reads them. */
+    struct SortAbsent {
+      const GrpcStore * store;
+      const StorePathSet * paths;
+    };
+    static inline thread_local SortAbsent sortAbsent{};
+
     /* Validity asked in batches while queryMissing() runs Nix's walk, at
        the walk's first question to this store, and read by
        queryValidPaths() so the walk needs no round trip of its own per
        path or per level. Nix's walk runs on the thread that calls it, so
        the answers are this thread's, for this store, and only while that
-       queryMissing() runs: no other caller or walk sees them. So are the
-       paths topoSortPaths()'s QueryPathInfos left out (absent: neither
-       held nor substitutable), read by queryPathInfoUncached() while
-       Nix's sort runs. */
+       queryMissing() runs: no other caller or walk sees them. */
     struct AskedAhead {
       const GrpcStore * store;
       const std::map<StorePath, bool> * valid;
       std::function<void()> * ask;
-      const StorePathSet * absent;
     };
     static inline thread_local AskedAhead askedAhead{};
     void askAhead(const std::vector<DerivedPath> & targets, Store & evalStore, std::map<StorePath, bool> & valid);
@@ -690,10 +688,10 @@ private:
         PathsSource pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs, const Metadata & headers)
 ;
 
-    // `accepted`: a worker took the call, before it imports and publishes.
+    // `call` is the caller's: it reads there what the worker answered early.
     auto addMultipleToStoreOnce(
         std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-        CheckSigsFlag checkSigs, const Metadata & headers, bool & accepted) -> grpc::Status
+        CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 ;
 
 public:

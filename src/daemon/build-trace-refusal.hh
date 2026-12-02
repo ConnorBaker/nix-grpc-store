@@ -10,9 +10,6 @@ namespace nixgrpc {
 // it from LocalStore::registerDrvOutput, which reaches us over the worker
 // protocol as text only: "Trying to register a realisation of
 // '<drv>^<output>', but we already have another one locally."
-//
-// A Nix with ConnorBaker/nix's nix-fix/h1-build-traces does not refuse there:
-// a local build replaces the stale traces.
 inline auto refusesOtherBuildTrace(std::string_view plain) -> bool
 {
     return plain.contains("Trying to register a realisation of '");

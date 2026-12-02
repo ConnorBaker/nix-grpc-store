@@ -1,15 +1,16 @@
 // The plugin as Nix loads it (libmain/plugin.cc initPlugins: dlopen
-// RTLD_LAZY | RTLD_LOCAL, nix_plugin_entry, reapply the settings it did not
-// know yet), through the loader, must not map gRPC into a process that never
-// opens a grpc:// store: since Nix execs a fresh daemon worker per
-// connection, every one of them would pay for loading it. The store type,
-// its URL parameters and the global settings must still be there, and
+// RTLD_LAZY | RTLD_LOCAL, nix_plugin_entry), through the loader, must not map
+// gRPC into a process that never opens a grpc:// store: since Nix 2.36 execs
+// a fresh daemon worker per connection, every one of them would pay for
+// loading it. The store type and its URL parameters must still be there, and
 // opening a store must load the gRPC client of the output the plugin was
-// mapped from, hand it the parameters and bind it to that plugin's settings.
+// mapped from and hand it the parameters.
 //
-// usage: lazy-plugin-test <nix-grpc-store-loader> [<link> <target>]
+// usage: lazy-plugin-test <plugin> [<link> <target> | other-nix | gone]
 // With <link> and <target>, the directory symlink <link> is pointed at
-// <target> once the plugin is loaded, as a profile switch would.
+// <target> once the plugin is loaded, as a profile switch would. With
+// other-nix the running Nix states another version, and the store type must
+// not be there. With gone the plugin's file is removed once it is mapped.
 
 #include <cassert>
 #include <cstddef>
@@ -27,10 +28,9 @@
 #include <nix/store/store-api.hh>
 #include <nix/store/store-open.hh>
 #include <nix/store/store-reference.hh>
-#include <nix/util/config-global.hh>
 #include <nix/util/configuration.hh>
-#include <nix/util/environment-variables.hh>
 #include <nix/util/error.hh>
+#include <nix/util/terminal.hh>
 
 namespace {
 
@@ -70,27 +70,37 @@ auto lingerSecondsOf(const std::string & object) -> void *
 auto main(int argc, char ** argv) -> int
 {
     std::span const args(argv, static_cast<size_t>(argc));
-    assert(args.size() == 2 || args.size() == 4);
+    assert(args.size() >= 2 && args.size() <= 4);
+    std::string_view const mode = args.size() == 3 ? args[2] : "";
     nix::initLibStore();
-    // Set before the plugin is loaded, as nix.conf and --option are.
-    assert(!nix::globalConfig.set("grpc-linger", "600"));
+    if (mode == "other-nix") {
+        nix::nixVersion = "0.0";
+    }
 
     // Never closed, as Nix never closes it.
     void * loader = dlopen(args[1], RTLD_LAZY | RTLD_LOCAL);
     assert(loader != nullptr);
+    if (mode == "gone") {
+        std::filesystem::remove(args[1]);
+    }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym returns void*
     reinterpret_cast<void (*)()>(dlsym(loader, "nix_plugin_entry"))();
-    nix::globalConfig.reapplyUnknownSettings();
-    auto const plugin = mapped("/nix-grpc-store.so");
-    assert(!plugin.empty());
     if (args.size() == 4) {
         std::filesystem::remove(args[2]);
         std::filesystem::create_directory_symlink(args[3], args[2]);
     }
+    if (mode == "other-nix") {
+        try {
+            static_cast<void>(nix::resolveStoreConfig(nix::StoreReference::parse("grpc://127.0.0.1:1")));
+        } catch (const nix::Error &) {
+            std::cout << "lazy-plugin-test: ok, no grpc:// store type under another Nix\n";
+            return 0;
+        }
+        std::cerr << "lazy-plugin-test: grpc:// is registered under another Nix\n";
+        return 1;
+    }
 
-    // The settings and the store's parameters apply without gRPC.
-    assert(nix::getEnv("NIX_GRPC_LINGER") == "600");
-    assert(nix::globalConfig.set("grpc-lease", "chain") && nix::getEnv("NIX_GRPC_LEASE") == "chain");
+    // The store type and its parameters are there without gRPC.
     auto const config = nix::resolveStoreConfig(
         nix::StoreReference::parse("grpc://127.0.0.1:1?insecure=true&max-builds=3&token-file=/nonexistent"));
     assert(settingValue(*config, "max-builds") == "3");
@@ -102,26 +112,30 @@ auto main(int argc, char ** argv) -> int
     }
 
     // Opening loads the client, which gets the parameters (insecure with a
-    // token-file is its error) and the settings of the plugin loaded.
+    // token-file is its error).
     try {
         static_cast<void>(config->openStore());
         assert(false);
     } catch (const nix::Error & err) {
         if (!err.msg().contains("token-file needs TLS")) {
-            std::cerr << "lazy-plugin-test: " << err.msg() << "\n";
+            std::cerr << "lazy-plugin-test: " << nix::filterANSIEscapes(err.msg(), true) << "\n";
             return 1;
         }
     }
-    auto const client = mapped("nix-grpc-store-impl");
-    if (client.empty()) {
+    if (mapped("nix-grpc-store-impl").empty()) {
         std::cerr << "lazy-plugin-test: opening a store did not map the client\n";
         return 1;
     }
+    assert(settingValue(nix::openStore("grpc://127.0.0.1:1?insecure=true&max-builds=3")->config, "max-builds") == "3");
+    // The client reads grpc-linger from the plugin Nix loaded, not from a
+    // copy of its own that nix.conf and --option never reached.
+    auto const plugin = mapped("/nix-grpc-store.so");
+    auto const client = mapped("nix-grpc-store-impl");
+    assert(!plugin.empty() && !client.empty());
     if (lingerSecondsOf(client) != lingerSecondsOf(plugin)) {
         std::cerr << "lazy-plugin-test: the client binds another copy of nixgrpc::lingerSeconds\n";
         return 1;
     }
-    assert(settingValue(nix::openStore("grpc://127.0.0.1:1?insecure=true&max-builds=3")->config, "max-builds") == "3");
     std::cout << "lazy-plugin-test: ok\n";
     return 0;
 }

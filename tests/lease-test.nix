@@ -162,7 +162,7 @@ in
         environment.systemPackages = [ tribuchet ];
         virtualisation.useNixStoreImage = true;
         virtualisation.writableStore = true;
-        virtualisation.memorySize = 2048;
+        virtualisation.memorySize = 2048 + 1024; # one more build at Tribuchet's 1 GiB prior (crates/tribuchet/src/hub/placement/history.rs:140 @cef31c92): hold2 staged (its 691f58f46 admits by memory)
         virtualisation.cores = 2;
         imports = [ nixosModule ];
         services.tribuchet-worker = {
@@ -515,11 +515,22 @@ in
       ''
     else
       ''
+        def within(m, cmd, unit):
+            # hold1 and hold2 run until the test ends them, so no client's end
+            # ends a wait on them: each has the scheduler's hold (grace_s) of
+            # the test's running time, the clock its globalTimeout counts.
+            # (RunningBound in lib/waits.nix; getattr: the driver's type is a Timer)
+            until = getattr(driver.race_timer, "ran") + grace_s
+            def ok():
+                assert getattr(driver.race_timer, "ran") < until, f"not within {grace_s} s: {cmd} on {m.name}"
+                return m.execute(cmd, timeout=None)[0] == 0
+            wait_until(f"{cmd} on {m.name}", ok, [(hub, unit)])
+
         with subtest("a gap while the chain's build is queued, and its slot frees in the gap"):
             hub.succeed("systemd-run --unit=hold1 nix-build /etc/tt/hold1.nix --no-out-link")
-            wait_succeeds(worker, running("hold1"), clients=[(hub, "hold1")])
+            within(worker, running("hold1"), "hold1")
             hub.succeed("systemd-run --unit=hold2 nix-build /etc/tt/hold2.nix --no-out-link")
-            wait_succeeds(hub, "journalctl -u tribuchet-hub | grep 'dispatching build' | grep -q tt-hold2", clients=[(hub, "hold2")])
+            within(hub, "journalctl -u tribuchet-hub | grep 'dispatching build' | grep -q tt-hold2", "hold2")
             drv = client.succeed("nix-instantiate /etc/tt/chain.nix").strip()
             client.succeed(
                 "systemd-run --unit=chain --uid=alice --setenv=HOME=/home/alice"
@@ -551,9 +562,11 @@ in
             check(gap1["dropped"] == 0, f"the queued build was dropped in the gap: {gap1}")
             check(gap1["started"] == 1, f"the queued build did not get the slot that freed in the gap: {gap1}")
             check(not gap1["followed_idle_s"], f"the next client was back before the slot freed, no gap tested: {gap1}")
+            # a build not kept in the gap is never followed: the wait below would not end
+            assert not failures, "; ".join(failures)
             # and the chain's build has the slot
             # hold2, staged on the worker, runs once hold1's slot freed
-            wait_succeeds(worker, running("hold2"), clients=[(hub, "hold2")])
+            within(worker, running("hold2"), "hold2")
             hub.succeed("systemctl kill --signal=SIGKILL hold2")
             worker.execute("pkill -KILL -f 'hold2-marker-runnin[g]'", timeout=None)
             end_gap("/home/alice", "chain", gap)

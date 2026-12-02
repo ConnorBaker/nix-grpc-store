@@ -170,7 +170,7 @@ auto hello(Core & shard, std::string_view addr, uint32_t jobs, std::vector<std::
          .features = {},
          .maxJobs = jobs,
          .running = std::move(running)},
-        ignored);
+        ignored, 0);
 }
 
 struct Counts
@@ -276,7 +276,7 @@ void run(size_t steps, Where & where, Counts & counts)
                     named = (cur > 1 && pick(2) == 0) ? 1 + pick(cur - 1) : cur + 1 + pick(5);
                     break;
                 }
-                // A Done names its placement (upstream's Core::Lease); 0 names none.
+                // A Done names its placement (Core::Lease); 0 names none.
                 bool const other = named != cur;
                 auto const before = other ? LeaseInvariants::snapshot(shard, *drv, wid) : std::string();
                 Core::Lease const placement{.worker = wid, .drvPath = name, .assignId = named};

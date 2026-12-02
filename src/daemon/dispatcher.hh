@@ -57,7 +57,8 @@ public:
         // Unset: the steady clock, and the dispatcher calls tick() itself
         // every second. Set: the caller owns time and calls tick().
         std::function<double()> nowMs;
-        // The longest a client may have a build kept once it leaves (Want.linger_s).
+        // The longest a client may have a build kept once it leaves
+        // (Want.linger_s): the daemon's --max-linger. 0 keeps nothing.
         double maxLingerMs = 0;
     };
 
@@ -68,6 +69,14 @@ public:
     Dispatcher(Dispatcher &&) = delete;
     auto operator=(Dispatcher &&) -> Dispatcher & = delete;
 
+    // A stream message from its arrival until it is applied.
+    struct Pending
+    {
+        nix::remote::ClientMsgs msgs;
+        std::vector<bool> cached;
+        bool ready = false; // its lookup returned: `cached` is set
+    };
+
     // One per Schedule stream.
     struct Client
     {
@@ -75,6 +84,12 @@ public:
         ClientSend send;
         std::function<void()> abort; // ends the stream; for errors off its thread
         bool gone = false;  // under Dispatcher::mutex
+        // Its messages in the order they came. Their lookups return in any
+        // order; each is applied once every one before it has been. `order`
+        // is held while a message is applied, so also across the calls
+        // deferred with afterUnlock: none may call clientMsgs for this client.
+        absl::Mutex order;
+        std::deque<Pending> pending ABSL_GUARDED_BY(order);
     };
 
     using ClientPtr = std::shared_ptr<Client>;
@@ -82,6 +97,7 @@ public:
     // Clients of one `owner` share its place in the queue.
     auto connectClient(ClientSend send, std::function<void()> abort, std::string_view owner = {}) -> ClientPtr;
     // May hand the batch to the lookup pool; `client` is kept alive until applied.
+    // One client's batches are applied in the order of these calls.
     void clientMsgs(const ClientPtr & client, const nix::remote::ClientMsgs & msgs);
     void clientGone(const ClientPtr & client);
 
@@ -182,7 +198,7 @@ private:
     struct LookupJob
     {
         ClientPtr client;
-        nix::remote::ClientMsgs msgs;
+        Pending * pending = nullptr; // in client->pending
         double sinceMs = 0;
     };
 
@@ -198,9 +214,9 @@ private:
     std::thread statsThread;
 
     [[nodiscard]] auto nowMs() const -> double;
-    // Log lines of the current critical section. Lock queues them for our
-    // stderr (logText) once the mutex is released, so a slow stderr does not
-    // hold up scheduling, nor the thread that releases it.
+    // Log lines of the current critical section. Lock hands them to the log
+    // writer once the mutex is released, so a slow stderr does not hold up
+    // scheduling, nor the thread that releases the mutex.
     std::string logged ABSL_GUARDED_BY(mutex);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void log(LogLevel level, std::span<const LogField> fields);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void log(LogLevel level, std::initializer_list<LogField> fields);
@@ -209,7 +225,10 @@ private:
     [[nodiscard]] static auto wantsLookup(const nix::remote::Want & want) -> bool;
     // One present() call for all Wants in `msgs`; which of them are cached.
     [[nodiscard]] auto lookup(const nix::remote::ClientMsgs & msgs) const -> std::vector<bool>;
-    void applyClientMsgs(Client & client, const nix::remote::ClientMsgs & msgs, const std::vector<bool> & cached);
+    void applyClientMsgs(Client & client, const nix::remote::ClientMsgs & msgs, const std::vector<bool> & cached)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(client.order);
+    // `pending`'s lookup returned: applies what is now first in line.
+    void looked(Client & client, Pending & pending, std::vector<bool> cached);
     void lookupLoop();
     void statsLoop();
     // Run dispatch and deliver Expect (first) and Assigned.
@@ -220,6 +239,7 @@ private:
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void wakeWatchersLocked();
     // Per-system gauges. O(entries), so at most once a second unless forced.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void exportStats(bool force);
+    // `onceUncalled`: the builder ends it only once no call waits for it.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void revokeOn(
         sched::WorkerId wid, const std::string & drvPath, bool onceUncalled = false);
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) void tickLocked();

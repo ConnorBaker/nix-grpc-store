@@ -1,7 +1,6 @@
 // The plugin the loader (plugin-loader.cc) opens for the running Nix: registers the
-// grpc:// store type and the global settings, and loads the gRPC client
-// (nix-grpc-store-impl: store.cc and the rest) only once a grpc:// store is
-// opened. See store-config.hh.
+// grpc:// store type, and loads the gRPC client (nix-grpc-store-impl: store.cc
+// and the rest) only once a grpc:// store is opened. See store-config.hh.
 
 #include "store-config.hh"
 
@@ -29,8 +28,6 @@ namespace nix {
 
 namespace {
 
-using nixgrpc::OpenGrpcStore;
-
 // The gRPC client, set by nix_plugin_entry: next to this plugin's file with
 // symlinks resolved, in every install a merged one included. That is the
 // output this process mapped the plugin from, which it keeps alive, whatever
@@ -38,6 +35,12 @@ using nixgrpc::OpenGrpcStore;
 auto grpcClientPath() -> std::filesystem::path & {
   static std::filesystem::path path;
   return path;
+}
+
+// Why grpcClientPath() is still empty after nix_plugin_entry.
+auto grpcClientUnresolved() -> std::string & {
+  static std::string reason = "dladdr() names no file";
+  return reason;
 }
 
 void locateGrpcClient() {
@@ -48,45 +51,41 @@ void locateGrpcClient() {
   }
   std::error_code error;
   auto const self = std::filesystem::canonical(info.dli_fname, error);
-  if (!error) {
-    grpcClientPath() = self.parent_path() / ("nix-grpc-store-impl." NIX_GRPC_MODULE_SUFFIX);
+  if (error) {
+    grpcClientUnresolved() = std::string("'") + info.dli_fname + "': " + error.message();
+    return;
   }
+  grpcClientPath() = self.parent_path() / ("nix-grpc-store-impl." NIX_GRPC_MODULE_SUFFIX);
 }
 
-auto loadGrpcClient() -> OpenGrpcStore {
+auto loadGrpcClient() -> decltype(&nix_grpc_store_open) {
   auto const & client = grpcClientPath();
   if (client.empty()) {
-    throw Error("nix-grpc-store: cannot find its own plugin file");
+    // dlopen("") would be the program itself.
+    throw Error("nix-grpc-store: could not resolve the plugin's own file: %s", grpcClientUnresolved());
   }
   // Leaked on purpose, as Nix leaks its plugins: the stores it makes live
-  // until the process exits. It links this plugin, which the loader opened
-  // RTLD_LOCAL, for nixgrpc::lingerSeconds and nixgrpc::leaseId alone, and
-  // binds them to this copy.
+  // until the process exits.
   void * handle = dlopen(client.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (handle == nullptr) {
+  void * open = handle == nullptr ? nullptr : dlsym(handle, "nix_grpc_store_open");
+  if (open == nullptr) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any other dlopen of this thread
     throw Error("nix-grpc-store: could not load '%s': %s", client.string(), dlerror());
   }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym returns void*
-  auto * open = reinterpret_cast<OpenGrpcStore>(dlsym(handle, "nix_grpc_store_open"));
-  if (open == nullptr) {
-    throw Error("nix-grpc-store: no nix_grpc_store_open in '%s'", client.string());
-  }
-  return open;
+  return reinterpret_cast<decltype(&nix_grpc_store_open)>(open);
 }
 
 } // namespace
 
 auto GrpcStoreConfig::openStore() const -> ref<Store> {
-  // Loaded once; a failed load throws and is tried again next time.
-  static OpenGrpcStore const open = loadGrpcClient();
+  auto * const open = loadGrpcClient();
   std::shared_ptr<Store> store;
   open(*this, store);
   return ref{std::move(store)};
 }
 
 } // namespace nix
-
 
 namespace nixgrpc {
 
@@ -100,7 +99,7 @@ constexpr auto leaseEnv = "NIX_GRPC_LEASE";
 // (Want.linger_s): a chain of time-bounded `nix build`s, say. It lives in
 // nix::settings, not in the store URL, which `builders` shares with every
 // build on the machine: it is set per invocation (`--option grpc-linger
-// 600`), sent to the daemon with the other settings, and applied there for
+// 60`), sent to the daemon with the other settings, and applied there for
 // a trusted user. The build hook the daemon starts reads its parent's
 // settings before it loads plugins (`nix __build-remote`) and so drops this
 // one; the value also goes to the environment, which the hook inherits and
@@ -168,8 +167,7 @@ auto majorMinor(std::string_view version) -> std::string_view {
 
 } // namespace
 
-// Called right after dlopen(), by the loader (or by Nix when this file is in
-// plugin-files itself). Registering here instead of in a static
+// Called by Nix right after dlopen(). Registering here instead of in a static
 // initializer lets a version mismatch degrade to a warning.
 extern "C" void nix_plugin_entry() {
   auto const running = majorMinor(nix::nixVersion);

@@ -182,7 +182,11 @@ let
     niks3 = {
       serverURL = niks3Url;
       cacheURL = niks3Url;
-      publicKeys = [ signingPublicKey ];
+      # From a Secret, as for a signing key made outside the chart.
+      publicKeysFrom.secretKeyRef = {
+        name = "niks3-signing";
+        key = "public_key";
+      };
       auth.serviceAccountToken.enabled = true;
     };
     # The VM has no route to cache.nixos.org and every build would wait for
@@ -224,9 +228,9 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "nix-grpc-farm-k3s";
-  globalTimeout = 2100;
   # checks.helm lints these without booting a VM.
   passthru = { inherit chartValues; };
+  globalTimeout = 1200;
 
   nodes.machine =
     { config, ... }:
@@ -392,6 +396,7 @@ pkgs.testers.runNixOSTest {
     kubectl("create secret tls farm-lb-tls --cert=${certs}/lb.crt --key=${certs}/lb.key")
     kubectl("create secret tls farm-worker-tls --cert=${certs}/worker.crt --key=${certs}/worker.key")
     kubectl("create secret generic farm-ca --from-file=ca.crt=${certs}/ca.crt")
+    kubectl("create secret generic niks3-signing --from-literal=public_key=${signingPublicKey}")
 
     with subtest("chart deploys and workers become Ready"):
         for d in ["lb", "scheduler", "worker-${groupName}"]:
@@ -410,6 +415,12 @@ pkgs.testers.runNixOSTest {
 
     pods = kubectl("get pods -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'").split()
     assert len(pods) == 2, pods
+
+    with subtest("workers trust the cache's key from niks3.publicKeysFrom"):
+        # A worker without it would rebuild what the cache has, not fail.
+        for pod in pods:
+            keys = kubectl(f"exec {pod} -c nix-daemon -- nix config show trusted-public-keys").split()
+            assert "${signingPublicKey}" in keys, (pod, keys)
 
     machine.succeed("kubectl -n ci create token builder --audience nix-grpc-farm > /tmp/builder.jwt")
     store = "grpc://127.0.0.1:${toString nodePort}?ca-cert=${certs}/ca.crt&token-file=/tmp/builder.jwt"
@@ -489,6 +500,11 @@ pkgs.testers.runNixOSTest {
         wait_until("a worker pod to run the slow build", lambda: holder() is not None, clients=[(machine, "slow")])
         busy = holder()
         assert busy is not None
+        # Only bounces after the delete are the drain's: one before it, as a
+        # "not scheduled here" at the build's start, says nothing about it.
+        def bounces() -> str:
+            return machine.succeed("journalctl -u slow | grep -c 'asking the scheduler again' || true").strip()
+        before = bounces()
         kubectl(f"delete pod {busy} --wait=false")
         # The worker has its SIGTERM and drains; its build still runs after.
         wait_stream(machine, f"kubectl -n farm logs -f {busy} -c nix-grpc-daemon", "event=draining( |$)")
@@ -496,7 +512,7 @@ pkgs.testers.runNixOSTest {
         release("s1", [busy], "slow")
         wait_until("slow ended", lambda: ended(machine, "slow"))
         machine.succeed("systemctl show -p Result --value slow | grep -qx success || { journalctl -u slow >&2; false; }")
-        machine.fail("journalctl -u slow | grep -q 'asking the scheduler again'")
+        assert bounces() == before, machine.succeed("journalctl -u slow")
         narinfo = out_path("${slowExpr}", "s1").removeprefix("/nix/store/").split("-")[0] + ".narinfo"
         machine.succeed(f"curl -sf ${niks3Url}/{narinfo} > /dev/null")
   '';

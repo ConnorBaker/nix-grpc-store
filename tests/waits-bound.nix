@@ -6,7 +6,7 @@
 #   terminate_test;
 # - hang-release: the same with a terminate_test that raises; still ends
 #   by SIGTERM (exit 143);
-# - stopped: stopped (SIGSTOP, as the arbiter's freezer stops every thread)
+# - stopped: stopped (SIGSTOP, as a cgroup freezer stops every thread)
 #   for 60 s, three times its bound, running for little of it; passes;
 # - flap: stopped 1.8 s and continued 0.2 s for 60 s, about 6 s running;
 #   passes.
@@ -60,6 +60,7 @@ pkgs.runCommand "waits-bound"
     );
   }
   ''
+    set -x # each check names itself, so a miss says what it missed
     grep -F "the test ran 20 s, its globalTimeout (a freeze counts at most 0.1 s), and did not finish" $hang/testBuildFailure.log
     grep -F 'wait_until("an event that never comes", lambda: False)' $hang/testBuildFailure.log
     grep -F "timeout reached; test terminating" $hang/testBuildFailure.log

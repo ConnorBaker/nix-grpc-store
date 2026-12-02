@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -14,10 +15,12 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nix/util/error.hh>
 
+#include "client/executor.hh"
 #include "scheduler.hh"
 
 using namespace nixgrpc::sched;
@@ -90,7 +93,7 @@ auto hello(Core & shard, std::string_view addr, uint32_t jobs, const std::vector
         runs.emplace_back(drv, 7);
     }
     std::vector<Core::Superseded> ignored;
-    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored);
+    return shard.hello({.addr = addr, .systems = {"x"}, .features = std::move(features), .maxJobs = jobs, .running = std::move(runs)}, superseded != nullptr ? *superseded : ignored, 0);
 }
 
 // The drv's current assignment on `wid`.
@@ -135,6 +138,20 @@ void testMostFreeAndLocality()
     assert(out.size() == 2 && out[1].worker == w0);
 }
 
+// A worker runs as many as it states, and no more.
+void testTakesMaxJobsAsStated()
+{
+    Core shard;
+    std::vector<Assign> out;
+    hello(shard, "w", 100);
+    for (int i = 0; i < 150; i++) {
+        shard.want(1, {.drvPath = std::to_string(i) + ".drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
+    }
+    shard.dispatch(out);
+    auto const sts = shard.stats()[{.system = "x", .features = ""}];
+    assert(out.size() == 100 && sts.slots == 100 && sts.free == 0);
+}
+
 // By exact free count, with and without features alike, and past 2^31.
 void testMostFreeIsExact()
 {
@@ -153,6 +170,15 @@ void testMostFreeIsExact()
     }
     shard.dispatch(out);
     assert(out.size() == 66 && std::ranges::count(out, a, &Assign::worker) == 32);
+}
+
+// A Hello may report more running than it states: free stays at zero.
+void testFreeStaysAtZero()
+{
+    Core shard;
+    hello(shard, "w", 1, {"a.drv", "b.drv"});
+    auto const sts = shard.stats()[{.system = "x", .features = ""}];
+    assert(sts.running == 2 && sts.slots == 1 && sts.free == 0);
 }
 
 void testPriority()
@@ -199,7 +225,7 @@ void testWorkerGoneHolds()
         std::vector<Assign> out;
         placedOnW0(shard, out);
         std::vector<Core::Superseded> sup;
-        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup);
+        shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", out[0].assignId}}}, sup, 0);
         assert(!shard.expire(Core::holdMs, revokes) && shard.queued() == 0);
     }
     {
@@ -329,7 +355,6 @@ void testSetMaxJobs()
     assert(out.size() == 3 && shard.queued() == 0);
     // Shrunk below what runs: nothing new until the excess finishes.
     shard.setMaxJobs(w0, 1);
-    assert((shard.stats()[{.system = "x", .features = ""}].free == 0));
     shard.want(1, {.drvPath = "d.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
     shard.done(lease(shard, w0, "a.drv"), {});
     shard.done(lease(shard, w0, "b.drv"), {});
@@ -338,146 +363,186 @@ void testSetMaxJobs()
     shard.done(lease(shard, w0, "c.drv"), {});
     shard.dispatch(out);
     assert(out.size() == 4 && out[3].worker == w0);
-    // As stated, past 63 and past int32.
-    shard.setMaxJobs(w0, 0);
-    auto const w1 = hello(shard, "w1", 100);
-    for (int i = 0; i < 150; i++) {
-        shard.want(1, {.drvPath = std::to_string(i) + ".drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
-    }
-    shard.dispatch(out);
-    assert(out.size() == 104);
-    shard.setMaxJobs(w1, UINT32_MAX);
-    shard.dispatch(out);
-    assert((out.size() == 154 && shard.stats()[{.system = "x", .features = ""}].slots == UINT32_MAX));
+    // Taken as stated, as Hello's is.
+    shard.setMaxJobs(w0, 1000);
+    auto sts = shard.stats();
+    assert((sts[{.system = "x", .features = ""}].slots == 1000));
 }
 
-// Worker::farm: a hub forwards every build to a farm, whose machines differ
-// in what they build: plain x86_64-linux on one kind, kvm tests on another,
-// aarch64-linux on a third. Builds of a class the farm has little room for,
-// even the oldest of the same client, hold no more of the hub's slots than
-// that room, and plain x86_64-linux ones queued behind them still get slots.
-// A class no machine of the farm builds is bounded by the hub's slots alone.
-void testFarmClasses()
-{
-    Core shard;
-    std::vector<Assign> out;
-    std::vector<Core::Superseded> sup;
-    auto const hub = shard.hello(
-        {.addr = "hub",
-         .systems = {"x86_64-linux", "aarch64-linux"},
-         .features = {"big-parallel", "gpu", "kvm", "nixos-test"},
-         .maxJobs = 9,
-         .farm =
-             {{.systems = {{"x86_64-linux", {"big-parallel"}}}, .jobs = 3},
-              {.systems = {{"x86_64-linux", {"big-parallel", "kvm", "nixos-test"}}}, .jobs = 2},
-              {.systems = {{"aarch64-linux", {"big-parallel"}}}, .jobs = 1}},
-         .running = {}},
-        sup);
-    auto const want = [&](const std::string & drv, const char * system, std::vector<std::string> features, double atMs) -> void {
-        shard.want(1, {.drvPath = drv, .inputs = {}, .system = system, .features = std::move(features), .cpHintMs = 0}, atMs);
-    };
-    for (int i = 1; i <= 3; i++) {
-        want("a" + std::to_string(i) + ".drv", "aarch64-linux", {}, 0);
-    }
-    for (int i = 1; i <= 4; i++) {
-        want("k" + std::to_string(i) + ".drv", "x86_64-linux", {"kvm", "nixos-test"}, 100);
-    }
-    for (int i = 1; i <= 6; i++) {
-        want("p" + std::to_string(i) + ".drv", "x86_64-linux", {}, 200);
-    }
-    want("g1.drv", "x86_64-linux", {"gpu"}, 300);
-    shard.dispatch(out);
-    auto const placed = [&] -> std::vector<std::string> {
-        std::vector<std::string> names;
-        names.reserve(out.size());
-        for (const auto & asg : out) {
-            names.push_back(shard.entry(asg.drv)->drvPath);
-        }
-        std::ranges::sort(names);
-        return names;
-    };
-    // aarch64-linux 1, kvm 2, plain 3 (the kvm machine's 2 slots are the kvm
-    // tests'), and the gpu one, which no machine builds.
-    assert((placed() == std::vector<std::string>{"a1.drv", "g1.drv", "k1.drv", "k2.drv", "p1.drv", "p2.drv", "p3.drv"}));
-    assert(std::ranges::all_of(out, [&](const Assign & asg) -> bool { return asg.worker == hub; }));
-    // A kvm test ends: its slot goes to the next kvm test, not to the older
-    // aarch64-linux build, whose machine is still full.
-    shard.done(lease(shard, hub, "k1.drv"), {});
-    shard.dispatch(out);
-    assert(out.size() == 8 && shard.entry(out.back().drv)->drvPath == "k3.drv");
-    // Without a farm, the oldest wait goes first, whatever its class.
-    shard.setFarm(hub, {});
-    shard.done(lease(shard, hub, "p1.drv"), {});
-    shard.dispatch(out);
-    assert(out.size() > 8 && shard.entry(out.at(8).drv)->drvPath == "a2.drv");
-}
-
-auto farmHub(Core & shard, std::vector<FarmMachine> farm, uint32_t maxJobs = 10) -> WorkerId
+// A worker of systems x and y whose nix-daemon hands its builds on to
+// `machines`.
+auto forwarder(Core & shard, std::vector<Machine> machines, uint32_t maxJobs = 10) -> WorkerId
 {
     std::vector<Core::Superseded> sup;
     return shard.hello(
-        {.addr = "hub", .systems = {"x", "y"}, .features = {"big-parallel", "kvm", "nixos-test"}, .maxJobs = maxJobs, .farm = std::move(farm), .running = {}},
-        sup);
+        {.addr = "fwd", .systems = {"x", "y"}, .features = {"bench", "gpu", "kvm"}, .maxJobs = maxJobs, .machines = std::move(machines), .running = {}},
+        sup, 0);
 }
 
-auto wantOn(Core & shard, const std::string & drv, const char * system, std::vector<std::string> features, double atMs) -> void
+void wantAt(Core & shard, const std::string & drv, const char * system, std::vector<std::string> features, double atMs)
 {
     shard.want(1, {.drvPath = drv, .inputs = {}, .system = system, .features = std::move(features), .cpHintMs = 0}, atMs);
 }
 
-// Classes whose machines overlap draw from the same slots: plain,
-// big-parallel and nixos-test builds of one machine of 2 slots take 2 in
-// all, not 2 each.
-void testFarmClassesShareMachines()
+// Worker::machines: builds of a class get no more of the worker's slots
+// than the machines that build the class have free, even the oldest builds,
+// and builds queued behind them that other machines build still get slots.
+// A class no machine builds is bounded by the worker's slots alone.
+void testMachinesBoundAClass()
 {
     Core shard;
     std::vector<Assign> out;
-    farmHub(shard, {{.systems = {{"x", {"big-parallel", "nixos-test"}}}, .jobs = 2}});
-    for (int i = 0; i < 2; i++) {
-        wantOn(shard, "p" + std::to_string(i) + ".drv", "x", {}, i);
-        wantOn(shard, "b" + std::to_string(i) + ".drv", "x", {"big-parallel"}, i);
-        wantOn(shard, "n" + std::to_string(i) + ".drv", "x", {"nixos-test"}, i);
+    auto const fwd = forwarder(
+        shard,
+        {{.systems = {{"x", {}}}, .jobs = 3},
+         {.systems = {{"x", {"kvm"}}}, .jobs = 2},
+         {.systems = {{"y", {}}}, .jobs = 1},
+         {.systems = {{"x", {"gpu"}}}, .jobs = 0}});
+    double atMs = 0;
+    for (auto const * drv : {"y1.drv", "y2.drv"}) {
+        wantAt(shard, drv, "y", {}, atMs++);
     }
+    for (auto const * drv : {"k1.drv", "k2.drv", "k3.drv"}) {
+        wantAt(shard, drv, "x", {"kvm"}, atMs++);
+    }
+    for (auto const * drv : {"p1.drv", "p2.drv", "p3.drv", "p4.drv", "p5.drv"}) {
+        wantAt(shard, drv, "x", {}, atMs++);
+    }
+    wantAt(shard, "g1.drv", "x", {"gpu"}, atMs++);
+    wantAt(shard, "b1.drv", "x", {"bench"}, atMs++);
     shard.dispatch(out);
-    assert(out.size() == 2);
+    std::vector<std::string> placed;
+    placed.reserve(out.size());
+    for (const auto & asg : out) {
+        placed.push_back(shard.entry(asg.drv)->drvPath);
+    }
+    std::ranges::sort(placed);
+    // y 1. kvm 2, on the one machine that offers it. Plain 3: that machine's
+    // slots are out. gpu none: its machine takes 0. And the bench one, which
+    // no machine builds.
+    assert((placed == std::vector<std::string>{"b1.drv", "k1.drv", "k2.drv", "p1.drv", "p2.drv", "p3.drv", "y1.drv"}));
+    // A kvm build ends: its slot goes to the next kvm build, not to the
+    // older y build, whose machine is still full.
+    shard.done(lease(shard, fwd, "k1.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 8 && shard.entry(out.back().drv)->drvPath == "k3.drv");
+    // Without machines its three free slots go to the oldest, whatever their class.
+    shard.setMachines(fwd, {});
+    shard.dispatch(out);
+    assert(out.size() == 11 && shard.entry(out.at(8).drv)->drvPath == "y2.drv");
 }
 
-// A build already out moves to another machine that builds it, so that a
-// class only one machine builds gets that machine's slot.
-void testFarmMovesBuildsAlong()
+// A build already out is counted on another machine that builds it, so that
+// a class only one machine builds gets that machine's slot.
+void testMachinesMoveBuildsAlong()
 {
     Core shard;
     std::vector<Assign> out;
-    auto const hub = farmHub(shard, {{.systems = {{"x", {"kvm"}}}, .jobs = 1}, {.systems = {{"x", {}}}, .jobs = 1}});
-    wantOn(shard, "p1.drv", "x", {}, 0); // to the kvm machine, listed first
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {"kvm"}}}, .jobs = 1}, {.systems = {{"x", {}}}, .jobs = 1}});
+    wantAt(shard, "p0.drv", "x", {}, 0); // came and went: nothing of it stays counted
     shard.dispatch(out);
-    wantOn(shard, "k1.drv", "x", {"kvm"}, 1);
-    wantOn(shard, "p2.drv", "x", {}, 2);
+    shard.done(lease(shard, fwd, "p0.drv"), {});
+    wantAt(shard, "p1.drv", "x", {}, 0); // counted on the kvm machine, listed first
     shard.dispatch(out);
-    assert(out.size() == 2 && shard.entry(out.back().drv)->drvPath == "k1.drv");
+    wantAt(shard, "k1.drv", "x", {"kvm"}, 1);
+    wantAt(shard, "p2.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 3 && shard.entry(out.back().drv)->drvPath == "k1.drv");
     // Both machines' slots are out: p2 waits. One ends: p2 takes its slot.
-    shard.done(lease(shard, hub, "p1.drv"), {});
+    shard.done(lease(shard, fwd, "p1.drv"), {});
     shard.dispatch(out);
-    assert(out.size() == 3 && shard.entry(out.back().drv)->drvPath == "p2.drv");
+    assert(out.size() == 4 && shard.entry(out.back().drv)->drvPath == "p2.drv");
+    // The move was kept: when p2 ends, the kvm machine still has k1, and a
+    // second kvm build waits.
+    shard.done(lease(shard, fwd, "p2.drv"), {});
+    wantAt(shard, "k2.drv", "x", {"kvm"}, 3);
+    shard.dispatch(out);
+    assert(out.size() == 4 && shard.queued() == 1);
 }
 
-// Builds out beyond the farm's slots (it shrank under them) take the first
-// slot that frees, even one another class's build left: nothing new fits
-// until they are all on slots.
-void testFarmShrinksUnderItsBuilds()
+// Machines stated anew forget what was counted on the old ones: here the
+// same two in the other order, with a build out.
+void testMachinesStatedAnew()
 {
     Core shard;
     std::vector<Assign> out;
-    auto const hub = farmHub(shard, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 2}});
-    wantOn(shard, "x1.drv", "x", {}, 0);
-    wantOn(shard, "y1.drv", "y", {}, 1);
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 1}, {.systems = {{"y", {}}}, .jobs = 1}});
+    wantAt(shard, "x1.drv", "x", {}, 0);
+    shard.dispatch(out);
+    shard.setMachines(fwd, {{.systems = {{"y", {}}}, .jobs = 1}, {.systems = {{"x", {}}}, .jobs = 1}});
+    wantAt(shard, "y1.drv", "y", {}, 1);
     shard.dispatch(out);
     assert(out.size() == 2);
-    shard.setFarm(hub, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 1}});
-    shard.done(lease(shard, hub, "x1.drv"), {});
-    wantOn(shard, "x2.drv", "x", {}, 2);
+    // A Hello that states none forgets them, and the builds it leaves out.
+    forwarder(shard, {});
+    wantAt(shard, "x2.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 5);
+}
+
+// A build that only machines taking no builds can run waits for them, as
+// the machines' own queue would keep it waiting: it stays placeable. Builds
+// no machine can run take the worker's slots alone.
+void testMachinesThatTakeNoBuilds()
+{
+    Core shard;
+    std::vector<Assign> out;
+    forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 0}, {.systems = {{"y", {}}}, .jobs = 0}, {.systems = {{"y", {}}}, .jobs = 1}});
+    wantAt(shard, "z.drv", "x", {}, 0);
+    wantAt(shard, "b1.drv", "x", {"bench"}, 1);
+    wantAt(shard, "b2.drv", "x", {"bench"}, 2);
     shard.dispatch(out);
     assert(out.size() == 2 && shard.queued() == 1);
+    assert(shard.placeable(*shard.findDrv("z.drv")));
+    assert(shard.placeable(*shard.findDrv("b1.drv")));
+    // One machine that takes builds is enough: y2 waits for its slot.
+    wantAt(shard, "y1.drv", "y", {}, 3);
+    wantAt(shard, "y2.drv", "y", {}, 4);
+    shard.dispatch(out);
+    assert(out.size() == 3 && shard.queued() == 2 && shard.placeable(*shard.findDrv("y2.drv")));
+}
+
+// One machine of two systems with a build of each out, then stated with one
+// slot: a build is out beyond the slots.
+auto shrunkUnderItsBuilds(Core & shard, std::vector<Assign> & out) -> WorkerId
+{
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 2}});
+    wantAt(shard, "x1.drv", "x", {}, 0);
+    wantAt(shard, "y1.drv", "y", {}, 1);
+    shard.dispatch(out);
+    assert(out.size() == 2);
+    shard.setMachines(fwd, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 1}});
+    return fwd;
+}
+
+// The build beyond the slots takes the first slot that frees, though a
+// build of another system left it: nothing new fits until all are on slots.
+void testMachinesShrinkUnderTheirBuilds()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const fwd = shrunkUnderItsBuilds(shard, out);
+    shard.done(lease(shard, fwd, "x1.drv"), {});
+    wantAt(shard, "x2.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.queued() == 1);
+    // On its slot it is no longer beyond the slots: its end frees the slot.
+    shard.done(lease(shard, fwd, "y1.drv"), {});
+    shard.dispatch(out);
+    assert(out.size() == 3);
+}
+
+// The build beyond the slots ends there: it takes no slot that frees later.
+void testABuildBeyondTheSlotsEnds()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const fwd = shrunkUnderItsBuilds(shard, out);
+    shard.done(lease(shard, fwd, "y1.drv"), {});
+    shard.done(lease(shard, fwd, "x1.drv"), {});
+    wantAt(shard, "x2.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 3);
 }
 
 // The same with one class: its build that ends frees no slot while another
@@ -486,14 +551,14 @@ void testFarmShrinksUnderOneClass()
 {
     Core shard;
     std::vector<Assign> out;
-    auto const hub = farmHub(shard, {{.systems = {{"x", {}}}, .jobs = 2}});
-    wantOn(shard, "x1.drv", "x", {}, 0);
-    wantOn(shard, "x2.drv", "x", {}, 1);
+    auto const hub = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 2}});
+    wantAt(shard, "x1.drv", "x", {}, 0);
+    wantAt(shard, "x2.drv", "x", {}, 1);
     shard.dispatch(out);
     assert(out.size() == 2);
-    shard.setFarm(hub, {{.systems = {{"x", {}}}, .jobs = 1}});
+    shard.setMachines(hub, {{.systems = {{"x", {}}}, .jobs = 1}});
     shard.done(lease(shard, hub, "x1.drv"), {});
-    wantOn(shard, "x3.drv", "x", {}, 2);
+    wantAt(shard, "x3.drv", "x", {}, 2);
     shard.dispatch(out);
     assert(out.size() == 2 && shard.queued() == 1);
 }
@@ -503,60 +568,28 @@ void testFarmMachineOfSeveralSystems()
 {
     Core shard;
     std::vector<Assign> out;
-    farmHub(shard, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 1}});
-    wantOn(shard, "x.drv", "x", {}, 0);
-    wantOn(shard, "y.drv", "y", {}, 1);
+    forwarder(shard, {{.systems = {{"x", {}}, {"y", {}}}, .jobs = 1}});
+    wantAt(shard, "x.drv", "x", {}, 0);
+    wantAt(shard, "y.drv", "y", {}, 1);
     shard.dispatch(out);
     assert(out.size() == 1);
 }
 
-// A machine the farm lists for a class but with no room (jobs 0: away, or
-// its build slots all down) is not "no machine builds it": its builds wait
-// for it, as the farm keeps them waiting, and others go ahead.
-void testFarmMachineWithoutRoom()
-{
-    Core shard;
-    std::vector<Assign> out;
-    farmHub(shard, {{.systems = {{"x", {}}}, .jobs = 4}, {.systems = {{"y", {}}}, .jobs = 0}}, 4);
-    for (int i = 1; i <= 3; i++) {
-        wantOn(shard, "a" + std::to_string(i) + ".drv", "y", {}, 0);
-    }
-    wantOn(shard, "p.drv", "x", {}, 100);
-    shard.dispatch(out);
-    assert(out.size() == 1 && shard.entry(out.front().drv)->drvPath == "p.drv");
-}
-
-// nix-daemon runs builtin:fetchurl itself: it takes none of the farm's slots.
-void testFarmLeavesBuiltinsOut()
-{
-    Core shard;
-    std::vector<Assign> out;
-    farmHub(shard, {{.systems = {{"x", {}}}, .jobs = 1}});
-    shard.want(1, {.drvPath = "fetch.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
-    wantOn(shard, "p.drv", "x", {}, 1);
-    shard.dispatch(out);
-    assert(out.size() == 2);
-}
-
-// A drv a Hello reports before anyone says its system counts on the farm
-// once a Want says it.
-void testFarmOfAReportedDrv()
+// A builtin a Hello reports takes no machine slot once its Want says it is
+// a builtin: nix-daemon runs it itself.
+void testMachinesLeaveAReportedBuiltinOut()
 {
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
     shard.hello(
-        {.addr = "hub",
-         .systems = {"x86_64-linux", "aarch64-linux"},
-         .features = {},
-         .maxJobs = 4,
-         .farm = {{.systems = {{"aarch64-linux", {}}}, .jobs = 1}},
-         .running = {{"r.drv", 7}}},
-        sup);
-    wantOn(shard, "r.drv", "aarch64-linux", {}, 0);
-    wantOn(shard, "a.drv", "aarch64-linux", {}, 0);
+        {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
+         .machines = {{.systems = {{"x", {}}}, .jobs = 1}}, .running = {{"f.drv", 7}}},
+        sup, 0);
+    shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
+    wantAt(shard, "p.drv", "x", {}, 0);
     shard.dispatch(out);
-    assert(out.empty() && shard.queued() == 1);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p.drv");
 }
 
 // A builtin first known from a Hello is a class of its own once its Want
@@ -567,72 +600,127 @@ void testFarmOfAReportedBuiltin()
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
-    auto const farm = std::vector<FarmMachine>{{.systems = {{"x", {}}}, .jobs = 1}};
-    shard.hello({.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .farm = farm, .running = {{"f.drv", 7}}},
-                sup);
+    auto const farm = std::vector<Machine>{{.systems = {{"x", {}}}, .jobs = 1}};
+    shard.hello({.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .machines = farm, .running = {{"f.drv", 7}}},
+                sup, 0);
     shard.want(1, {.drvPath = "f.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0, .builtin = true}, 0);
-    wantOn(shard, "p1.drv", "x", {}, 0);
+    wantAt(shard, "p1.drv", "x", {}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "p1.drv");
     // Ahead of f.drv, by its critical path.
     shard.want(1, {.drvPath = "p2.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 1e9}, 0);
     shard.hello(
-        {.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .farm = farm,
+        {.addr = "hub", .systems = {"x"}, .features = {}, .maxJobs = 4, .machines = farm,
          .running = {{"p1.drv", out[0].assignId}}},
-        sup);
+        sup, 0);
     out.clear();
     shard.dispatch(out);
     assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "f.drv");
 }
 
-// The worker with the inputs is passed over while its farm has no room for
-// the drv, however many slots it has itself.
-void testFarmBeatsLocality()
+// A build a Hello reports before anyone says its system is counted on the
+// machines once a Want says it, and only then: not as a build of a system
+// without a name, though the machine states one.
+void testMachinesCountAReportedBuild()
 {
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
-    auto const w0 = shard.hello(
-        {.addr = "w0", .systems = {"x", "y"}, .features = {}, .maxJobs = 10,
-         .farm = {{.systems = {{"y", {}}}, .jobs = 1}}, .running = {}},
-        sup);
-    wantOn(shard, "b.drv", "y", {}, 0);
+    auto const fwd = shard.hello(
+        {.addr = "fwd", .systems = {"x"}, .features = {}, .maxJobs = 4,
+         .machines = {{.systems = {{"", {}}, {"x", {}}}, .jobs = 1}}, .running = {{"r.drv", 7}, {"q.drv", 8}}},
+        sup, 0);
+    shard.done(lease(shard, fwd, "q.drv"), {}); // nobody wanted it: no count to take back
+    wantAt(shard, "r.drv", "x", {}, 0);
+    wantAt(shard, "a.drv", "x", {}, 0);
     shard.dispatch(out);
-    shard.done(lease(shard, w0, "b.drv"), {{"b-out", 1'000'000'000'000}});
-    wantOn(shard, "c.drv", "y", {}, 0);
+    assert(out.empty() && shard.queued() == 1);
+    shard.done(lease(shard, fwd, "r.drv"), {});
     shard.dispatch(out);
-    assert(out.size() == 2 && out[1].worker == w0);
-    auto const w1 = shard.hello({.addr = "w1", .systems = {"x", "y"}, .features = {}, .maxJobs = 2, .running = {}}, sup);
-    shard.want(1, {.drvPath = "d.drv", .inputs = {"b-out"}, .system = "y", .features = {}, .cpHintMs = 0}, 0);
-    shard.dispatch(out);
-    assert(out.size() == 3 && out[2].worker == w1);
+    assert(out.size() == 1);
 }
 
-// A drv given back is not placed on another worker whose farm has no room
-// for it, however many slots that worker has itself (Core::sparing).
-void testFarmOnAGiveBack()
+// A build that another worker's Hello reports as its own leaves the
+// machines of the worker it was placed on.
+void testMachinesLoseASupersededBuild()
 {
     Core shard;
     std::vector<Assign> out;
-    std::vector<Core::Superseded> sup;
-    auto const giver = shard.hello({.addr = "giver", .systems = {"y"}, .features = {}, .maxJobs = 5, .running = {}}, sup);
-    wantOn(shard, "d1.drv", "y", {}, 0);
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 1}});
+    wantAt(shard, "a.drv", "x", {}, 0);
+    wantAt(shard, "b.drv", "x", {}, 1);
+    shard.dispatch(out);
+    assert(out.size() == 1 && shard.entry(out[0].drv)->drvPath == "a.drv");
+    hello(shard, "other", 0, {"a.drv"});
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[1].worker == fwd);
+}
+
+// The worker with the inputs is passed over while its machines have no room
+// for the drv, however many slots it has itself.
+void testMachinesBeatLocality()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 1}});
+    wantAt(shard, "b.drv", "x", {}, 0);
+    shard.dispatch(out);
+    shard.done(lease(shard, fwd, "b.drv"), {{"b-out", 1'000'000'000'000}});
+    wantAt(shard, "c.drv", "x", {}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[1].worker == fwd);
+    auto const other = hello(shard, "other", 2);
+    shard.want(1, {.drvPath = "d.drv", .inputs = {"b-out"}, .system = "x", .features = {}, .cpHintMs = 0}, 0);
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].worker == other);
+}
+
+// A drv given back is not placed on another worker whose machines have no
+// room for it; and as that worker offers it, not back on the giver: it waits.
+void testMachinesOnAGiveBack()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const giver = hello(shard, "giver", 5, {}, {"kvm"});
+    wantAt(shard, "d1.drv", "x", {}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && out[0].worker == giver);
-    auto const full = shard.hello(
-        {.addr = "full", .systems = {"y"}, .features = {}, .maxJobs = 10,
-         .farm = {{.systems = {{"y", {}}}, .jobs = 1}}, .running = {}},
-        sup);
-    wantOn(shard, "d2.drv", "y", {}, 1);
-    shard.setDraining(giver, true);
+    auto const fwd = forwarder(shard, {{.systems = {{"x", {}}}, .jobs = 1}});
+    wantAt(shard, "d2.drv", "x", {}, 1);
     shard.dispatch(out);
-    assert(out.size() == 2 && out[1].worker == full);
-    shard.setDraining(giver, false);
+    assert(out.size() == 2 && out[1].worker == fwd);
     shard.giveBack(lease(shard, giver, "d1.drv"), GaveBack::drv);
     shard.dispatch(out);
-    // Not on `full`, whose farm has no room; and as another worker offers
-    // it, not back on the giver either: it waits (sparing).
     assert(out.size() == 2 && shard.queued() == 1);
+    // Its machines then take no builds: the drv still waits for them, as
+    // their own queue would keep it, and goes there once one has a slot.
+    shard.setMachines(fwd, {{.systems = {{"x", {}}}, .jobs = 0}});
+    shard.dispatch(out);
+    assert(out.size() == 2 && shard.queued() == 1);
+    shard.setMachines(fwd, {{.systems = {{"x", {}}}, .jobs = 2}});
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].worker == fwd);
+}
+
+// Workers that state no machines are placed as they were before another
+// worker stated some: among equally free ones, the one freed first.
+void testWorkersWithoutMachinesArePlacedAsBefore()
+{
+    Core shard;
+    std::vector<Assign> out;
+    auto const first = hello(shard, "first", 2);
+    auto const second = hello(shard, "second", 2);
+    forwarder(shard, {{.systems = {{"y", {}}}, .jobs = 1}}, 1);
+    wantAt(shard, "a.drv", "x", {}, 0);
+    shard.dispatch(out);
+    wantAt(shard, "b.drv", "x", {}, 1);
+    shard.dispatch(out);
+    assert(out.size() == 2 && out[0].worker == first && out[1].worker == second);
+    shard.done(lease(shard, second, "b.drv"), {});
+    shard.done(lease(shard, first, "a.drv"), {});
+    wantAt(shard, "c.drv", "x", {}, 2);
+    shard.dispatch(out);
+    assert(out.size() == 3 && out[2].worker == second);
 }
 
 void testFeatures()
@@ -763,7 +851,7 @@ void testHelloAdoptsQueued()
     std::vector<Core::Superseded> sup;
     shard.want(1, {.drvPath = "q.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     auto const wkr = shard.hello(
-        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup);
+        {.addr = "w", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {{"q.drv", 7}}}, sup, 0);
     assert(sup.size() == 1 && sup.at(0).loser == noWorker);
     assert(shard.entry(sup.at(0).drv)->worker == wkr && shard.entry(sup.at(0).drv)->assignId == 7);
 }
@@ -776,10 +864,10 @@ void testPlaceabilityFlips()
     std::vector<DrvId> changed;
     auto const res = shard.want(1, {.drvPath = "k.drv", .inputs = {}, .system = "x86_64", .features = {"kvm"}, .cpHintMs = 0}, 0);
     shard.markUnplaceable(res.drv, true);
-    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    shard.hello({.addr = "plain", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.empty());
-    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup);
+    auto const kvm = shard.hello({.addr = "kvm", .systems = {"x86_64"}, .features = {"kvm"}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.placeabilityChanges(changed);
     assert(changed.size() == 1 && !shard.entry(res.drv)->unplaceable);
     changed.clear();
@@ -795,7 +883,7 @@ void testGiveBack()
     Core shard;
     std::vector<Core::Superseded> sup;
     std::vector<Assign> out;
-    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const first = shard.hello({.addr = "a", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     auto const res = shard.want(1, {.drvPath = "g.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first);
@@ -804,7 +892,7 @@ void testGiveBack()
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == first); // sole worker
     out.clear();
-    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const second = shard.hello({.addr = "b", .systems = {"x86_64"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.giveBack(lease(shard, first, "g.drv"), GaveBack::drv);
     shard.dispatch(out);
     assert(out.size() == 1 && out.at(0).worker == second);
@@ -896,8 +984,11 @@ void testFaulty()
     assert(out.size() == 1 && out.at(0).worker == w0);
     // A reconnect carries the state.
     std::vector<Core::Superseded> sup;
-    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = true}, sup);
+    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = true}, sup, 0);
     assert(shard.worker(w0).faulty);
+    // A restarted daemon greets without it.
+    shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 3, .running = {}, .faulty = false}, sup, 0);
+    assert(!shard.worker(w0).faulty);
 }
 
 // A worker that keeps failing for a reason of its own gets no work for a
@@ -940,7 +1031,7 @@ void testCrossSystemPriority()
         Core shard;
         std::vector<Core::Superseded> sup;
         std::vector<Assign> out;
-        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+        shard.hello({.addr = "w", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
         for (auto const * system : {"x86_64", "i686"}) {
             auto const hint = std::string_view(system) == urgent ? 1000.0 : 0.0;
             shard.want(1, {.drvPath = std::string(system) + ".drv", .inputs = {}, .system = system, .features = {}, .cpHintMs = hint}, 0);
@@ -955,8 +1046,8 @@ void testSystems()
     Core shard;
     std::vector<Assign> out;
     std::vector<Core::Superseded> sup;
-    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup);
-    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup);
+    auto const arm = shard.hello({.addr = "arm", .systems = {"aarch64"}, .features = {}, .maxJobs = 2, .running = {}}, sup, 0);
+    auto const both = shard.hello({.addr = "both", .systems = {"x86_64", "i686"}, .features = {}, .maxJobs = 1, .running = {}}, sup, 0);
     shard.want(1, {.drvPath = "a.drv", .inputs = {}, .system = "i686", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "b.drv", .inputs = {}, .system = "aarch64", .features = {}, .cpHintMs = 0}, 0);
     shard.want(1, {.drvPath = "c.drv", .inputs = {}, .system = "x86_64", .features = {}, .cpHintMs = 0}, 0);
@@ -1044,6 +1135,27 @@ void testRunningFollowsTheWorker()
     shard.dispatch(out);
     assert(out.size() == 1 && shard.cancel(1, "a.drv", 1000) == w0);
     assert(stat().free == 0 && stat().running == 1);
+}
+
+// A build known only from a worker's Hello is held for a client to ask for
+// it, then revoked.
+void testHelloHoldsUnfollowed()
+{
+    const Core::WantInfo drv{.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    std::vector<Core::Superseded> sup;
+    for (bool const asked : {false, true}) {
+        Core shard;
+        auto const w0 =
+            shard.hello({.addr = "w0", .systems = {"x"}, .features = {}, .maxJobs = 1, .running = {{"a.drv", 7}}}, sup, 10);
+        Revokes revokes;
+        shard.expire(Core::holdMs + 9, revokes);
+        assert(revokes.empty());
+        if (asked) {
+            shard.want(1, drv, 20);
+        }
+        shard.expire(Core::holdMs + 10, revokes);
+        assert((asked ? revokes.empty() : revokes == Revokes{{w0, "a.drv"}}));
+    }
 }
 
 // A client with a long queue does not keep a later one waiting behind it.
@@ -1292,8 +1404,7 @@ void testLingerLongestAndDone()
     assert(revokes.empty());
 }
 
-// A chain's link leaves while its build still waits for the slot (a drv
-// queued here, or Tribuchet's queue behind an assigned one). Kept, it holds
+// A chain's link leaves while its build still waits for the slot. Kept, it holds
 // its place but is not placed while nobody is there to take it: the slot
 // that frees in the gap goes to the drv queued after it, and the next link,
 // back 20 s on, gets the next slot ahead of a drv that came in the gap.
@@ -1710,6 +1821,70 @@ void testReleaseKeepsAnotherClientsGrace()
     assert(held.size() == 1 && held[0].first == w0);
 }
 
+// The client's executor and the scheduler, joined as the client's flush and
+// Dispatcher::onWant join them. The worker of the one build is gone and
+// every later call to it is refused. The job rests, and its next Want must
+// still come from a follower, or the scheduler does not hear the refusal
+// and answers with the held placement until the client gives up.
+void testARestingClientRefusesADeadWorker()
+{
+    namespace ex = nixgrpc::exec;
+    const Core::WantInfo drv{.drvPath = "a.drv", .inputs = {}, .system = "x", .features = {}, .cpHintMs = 0};
+    constexpr ClientId client = 1;
+    Core shard;
+    std::vector<Assign> out;
+    ex::Executor exe({.threads = 1, .rescheduleRetries = ex::Executor::defaultRescheduleRetries, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    exe.connected();
+    auto const assigned = [&](WorkerId wid, uint64_t assignId) -> void {
+        exe.onAssigned(job, {.addr = shard.worker(wid).addr, .assignId = assignId, .system = {}});
+    };
+    auto const flush = [&] -> void {
+        auto part = exe.takeBatch();
+        for (size_t idx = 0; idx < part.cancels.size(); idx++) {
+            shard.cancel(client, drv.drvPath, 0);
+        }
+        if (!part.cancels.empty()) {
+            part = exe.takeBatch();
+        }
+        for (auto const jid : part.wants) {
+            shard.refuse(client, drv.drvPath, exe.refused(jid));
+            if (auto const res = shard.want(client, drv, 0); res.assigned) {
+                assigned(res.assigned->first, res.assigned->second);
+                continue;
+            }
+            out.clear();
+            shard.dispatch(out);
+            for (auto const & asg : out) {
+                assigned(asg.worker, asg.assignId);
+            }
+        }
+    };
+    auto const w0 = hello(shard, "w0", 1);
+    flush();
+    auto run = exe.next();
+    assert(run && run->second.addr == "w0");
+    hello(shard, "w1", 1);
+    shard.workerGone(w0, 0); // its build is held for its return
+    auto now = ex::Clock::now();
+    // The first status is a stream that broke, every later one a refusal.
+    bool refused = false;
+    while (run && run->second.addr == "w0") {
+        // As integration's bounceOf reads them: a stream that broke is held;
+        // "connection failure" to the dead worker is refused and left.
+        exe.bounced(job, now, {.refused = refused, .left = refused, .held = !refused});
+        refused = true;
+        flush();
+        if (const auto * rest = std::get_if<ex::state::Resting>(&exe.at(job))) {
+            now = rest->until;
+            exe.reap(now, std::chrono::seconds(30));
+            flush();
+        }
+        run = exe.next();
+    }
+    assert(run && run->second.addr == "w1");
+}
+
 } // namespace
 // NOLINTEND(*-magic-numbers, *-avoid-unchecked-container-access, bugprone-unchecked-optional-access, readability-identifier-length)
 
@@ -1731,6 +1906,7 @@ try {
     testLingerKeepsAChainsBuild();
     testLingerLongestAndDone();
     testLingerKeepsAQueuedPlace();
+    testHelloHoldsUnfollowed();
     testLingerOutlivesNoShowAndWorkerLoss();
     testKeptBuildPlacedOnlyForAClient();
     testStaleDoneLeavesAKeptPlacement();
@@ -1748,19 +1924,24 @@ try {
     testReleaseKeepsAnotherClientsGrace();
     testDraining();
     testSetMaxJobs();
+    testTakesMaxJobsAsStated();
     testMostFreeIsExact();
-    testFarmClasses();
-    testFarmClassesShareMachines();
-    testFarmMovesBuildsAlong();
-    testFarmMachineOfSeveralSystems();
-    testFarmShrinksUnderItsBuilds();
+    testFreeStaysAtZero();
+    testMachinesBoundAClass();
+    testMachinesMoveBuildsAlong();
+    testMachinesStatedAnew();
+    testMachinesThatTakeNoBuilds();
+    testMachinesShrinkUnderTheirBuilds();
+    testABuildBeyondTheSlotsEnds();
     testFarmShrinksUnderOneClass();
-    testFarmMachineWithoutRoom();
-    testFarmLeavesBuiltinsOut();
-    testFarmOfAReportedDrv();
+    testFarmMachineOfSeveralSystems();
+    testMachinesCountAReportedBuild();
+    testMachinesLeaveAReportedBuiltinOut();
     testFarmOfAReportedBuiltin();
-    testFarmBeatsLocality();
-    testFarmOnAGiveBack();
+    testMachinesLoseASupersededBuild();
+    testMachinesBeatLocality();
+    testMachinesOnAGiveBack();
+    testWorkersWithoutMachinesArePlacedAsBefore();
     testFeatures();
     testStuckFeatureSet();
     testFeatureSetsWithCommas();
@@ -1776,6 +1957,7 @@ try {
     testPlaceabilityFlips();
     testNoSlotsRunsNothing();
     testStaleDoneAndUnknown();
+    testARestingClientRefusesADeadWorker();
     return 0;
 } catch (std::exception & err) {
     std::cerr << err.what() << "\n";

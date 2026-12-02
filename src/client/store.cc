@@ -39,6 +39,7 @@
 #include "nix_remote.pb.h"
 #include "pump.hh"
 #include "retry.hh"
+#include "store-config.hh"
 
 namespace nix {
 

@@ -59,16 +59,7 @@ stdenv.mkDerivation {
         ../../fuzz
         ../../tests/.clang-tidy
         ../../tests/farm-mock.py
-        ../../tests/keepalive-test.py
-        ../../tests/testdaemon.py
-        ../../tests/testdaemon-test.py
-        ../../tests/testdaemon-bound-test.py
-        ../../tests/built-here-test.py
-        ../../tests/stalled-stderr-test.py
-        ../../tests/client-keepalive-test.py
-        ../../tests/keepalive-client.cc
         ../../tests/load-plugin.hh
-        ../../tests/store-query-client.cc
         ../../tests/query-missing-test.py
         ../../tests/query-missing-client.cc
         ../../tests/farm-client-test.cc
@@ -76,19 +67,29 @@ stdenv.mkDerivation {
         ../../tests/farm-client-test.sh
         ../../tests/oidc-test.cc
         ../../tests/oidc-test.sh
+        ../../tests/fatal-error-test.sh
         ../../tests/session-ttl-test.sh
+        ../../tests/logfmt-plain-test.cc
         ../../tests/acl-test.cc
+        ../../tests/options-test.cc
         ../../tests/backend-test.cc
         ../../tests/build-log-test.cc
         ../../tests/xfcc-test.cc
+        ../../tests/log-time-test.cc
         ../../tests/sbpl-test.cc
         ../../tests/sandbox-test.cc
         ../../tests/takeover-test.cc
+        ../../tests/socket-activation-test.cc
+        ../../tests/take-over-option-test.cc
         ../../tests/build-trace-refusal-test.cc
+        ../../tests/session-ttl-option-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/logfmt-test.cc
+        ../../tests/logfmt-malloc-test.cc
+        ../../tests/stalled-stderr-test.py
         ../../tests/push-test.cc
         ../../tests/daemon-probe-test.cc
+        ../../tests/drain-pass-test.cc
         ../../tests/tunnel-test.cc
         ../../tests/builder-test.cc
         ../../tests/local-store-test.cc
@@ -102,13 +103,24 @@ stdenv.mkDerivation {
         ../../tests/executor-test.cc
         ../../tests/retry-test.cc
         ../../tests/scheduler-test.cc
-        ../../tests/farm-test.cc
+        ../../tests/machines-test.cc
         ../../tests/lease-invariants-test.cc
         ../../tests/dispatcher-test.cc
         ../../tests/http-test.cc
         ../../tests/max-jobs-test.cc
         ../../tests/dispatcher-bench.cc
         ../../tests/scheduler-grpc-bench.cc
+        ../../tests/testdaemon.py
+        ../../tests/startup-line-test.py
+        ../../tests/keepalive-test.py
+        ../../tests/plugin-client.cc
+        ../../tests/listen-test.py
+        ../../tests/testdaemon-bound-test.py
+        ../../tests/testdaemon-test.py
+        ../../tests/client-gone-test.py
+        ../../tests/built-here-test.py
+        ../../tests/client-keepalive-test.py
+        ../../tests/keepalive-client.cc
       ]
     );
   };

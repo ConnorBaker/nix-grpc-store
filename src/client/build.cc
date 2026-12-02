@@ -56,6 +56,7 @@
 #include "retry.hh"
 #include "store-config.hh"
 #include "top-down.hh"
+#include "want.hh"
 
 namespace nix {
 
@@ -107,7 +108,7 @@ void GrpcStore::uploadDrvClosure(Store & evalStore, std::vector<StorePath> drvPa
 }
 
 auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & request, const Metadata & headers,
-                        std::optional<BuildResult> & res, std::string & missingInput, bool & answered) -> grpc::Status {
+                        std::optional<BuildResult> & res, std::string & missingInput, nixgrpc::exec::Bounce & bounce) -> grpc::Status {
   // ^C cancels the stream so the worker stops the build at once.
   nixgrpc::Call call;
   addHeaders(call.ctx(), headers);
@@ -126,7 +127,9 @@ auto GrpcStore::tryBuildDerivation(const remote::BuildDerivationRequest & reques
   if (auto const found = trailers.find("x-nix-missing-input"); found != trailers.end()) {
     missingInput.assign(found->second.data(), found->second.size());
   }
-  answered = nixgrpc::answered(call.ctx());
+  bounce = nixgrpc::bounceOf(status, nixgrpc::answered(call.ctx()));
+  // The worker had the call if it sent the build's log on it.
+  bounce.took = bounce.held && act.opened();
   return status;
 }
 
@@ -139,6 +142,7 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   request.set_assign_id(where.assignId);
   request.set_build_timeout(static_cast<uint64_t>(nixcompat::buildTimeout()));
   request.set_max_silent_time(static_cast<uint64_t>(nixcompat::maxSilentTime()));
+  request.set_cancels_at_scheduler(true); // Executor::unfollow
   {
     StringSink sink;
     nixcompat::writeDrv(sink, *this, job.drv);
@@ -150,24 +154,21 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   }
   std::optional<BuildResult> res;
   std::string missing;
-  bool answered = false;
-  auto status = tryBuildDerivation(request, headers, res, missing, answered);
+  Bounced bounce;
+  auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
-    try {
-      // Keeps the assignment there however long the upload takes.
-      auto uploadHeaders = headers;
-      uploadHeaders.emplace_back("x-nix-drv", request.drv_path());
-      uploadDrvClosure(evalStore, {job.drvPath}, uploadHeaders);
-      status = tryBuildDerivation(request, headers, res, missing, answered);
-    } catch (GrpcStatusError & err) {
-      // The upload goes to the assigned worker too, which may drain or die
-      // under it as under BuildDerivation: the same answers below. Its
-      // handlers do not mark their answers.
-      if (!nixgrpc::workerLeft(err.status)) {
-        throw;
-      }
-      status = err.status;
-      answered = false;
+    // The upload goes to the assigned worker, which may leave under it as
+    // under BuildDerivation: the same answers below. Its handlers do not
+    // mark their answers. x-nix-drv keeps the assignment there however long
+    // the upload takes.
+    auto uploadHeaders = headers;
+    uploadHeaders.emplace_back("x-nix-drv", request.drv_path());
+    status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+        [&] -> void { uploadDrvClosure(evalStore, {job.drvPath}, uploadHeaders); });
+    if (status.ok()) {
+      status = tryBuildDerivation(request, headers, res, missing, bounce);
+    } else {
+      bounce = nixgrpc::bounceOf(status, false);
     }
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -177,13 +178,13 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION && !missing.empty()) {
     return MissingInput{.path = parseStorePath(missing)};
   }
-  // Another call builds it: followed on, said by the worker or not.
-  if (status.error_code() == grpc::StatusCode::ABORTED) {
-    return nixgrpc::bounceOf(status, answered);
-  }
+  // Not on our own credentials, which no other worker takes either
+  // (workerLeft): the build fails at once.
   if (nixgrpc::workerLeft(status)) {
-    printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
-    return nixgrpc::bounceOf(status, answered);
+    if (status.error_code() != grpc::StatusCode::ABORTED) {
+      printError("%s: %s, asking the scheduler again", job.drvPath.to_string(), firstLine(status.error_message()));
+    }
+    return bounce;
   }
   checkStatus(status, "BuildDerivation");
   if (!res) {
@@ -286,7 +287,7 @@ struct GrpcStore::Run {
     // nix asks ca-derivations of an impure derivation too, which builders
     // offer for floating content-addressed ones but turn impure ones down.
     // Asking for a feature none offers keeps it unplaceable.
-    if (nixcompat::isImpure(job.drv)) {
+    if (nixcompat::drvType(job.drv).isImpure()) {
       want->add_required_features("impure-derivations");
     }
     want->set_cp_hint_ms(job.cpHintMs);
@@ -300,7 +301,7 @@ struct GrpcStore::Run {
   // Under `mutex`. Batches stay below the server's receive limit.
   void flushLocked() {
     static constexpr size_t maxBatchBytes = 4UL << 20U;
-    auto const [wants, cancels] = exe.takeBatch();
+    auto part = exe.takeBatch();
     remote::ClientMsgs batch;
     size_t bytes = 0;
     std::vector<JobId> sent;
@@ -316,14 +317,17 @@ struct GrpcStore::Run {
       bytes = 0;
       sent.clear();
     };
-    for (auto const jid : cancels) {
+    for (auto const jid : part.cancels) {
       batch.add_msgs()->mutable_cancel()->set_drv_path(std::string(byId.at(jid)->drvPath.to_string()));
     }
-    for (auto const jid : wants) {
+    if (!part.cancels.empty()) {
+      write(); // a message of their own: see Executor::takeBatch
+      part = exe.takeBatch();
+    }
+    for (auto const jid : part.wants) {
       auto * msg = batch.add_msgs();
       fillWant(msg->mutable_want(), *byId.at(jid));
-      msg->mutable_want()->set_refused(exe.refused(jid));
-      msg->mutable_want()->set_bounced_assign_id(exe.refused(jid));
+      nixgrpc::setRefused(*msg->mutable_want(), exe.refused(jid));
       msg->mutable_want()->set_running_on(exe.runningOn(jid));
       bytes += msg->ByteSizeLong();
       sent.push_back(jid);
@@ -405,16 +409,15 @@ struct GrpcStore::Run {
     auto const producer = producerOf(*work.job, path);
     if (!producer) {
       warn("%s: worker lacks '%s', uploading it again", work.job->drvPath.to_string(), pathS);
-      try {
-        auto headers = store.routingFor(work.job->drv, work.where.addr, work.where.system);
-        headers.emplace_back("x-nix-drv", std::string(work.job->drvPath.to_string()));
-        store.uploadDrvClosure(evalStore, {work.job->drvPath}, headers);
-      } catch (GrpcStatusError & err) {
-        if (!nixgrpc::workerLeft(err.status)) {
-          throw;
-        }
+      auto headers = store.routingFor(work.job->drv, work.where.addr, work.where.system);
+      headers.emplace_back("x-nix-drv", std::string(work.job->drvPath.to_string()));
+      auto const status = nixgrpc::uploadOrLeft<GrpcStatusError>(
+          [&] -> void { store.uploadDrvClosure(evalStore, {work.job->drvPath}, headers); });
+      if (!status.ok()) {
+        printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
+                   GrpcStore::firstLine(status.error_message()));
         // An upload's answer is not marked (build-answer.hh).
-        return nixgrpc::bounceOf(err.status, false);
+        return nixgrpc::bounceOf(status, false);
       }
       return nixgrpc::inputGivenBack();
     }
@@ -536,6 +539,14 @@ struct GrpcStore::Run {
     flushLocked();
   }
 
+  // On SIGINT: WritesDone once the running builds have ended, with no
+  // Cancel (Executor::interrupted), so the scheduler closes the stream.
+  void leave() {
+    std::scoped_lock const lock(mutex);
+    exe.interrupted();
+    flushLocked();
+  }
+
     void collectResults() {
     using nixcompat::FailureStatus;
     using nixgrpc::exec::Outcome;
@@ -619,7 +630,7 @@ auto GrpcStore::scheduleUntilDone(Run & run, const Metadata & headers) -> grpc::
   std::optional<nixgrpc::Backoff> backoff;
   bool handover = false;
   for (;;) {
-    nixgrpc::Call call;
+    nixgrpc::Call call([&run] -> void { run.leave(); });
     addHeaders(call.ctx(), headers);
     auto const before = run.progress();
     auto const opened = std::chrono::steady_clock::now();

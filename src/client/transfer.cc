@@ -84,6 +84,13 @@ auto GrpcStore::queryValidPathsRouted(const StorePathSet & paths, SubstituteFlag
   for (const auto &path : reply.paths()) {
     res.insert(StorePath(path));
   }
+  // A path this process found absent (a sort's answer) and another client
+  // has since uploaded: forget the absence.
+  for (const auto & path : res) {
+    if (auto const cached = queryPathInfoFromClientCache(path); cached && *cached == nullptr) {
+      invalidatePathInfoCacheFor(path);
+    }
+  }
   return res;
 }
 
@@ -185,7 +192,7 @@ private:
 } // namespace
 
 auto GrpcStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute) -> StorePathSet {
-  if (askedAhead.store != this || askedAhead.valid == nullptr || maybeSubstitute != NoSubstitute) {
+  if (askedAhead.store != this || maybeSubstitute != NoSubstitute) {
     return queryValidPathsRouted(paths, maybeSubstitute, {});
   }
   if (auto * ask = askedAhead.ask; ask != nullptr && *ask) {
@@ -376,15 +383,22 @@ auto GrpcStore::topoSortPaths(const StorePathSet &paths) -> StorePaths {
     std::scoped_lock const lock(prefetchMutex);
     prefetchedInfos.merge(infos);
   }
-  // The reply answers for every path asked: one it leaves out is absent
-  // (printMissing sorts derivations the farm does not have yet), and the
-  // sort's question about it needs no round trip of its own.
-  auto const outer = std::exchange(askedAhead, {.store = this, .absent = &absent});
-  Finally const restore([&] -> void { askedAhead = outer; });
+  // The reply answers for every path asked, so one it leaves out is absent
+  // (printMissing() sorts derivations before they are uploaded): unless this
+  // client holds its info, Nix's sort reads it as absent without a round
+  // trip, and Nix remembers that as it would the daemon's answer.
+  auto const outer = std::exchange(sortAbsent, {.store = this, .paths = &absent});
   debug("sorting %d paths, %d of them absent", paths.size(), absent.size());
+  StorePaths sorted;
+  try {
+    sorted = Store::topoSortPaths(paths);
+  } catch (...) {
+    sortAbsent = outer;
+    throw;
+  }
+  sortAbsent = outer;
   // copyPaths() consumes the sources in reverse topological order.
   // Record it so narFromPath() can pipeline its NAR requests.
-  auto sorted = Store::topoSortPaths(paths);
   narFetcher.recordOrder({sorted.rbegin(), sorted.rend()}, std::move(sizes));
   return sorted;
 }
@@ -428,10 +442,6 @@ void GrpcStore::runInfoBatches(const std::stop_token & stop)
 
 void GrpcStore::queryPathInfoUncached(const StorePath & path, InfoCallback callback) noexcept {
     try {
-        if (askedAhead.store == this && askedAhead.absent != nullptr && askedAhead.absent->contains(path)) {
-          callback(nullptr);
-          return;
-        }
         {
           std::scoped_lock const lock(prefetchMutex);
           if (auto const found = prefetchedInfos.find(path);
@@ -441,6 +451,10 @@ void GrpcStore::queryPathInfoUncached(const StorePath & path, InfoCallback callb
             callback(std::move(info));
             return;
           }
+        }
+        if (sortAbsent.store == this && sortAbsent.paths->contains(path)) {
+          callback(nullptr);
+          return;
         }
 
         {
@@ -465,11 +479,11 @@ void GrpcStore::addMultipleToStoreRouted(
     for (auto & [pathInfo, pathSource] : pathsToCopy) {
       paths.emplace_back(pathInfo, ReplayableNar(std::move(pathSource), spool, pathInfo.narSize));
     }
-    // A worker that took the paths may leave before they reach the cache,
-    // after minutes under a busy cache. That was no failure to reach the farm.
+    // A builder that took the paths can be cut off before they reach the
+    // cache, which may take minutes: that time is not counted.
     bool again = false;
-    retryingWithProgress("AddMultipleToStore", [&](bool & accepted) -> grpc::Status {
-      // A worker whose call was cut off goes on importing and publishing,
+    retryingAccepted("AddMultipleToStore", [&](bool & accepted) -> grpc::Status {
+      // A builder whose call was cut off goes on importing and publishing,
       // so some of the paths may be in the farm by now.
       if (std::exchange(again, true) && repair == NoRepair) {
         StorePathSet names;
@@ -482,13 +496,21 @@ void GrpcStore::addMultipleToStoreRouted(
           return grpc::Status::OK;
         }
       }
-      return addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, accepted);
+      nixgrpc::Call call;
+      auto status = addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, call);
+      // Read here, so whatever way the attempt left.
+      accepted = call.ctx().GetServerInitialMetadata().contains("x-nix-accepted");
+      return status;
     });
+    // A path this process found absent before (a sort's answer) is valid now.
+    for (const auto & [pathInfo, nar] : paths) {
+      invalidatePathInfoCacheFor(pathInfo.path);
+    }
 }
 
 auto GrpcStore::addMultipleToStoreOnce(
     std::vector<std::pair<ValidPathInfo, ReplayableNar>> & paths, Activity & act, RepairFlag repair,
-    CheckSigsFlag checkSigs, const Metadata & headers, bool & accepted) -> grpc::Status
+    CheckSigsFlag checkSigs, const Metadata & headers, nixgrpc::Call & call) -> grpc::Status
 {
     uint64_t bytesExpected = 0;
     for (auto & [pathInfo, nar] : paths) {
@@ -496,8 +518,9 @@ auto GrpcStore::addMultipleToStoreOnce(
     }
     act.setExpected(actCopyPath, bytesExpected);
 
-    nixgrpc::Call call;
     addHeaders(call.ctx(), headers);
+    // Asks the builder to say in early response headers that it took the call.
+    call.ctx().AddMetadata("x-nix-tell-accepted", "1");
     remote::AddMultipleReply reply;
     auto writer = stub->AddMultipleToStore(&call.ctx(), &reply);
 
@@ -530,7 +553,6 @@ auto GrpcStore::addMultipleToStoreOnce(
         if (status.ok()) {
           throw;
         }
-        accepted = call.ctx().GetServerInitialMetadata().contains("x-nix-accepted");
         return status;
     } catch (...) {
         // The server may still be reading. A status other than our cancel
@@ -542,9 +564,7 @@ auto GrpcStore::addMultipleToStoreOnce(
         }
         return status;
     }
-    auto status = writer->Finish();
-    accepted = call.ctx().GetServerInitialMetadata().contains("x-nix-accepted");
-    return status;
+    return writer->Finish();
 }
 
 } // namespace nix

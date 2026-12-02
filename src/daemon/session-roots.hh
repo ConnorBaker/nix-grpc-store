@@ -30,37 +30,29 @@ public:
     using Clock = std::chrono::steady_clock;
     using Open = std::function<nix::ref<nix::Store>()>;
 
+    static constexpr std::chrono::seconds defaultTtl{3600};
     static constexpr size_t defaultCap = 256;
 
-    // What a hold is for. A session that held only what queries answered
-    // present is evicted before one that holds uploads or outputs, so
-    // clients that only ask cannot push out the paths of one that builds
-    // while there is a query-only session to evict. When every session
-    // holds uploads or outputs, a new one evicts the least recently used,
-    // and that is logged. A session that held an upload or an output once
-    // stays one that does: its later queries do not make it evictable
-    // first, as its uploads and outputs are still held.
+    // What a hold is for. A session that only held what queries answered
+    // present is evicted before one that held an upload or a build; one
+    // that held an upload or a build goes only when no other is left.
+    // A session that held an upload or a build stays one that does.
     enum class Hold : uint8_t { queried, kept };
 
-    SessionRoots(Open open, std::chrono::seconds ttl, size_t cap = defaultCap)
+    explicit SessionRoots(Open open, std::chrono::seconds ttl = defaultTtl, size_t cap = defaultCap)
         : open_(std::move(open))
         , ttl_(ttl)
         , cap_(cap)
     {
     }
 
-    // Also refreshes the session. No-op without a session or paths. Throws
-    // if the session's nix-daemon connection cannot be opened: answering
-    // without holding would let the garbage collector take what was
-    // answered present.
+    // Also refreshes the session. No-op without a session or without paths.
     void hold(
         std::string_view session,
         const std::vector<nix::StorePath> & paths,
-        Hold why = Hold::kept,
+        Hold why,
         Clock::time_point now = Clock::now())
     {
-        // Nothing to hold: no nix-daemon connection for a query that
-        // found nothing present.
         if (session.empty() || paths.empty()) {
             return;
         }
@@ -76,12 +68,6 @@ public:
             drop(session);
             add(*roots(session, why, now));
         }
-    }
-
-    [[nodiscard]] auto holds(std::string_view session) -> bool
-    {
-        absl::MutexLock const lock(mutex_);
-        return held_.contains(session);
     }
 
 private:
@@ -181,7 +167,7 @@ private:
     {
         std::shared_ptr<nix::Store> store;
         Clock::time_point last;
-        bool keeps = false; // held an upload or an output, not only queried paths
+        bool keeps = false; // held an upload or a build, not only what queries answered
     };
 
     static void touch(Held & held, Hold why, Clock::time_point now)

@@ -1,16 +1,15 @@
 //! tests/bounce.nix: a node that is its own scheduler's only builder, with
 //! one build slot, and a client with one build thread. A job whose input the
 //! node lost and cannot fetch is given back by the worker, unnamed, and
-//! placed again at once; its client bounces it and, the third time, lets it
-//! rest. Unnamed because the node's niks3 cache (--niks3-cache-url) holds
-//! the input, which the node published when it built it (and again when it
-//! answered the client's query): the cache did not lose it (Cache::lost),
-//! so another worker might get it (gatherInputs). This node cannot, as it
-//! has no substituter (tests/bounce.nix). A job
-//! the client wants meanwhile must get the slot: the bounced job's
-//! placements are cancelled while the client does not follow it
-//! (src/client/executor.hh, Job::followed), instead of holding the slot
-//! until each expires unclaimed, again and again.
+//! placed again at once; its client bounces it and, from the second time,
+//! lets it rest. Unnamed because the node's niks3 cache (--niks3-cache-url)
+//! holds the input, which the node published when it built it: the cache
+//! did not lose it (Cache::lost), so another worker might get it
+//! (gatherInputs). This node cannot, as it has no substituter
+//! (tests/bounce.nix). A job the client wants meanwhile must get the slot:
+//! the bounced job's placements are cancelled while the client does not
+//! follow it (src/client/executor.hh, Job::followed), instead of holding the
+//! slot until each expires unclaimed, again and again.
 use crate::fixtures::*;
 use crate::harness::{MACHINE, env, journal_count, retry};
 
@@ -21,11 +20,11 @@ const UNIT: &str = "nix-grpc-daemon.service";
 const STORE_ARGS: &str = "&max-builds=1&reschedule-retries=3";
 
 /// From the held build's release to the client's exit, which takes the
-/// bounced job's five calls and rests (about 4 s with the fix), in polls of
+/// bounced job's four calls and rests (about 2 s with the fix), in polls of
 /// 500 ms: 120 s. Counted, not timed: a pause of the whole sandbox (a farm
 /// freezing it) pauses the client too, and spends at most one poll of it.
-/// Without the fix the client never exits, and the first placement it left
-/// expires after the worker's 60 s (Builder::expectTimeout).
+/// Without the fix a placement made while the job rests is never claimed
+/// and expires after the worker's 60 s (Builder::expectTimeout).
 const RELEASE_TO_EXIT_POLLS: u32 = 240;
 
 fn instantiate(attr: &str, tag: &str) -> String {
@@ -55,14 +54,24 @@ fn done(drv: &str, reason: &str) -> u64 {
     )
 }
 
+/// The client's unit `tag` has exited.
+fn ended(tag: &str) -> bool {
+    !matches!(unit_state(tag).as_str(), "active" | "activating")
+}
+
 /// Lets the held build of `tag` end: its builder reads a line from the
-/// fifo in its build directory (as tests/e2e/handover.rs release). The
-/// open does not block: no reader yet fails it, ENXIO.
+/// fifo in its build directory. The open does not block: no reader yet
+/// fails it, ENXIO.
 fn try_release(tag: &str) -> bool {
     let script = r#"p=$(pgrep -f "^sh -c mkfifo release; echo HELD-STARTED-$1 ") && python3 -c '
 import os, sys
 os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"\n")' "/proc/$p/cwd/release""#;
     run(&["sh", "-c", script, "sh", tag]).code == 0
+}
+
+/// The held build of `tag` runs (try_release's pattern).
+fn held_started(tag: &str) -> bool {
+    run(&["pgrep", "-f", &format!("^sh -c mkfifo release; echo HELD-STARTED-{tag} ")]).code == 0
 }
 
 #[test]
@@ -71,7 +80,7 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
     let expr = env("NGS_BOUNCE_EXPR");
     let store = format!("{STORE}{STORE_ARGS}");
     // The input, built through the node first: valid there, so the client
-    // plans no job for it.
+    // plans no job for it; published to the node's niks3.
     let built = run(&[
         "nix", "build", "--no-link", "--print-out-paths", "--store", &store, "--eval-store", "local",
         "-f", &expr, "input", "--argstr", "tag", tag,
@@ -124,31 +133,24 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
     assert!(err.contains("gave up after"), "the bounced job did not give up: {err}");
     succeed(&["nix-store", "--check-validity", &output(&wanted)]);
     // At most three placements are never called. Each call is given back
-    // for the missing input (FAILED_PRECONDITION: bounceOf in bounce.hh
-    // makes it refused and left), and the scheduler places the job again at
-    // once, once: the node has one slot, which that placement holds until
-    // the client calls it or it expires, and none expired (asserted above).
+    // for the missing input (FAILED_PRECONDITION, unnamed: a bounce that is
+    // neither refused nor a cut), and the scheduler places the job again at
+    // once: the node has one slot, which that placement holds until the
+    // client calls it or it expires, and none expired (asserted above).
     // Executor::bounced with reschedule-retries 3 then
-    // - 1st give-back: free (`left`, the first per worker), released and
-    //   wanted again at once;
-    // - 2nd: bounced 1, waits 1, wanted again at once;
-    // - 3rd and 4th: bounced 2 and 3, waits > 1, so it rests;
-    // - 5th: bounced 4 > 3, so it gives up.
+    // - 1st give-back: bounced 1, wanted again at once;
+    // - 2nd and 3rd: bounced 2 and 3, so it rests;
+    // - 4th: bounced 4 > 3, so it gives up.
     // Wanted again at once: the released job is the one the client's single
     // build thread wants next, as `user` outranks `wanted` (top's cp_hint,
     // tests/bounce.nix). Its Want goes out in the batch that would carry
     // the Cancel, and takeBatch takes Wants first, so takeCancels drops the
-    // Cancel; Dispatcher::onWant sends the placement the scheduler already
-    // made (`res.assigned`), and Executor::onAssigned takes it while the job
-    // is Wanted, so it is called. After a rest or the give-up the client
+    // Cancel; the scheduler sends the placement it already made, which the
+    // client takes and calls. After a rest or the give-up the client
     // cancels (Dispatcher::onCancel drops the entry and revokes that
     // placement): one placement each, never called. A rest's end sends a
     // new Want whose placement is called. So placements <= calls + 3
-    // (2 rests + the give-up), equal when every give-back arrives before
-    // the Want or Cancel that follows it; when the Want comes first, the
-    // scheduler places the job there once, and the bound still holds. A
-    // client that cancels a job it wants again loses a placement each time,
-    // and may call one after its revoke.
+    // (2 rests + the give-up).
     let calls = done(&user, "INPUT_UNAVAILABLE");
     let placed = scheduled(&user, "assigned");
     assert!(
@@ -159,25 +161,4 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
         !err.contains("not scheduled here"),
         "the client called a placement of the bounced job that it had cancelled: {err}"
     );
-}
-
-/// The held build of `tag` runs (try_release's pattern).
-fn held_started(tag: &str) -> bool {
-    run(&["pgrep", "-f", &format!("^sh -c mkfifo release; echo HELD-STARTED-{tag} ")]).code == 0
-}
-
-/// The worker marks every status its BuildDerivation handler returns
-/// (src/build-answer.hh), so its client tells a give-back whose message
-/// quotes a broken stream from a stream that broke (nixgrpc::buildGoesOn).
-/// Here one it refuses, a call in a protocol it does not speak.
-#[test]
-fn a_worker_marks_its_build_answers() {
-    let proto = env("NGS_PROTO");
-    let out = run(&[
-        "grpcurl", "-plaintext", "-v", "-import-path", &proto, "-proto", "nix_remote.proto", "-d",
-        r#"{"protocol": 0}"#, "127.0.0.1:50051", "nix.remote.NixRemote/BuildDerivation",
-    ]);
-    let text = out.combined();
-    assert!(text.contains("unsupported build protocol or mode"), "not the handler's answer: {text}");
-    assert!(text.contains("x-nix-answered: 1"), "the answer is not marked: {text}");
 }

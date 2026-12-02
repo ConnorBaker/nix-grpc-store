@@ -75,17 +75,14 @@ struct Backends
         // as build.json's `client`.
         std::string client;
 
-        // The settings SetOptions overrides by name: `extra`, and over it
-        // these.
-        [[nodiscard]] auto overrides(std::map<std::string, std::string> extra = {}) const
-            -> std::map<std::string, std::string>
+        // The settings SetOptions overrides by name.
+        [[nodiscard]] auto overrides() const -> std::map<std::string, std::string>
         {
-            extra.insert_or_assign("builders", "");
-            extra.insert_or_assign("timeout", std::to_string(buildTimeout));
+            std::map<std::string, std::string> out{{"builders", ""}, {"timeout", std::to_string(buildTimeout)}};
             if (!client.empty()) {
-                extra.insert_or_assign("build-client", client);
+                out.insert_or_assign("build-client", client);
             }
-            return extra;
+            return out;
         }
     };
 

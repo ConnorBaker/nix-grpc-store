@@ -21,10 +21,10 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
+#include <google/protobuf/repeated_ptr_field.h>
 #include <nix/util/error.hh>
 #include <nix/util/strings.hh>
 #include <nix/util/types.hh>
-#include <google/protobuf/repeated_ptr_field.h>
 
 #include "logfmt.hh"
 #include "metrics.hh"
@@ -38,12 +38,27 @@ using nix::remote::SchedMsg;
 
 namespace {
 constexpr size_t maxSystemLen = 64;
-// A lease id is a client's own name for its chain (build-client.sh: a UUID).
+// A lease id is a client's own name for its chain (a UUID, say).
 constexpr size_t maxLeaseIdLen = 128;
 // Whoever knows a lease id can end that lease: the journal shows its start.
 constexpr size_t leaseIdLogged = 8;
 constexpr double statsEveryMs = 1000;
 constexpr double msPerSecond = 1000;
+
+auto machinesOf(const google::protobuf::RepeatedPtrField<nix::remote::Machine> & said) -> std::vector<sched::Machine>
+{
+    std::vector<sched::Machine> machines;
+    machines.reserve(static_cast<size_t>(said.size()));
+    for (const auto & machine : said) {
+        sched::Machine mach{.systems = {}, .jobs = machine.jobs()};
+        for (const auto & [system, offered] : machine.systems()) {
+            mach.systems.emplace(system, std::vector<std::string>(offered.features().begin(), offered.features().end()));
+        }
+        machines.push_back(std::move(mach));
+    }
+    return machines;
+}
+
 // A client whose stream broke reconnects within its backoff and Wants its
 // assigned drvs again. Until then their builds keep running.
 } // namespace
@@ -151,9 +166,9 @@ void Dispatcher::lookupLoop()
         try {
             auto const startMs = nowMs();
             lookupQueuedSeconds.Observe((startMs - job.sinceMs) / msPerSecond);
-            auto const cached = lookup(job.msgs);
+            auto cached = lookup(job.pending->msgs);
             lookupCacheSeconds.Observe((nowMs() - startMs) / msPerSecond);
-            applyClientMsgs(*job.client, job.msgs, cached);
+            looked(*job.client, *job.pending, std::move(cached));
         } catch (std::exception & err) {
             logLine(LogLevel::info, {{"event", "client_failed"}, {"client", std::to_string(job.client->id)}, {"error", err.what()}});
                     const Lock lock(*this);
@@ -342,22 +357,6 @@ void Dispatcher::debugLog(std::initializer_list<LogField> fields)
         log(LogLevel::debug, fields);
     }
 }
-
-namespace {
-auto farmOf(const google::protobuf::RepeatedPtrField<nix::remote::FarmMachine> & machines) -> std::vector<sched::FarmMachine>
-{
-    std::vector<sched::FarmMachine> farm;
-    farm.reserve(static_cast<size_t>(machines.size()));
-    for (const auto & machine : machines) {
-        sched::FarmMachine mach{.systems = {}, .jobs = machine.jobs()};
-        for (const auto & [system, offered] : machine.systems()) {
-            mach.systems.emplace(system, std::vector<std::string>(offered.features().begin(), offered.features().end()));
-        }
-        farm.push_back(std::move(mach));
-    }
-    return farm;
-}
-} // namespace
 
 // "builtin" (fetchurl) runs anywhere. Count it as the scheduler's own system.
 auto Dispatcher::systemFor(std::string_view system) const -> std::string_view
@@ -663,12 +662,36 @@ void Dispatcher::clientMsgs(const ClientPtr & client, const nix::remote::ClientM
         config.present && std::ranges::any_of(msgs.msgs(), [](const nix::remote::ClientMsg & msg) -> bool {
             return msg.has_want() && wantsLookup(msg.want());
         });
-    if (needs && !lookupThreads.empty()) {
+    const bool aside = needs && !lookupThreads.empty(); // a lookup thread looks it up
+    Pending * pending = nullptr;
+    {
+        const absl::MutexLock lock(client->order);
+        if (!aside && client->pending.empty()) {
+            // Nothing of this client is before it: applied from where it is, without a copy.
+            applyClientMsgs(*client, msgs, lookup(msgs));
+            return;
+        }
+        client->pending.push_back({.msgs = msgs, .cached = {}, .ready = false});
+        pending = &client->pending.back(); // stays where it is while others come and go
+    }
+    if (aside) {
         const absl::MutexLock lock(lookupMutex);
-        lookupQueue.push_back({.client = client, .msgs = msgs, .sinceMs = nowMs()});
+        lookupQueue.push_back({.client = client, .pending = pending, .sinceMs = nowMs()});
         return;
     }
-    applyClientMsgs(*client, msgs, lookup(msgs));
+    looked(*client, *pending, lookup(msgs));
+}
+
+void Dispatcher::looked(Client & client, Pending & pending, std::vector<bool> cached)
+{
+    const absl::MutexLock lock(client.order);
+    pending.cached = std::move(cached);
+    pending.ready = true;
+    while (!client.pending.empty() && client.pending.front().ready) {
+        auto const first = std::move(client.pending.front());
+        client.pending.pop_front();
+        applyClientMsgs(client, first.msgs, first.cached);
+    }
 }
 
 void Dispatcher::applyClientMsgs(
@@ -746,8 +769,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
          .lingerMs = want.lease_id().size() > maxLeaseIdLen
                          ? 0
                          : std::min(static_cast<double>(want.linger_s()) * msPerSecond, config.maxLingerMs),
-         .leaseId = want.lease_id(),
          .runsElsewhere = !want.running_on().empty(),
+         .leaseId = want.lease_id(),
          .builtin = want.system() == "builtin"},
         nowMs());
     if (res.idleMs) {
@@ -759,6 +782,8 @@ void Dispatcher::onWant(Client & client, const nix::remote::Want & want, bool ca
     }
     if (res.assigned) {
         client.send(assignedMsg(res.drv));
+        // It may have been kept until now (`lingering`).
+        exportStats(false);
         return;
     }
     dispatchLocked();
@@ -811,10 +836,39 @@ void Dispatcher::onRelease(Client & client, const nix::remote::Release & release
     exportStats(false);
 }
 
+namespace {
+// The line for a build kept, queued or assigned, for its leases' clients.
+void logLingering(const auto & ent, double now)
+{
+    std::string ids;
+    for (const auto & lse : ent.leases) {
+        ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "lingering"},
+         {"drv", ent.drvPath},
+         {"state", ent.worker == sched::noWorker ? "queued" : "assigned"},
+         {"leases", ids},
+         {"linger_s", std::to_string(static_cast<int64_t>((ent.keptUntilMs - now) / msPerSecond))}});
+}
+} // namespace
+
 void Dispatcher::clientGone(const ClientPtr & clientPtr)
 {
     auto & client = *clientPtr;
+    const absl::MutexLock order(client.order);
     const Lock lock(*this);
+    // Its Cancels that still wait behind a lookup count: the builds they
+    // name are revoked now. Left to the hold below, they would run on for
+    // a client that said it does not want them.
+    for (const auto & pending : client.pending) {
+        for (const auto & msg : pending.msgs.msgs()) {
+            if (msg.has_cancel()) {
+                onCancel(client, msg.cancel());
+            }
+        }
+    }
     client.gone = true;
     clients.erase(client.id);
     auto const now = nowMs();
@@ -834,17 +888,7 @@ void Dispatcher::clientGone(const ClientPtr & clientPtr)
     // lease is over or released.
     for (auto const drv : kept) {
         if (const auto & ent = core.entry(drv); ent && !ent->leases.empty()) {
-            std::string ids;
-            for (const auto & lse : ent->leases) {
-                ids += (ids.empty() ? "" : ",") + (lse.id.empty() ? std::string("-") : lse.id.substr(0, leaseIdLogged));
-            }
-            logLine(
-                LogLevel::info,
-                {{"event", "lingering"},
-                 {"drv", ent->drvPath},
-                 {"state", ent->worker == sched::noWorker ? "queued" : "assigned"},
-                 {"leases", ids},
-                 {"linger_s", std::to_string(static_cast<int64_t>((ent->keptUntilMs - now) / msPerSecond))}});
+            logLingering(*ent, now);
         }
     }
     metrics.schedClients(-1);
@@ -898,10 +942,10 @@ void Dispatcher::onHello(Worker & worker, const nix::remote::Hello & hel)
          .systems = std::move(systems),
          .features = {hel.features().begin(), hel.features().end()},
          .maxJobs = hel.max_jobs(),
-         .farm = farmOf(hel.farm()),
+         .machines = machinesOf(hel.machines()),
          .running = std::move(running),
          .faulty = hel.publish_failing()},
-        superseded);
+        superseded, nowMs());
     workers[*worker.id] = &worker;
     membershipChangedLocked();
     for (auto const sup : superseded) {
@@ -993,19 +1037,17 @@ void Dispatcher::workerMsgLocked(Worker & worker, const nix::remote::WorkerMsg &
     } else if (msg.has_done()) {
         onDone(*worker.id, msg.done());
     } else if (msg.has_load()) {
-        const auto & load = msg.load();
-        core.setDraining(*worker.id, load.draining());
-        if (load.has_max_jobs()) {
-            core.setMaxJobs(*worker.id, load.max_jobs());
-            core.setFarm(*worker.id, farmOf(load.farm()));
+        core.setDraining(*worker.id, msg.load().draining());
+        if (msg.load().has_max_jobs()) {
+            core.setMaxJobs(*worker.id, msg.load().max_jobs());
+            core.setMachines(*worker.id, machinesOf(msg.load().machines()));
         }
-        if (load.publish_failing() != core.worker(*worker.id).faulty) {
-            logLine(
+        if (core.setFaulty(*worker.id, msg.load().publish_failing())) {
+            log(
                 LogLevel::info,
-                {{"event", load.publish_failing() ? "publish_failing" : "publishing"},
+                {{"event", msg.load().publish_failing() ? "publish_failing" : "publishing"},
                  {"worker", core.worker(*worker.id).addr}});
         }
-        core.setFaulty(*worker.id, load.publish_failing());
         membershipChangedLocked();
         placeabilityChangedLocked();
     }

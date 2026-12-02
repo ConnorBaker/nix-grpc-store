@@ -1,26 +1,21 @@
-# A node that is its own scheduler's only builder, configured as such nodes
-# are deployed: both roles, socket-activated with the default idle timeout,
-# proxying to the local nix-daemon. Switches between this configuration and
-# its specialisations reload the unit mid-build, see src/daemon/takeover.hh
-# and tests/e2e/handover.rs. `part` picks the tests: "upgrade" (what a
-# reload hands over, and what a stop or idle timeout does after it),
-# "chain" (reloads while older generations still build) or "failures"
-# (takeovers that fail, crash or are refused) or "gc" (inputs the garbage
-# collector takes between a client's plan and the build that needs them).
+# A node that is its own scheduler's only builder, as the module sets one up
+# by default: both roles, socket-activated. Switches between this
+# configuration and its specialisations reload the unit while a build runs,
+# see src/daemon/takeover.hh and tests/e2e/handover.rs.
 {
   pkgs,
   nixPkgs,
   module,
   e2eTests,
-  part,
-  # For "chain": the daemon of a rollback, see the specialisation `old`.
+  # The daemon of a rollback, one that predates the links between
+  # generations: runs handover::chain alone, with the specialisation `old`.
   oldDaemon ? null,
 }:
 
 let
   # Says when it starts, so the test knows the build is under way and how
   # often it ran, and if `hold`, runs until the test writes a line to the
-  # fifo `release` in its build directory (tests/e2e/handover.rs release).
+  # fifo `release` in its build directory.
   slowExpr = pkgs.writeText "slow.nix" ''
     { tag, hold ? true }:
     derivation {
@@ -31,10 +26,11 @@ let
       args = [ "-c" "mkfifo release; echo SLOW-STARTED-''${tag} >&2; ''${if hold then "read x < release" else ":"}; echo ''${tag} > $out" ];
     }
   '';
-  # For "gc" (tests/e2e/handover.rs gc): `input`, fixed-output like a
-  # fetched crate, which the test builds on the node before the client
-  # plans; and `consumer`, of it and of a slow build, so the consumer starts
-  # only once the test releases that build.
+  # For tests/e2e/handover.rs's inputs the garbage collector takes between a
+  # client's plan and the build that needs them: `input`, fixed-output like a
+  # fetched crate, which the test builds on the node before the client plans;
+  # and `consumer`, of it and of a slow build, so the consumer starts only
+  # once the test releases that build.
   gcExpr = pkgs.writeText "gc.nix" ''
     { tag }:
     let
@@ -64,7 +60,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "nix-grpc-handover-${part}";
+  name = if oldDaemon == null then "nix-grpc-handover" else "nix-grpc-handover-chain";
   globalTimeout = 900;
 
   # For the vsock device the agent of tests/e2e listens on.
@@ -85,8 +81,11 @@ pkgs.testers.runNixOSTest {
         substituters = lib.mkForce [ ];
       };
       system.extraDependencies = [ pkgs.coreutils ];
-      # Connects to a takeover offer as a process the offer has to refuse.
-      environment.systemPackages = [ pkgs.python3 ];
+      # curl reads the metrics, python3 opens the fifo without blocking.
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.python3
+      ];
 
       programs.nix-grpc-store.enable = true;
       services.nix-grpc-daemon = {
@@ -95,7 +94,11 @@ pkgs.testers.runNixOSTest {
         trustClients = true;
         # The VM disk is small.
         minFree = "0";
+        # The first test fills the node with two builds.
+        maxJobs = 2;
         package = config.programs.nix-grpc-store.package;
+        # The old process has to free the port for its successor.
+        metricsListen = "127.0.0.1:9464";
       };
 
       specialisation = {
@@ -113,30 +116,21 @@ pkgs.testers.runNixOSTest {
           };
         # Fails to start once it has the sockets: systemd's socket already
         # holds the metrics port.
-        broken.configuration.services.nix-grpc-daemon.metricsListen = "127.0.0.1:50051";
+        broken.configuration.services.nix-grpc-daemon.metricsListen = lib.mkForce "127.0.0.1:50051";
         # systemd gives a reload 5 s.
         quick-timeout.configuration.systemd.services.nix-grpc-daemon.serviceConfig.TimeoutStartSec = "5s";
-        # Idles out after 20 s.
-        idle.configuration.services.nix-grpc-daemon.idleTimeout = lib.mkForce 20;
         # Lets a session's paths go 60 s after its last call
         # (tests/e2e/handover.rs SESSION_TTL).
         short-sessions.configuration.services.nix-grpc-daemon.extraFlags = [
           "--session-ttl"
           "60"
         ];
+        # Idles out 20 s after its last call.
+        idle.configuration.services.nix-grpc-daemon.idleTimeout = lib.mkForce 20;
       }
       // lib.optionalAttrs (oldDaemon != null) {
         # A rollback to a daemon that predates the links between generations.
-        # It predates --min-free, which the module passes: drop the flag.
-        old.configuration.services.nix-grpc-daemon.package = lib.mkForce (
-          pkgs.writeShellScriptBin "nix-grpc-daemon" ''
-            args=()
-            while [ $# -gt 0 ]; do
-              if [ "$1" = --min-free ]; then shift 2; else args+=("$1"); shift; fi
-            done
-            exec ${lib.getExe' oldDaemon "nix-grpc-daemon"} "''${args[@]}"
-          ''
-        );
+        old.configuration.services.nix-grpc-daemon.package = lib.mkForce oldDaemon;
       };
     };
 
@@ -144,16 +138,14 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     ''
       ${import ./lib/e2e.nix { inherit e2eTests; }}
-      ${import ./lib/waits.nix}
-      wait_unit(machine, "nix-daemon.socket")
-      wait_unit(machine, "nix-grpc-daemon.socket")
+      machine.wait_for_unit("nix-daemon.socket")
+      machine.wait_for_unit("nix-grpc-daemon.socket")
 
-      with subtest("${part}"):
-          run_e2e(
-              {"machine": machine},
-              {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_GC_EXPR": "${gcExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
-              "handover::${part}::",
-              "--test-threads=1",
-          )
+      run_e2e(
+          {"machine": machine},
+          {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_GC_EXPR": "${gcExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
+          ${if oldDaemon == null then ''"handover::", "--skip", "handover::chain::",'' else ''"handover::chain::",''}
+          "--test-threads=1",
+      )
     '';
 }

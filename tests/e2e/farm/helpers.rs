@@ -3,13 +3,13 @@ use std::thread;
 
 use crate::harness::*;
 
-pub const UNIT: &str = "nix-grpc-daemon";
-
 pub const CLIENT: Node = Node("client");
 pub const LB: Node = Node("lb");
 pub const WORKER1: Node = Node("worker1");
 pub const WORKER2: Node = Node("worker2");
 pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
+
+pub const UNIT: &str = "nix-grpc-daemon";
 
 /// The slow builds (farm.nix), which run until released.
 /// The inner sh, its last argument, not the build's outer sh, which has
@@ -89,20 +89,6 @@ pub fn holders(path: &str) -> Vec<Node> {
 
 pub fn worker_metrics(w: Node) -> Vec<String> {
     crate::harness::metrics(w, 9464)
-}
-
-/// `w`'s nix_grpc_build_info line.
-pub fn build_info(w: Node) -> String {
-    worker_metrics(w)
-        .into_iter()
-        .find(|l| l.starts_with("nix_grpc_build_info{"))
-        .unwrap_or_else(|| panic!("no nix_grpc_build_info on {}", w.0))
-}
-
-/// The `features` label of a metrics line.
-pub fn features_label(line: &str) -> Option<&str> {
-    let (_, rest) = line.split_once(r#"features=""#)?;
-    rest.split('"').next()
 }
 
 fn value(line: &str) -> i64 {
@@ -252,6 +238,20 @@ pub fn farm_ready() {
     retry(&[], "one scheduler with both workers", settled);
 }
 
+/// Starts `w`'s daemon again unless it runs, then waits for the farm to settle.
+pub fn restart_daemon(w: Node) {
+    wait_until_succeeds(
+        w,
+        &[
+            "sh",
+            "-c",
+            "systemctl is-active nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
+        ],
+    );
+    wait_members(&system(), &WORKERS);
+    retry(&[], "scheduler settled", settled);
+}
+
 pub fn building() -> Vec<Node> {
     WORKERS
         .into_iter()
@@ -263,6 +263,15 @@ pub fn release_slow() {
     for w in WORKERS {
         run(w, &["pkill", "-f", BUILDER[2]]);
     }
+}
+
+/// Keeps releasing: a build that died with its worker starts again only once
+/// the scheduler has reassigned it.
+pub fn release_until_done(unit: &str) {
+    retry(&[], &format!("{unit} ended, its slow builds released"), || {
+        release_slow();
+        ended(CLIENT, unit)
+    });
 }
 
 pub fn spawn_build(unit: &str, tag: &str) {
@@ -287,16 +296,6 @@ pub fn spawn_build(unit: &str, tag: &str) {
     );
 }
 
-/// Releases slow builds until `unit` has ended: for a client whose build
-/// may start again (moved, or rebuilt after its builder died) after a
-/// release, which a slow build no longer ends by itself.
-pub fn release_until_done(unit: &str) {
-    retry(&[], &format!("{unit} ended, its slow builds released"), || {
-        release_slow();
-        ended(CLIENT, unit)
-    });
-}
-
 pub fn wait_unit_done(units: &str) {
     for unit in units.split_whitespace() {
         retry(&[], &format!("{unit} ended"), || ended(CLIENT, unit));
@@ -311,9 +310,20 @@ pub fn assert_unit_success(unit: &str) {
     }
 }
 
+/// Clients that joined a build another one had asked for.
+pub fn attached() -> i64 {
+    WORKERS.into_iter().map(|w| events(w, "attached")).sum()
+}
+
+pub fn wait_attached(before: i64) {
+    retry(&[], "a second client joined the build", || {
+        attached() > before
+    });
+}
+
 /// Waits for a slow build to run, which the client in `unit` asked for.
 pub fn wait_building(unit: &str) {
-    retry(&[(CLIENT, unit)],"a slow build is running", || {
+    retry(&[(CLIENT, unit)], "a slow build is running", || {
         !building().is_empty()
     });
 }
@@ -398,22 +408,6 @@ pub fn nar_of(path: &str) -> String {
         .to_string()
 }
 
-/// The HTTP status the cache answers for `key`.
-pub fn cache_status(key: &str) -> String {
-    succeed(
-        LB,
-        &[
-            "curl",
-            "-s",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{http_code}",
-            &format!("{}/{key}", env("NGS_NIKS3_URL")),
-        ],
-    )
-}
-
 /// Deletes `key` from the cache's bucket behind niks3's back, which keeps
 /// listing it.
 pub fn lose(key: &str) {
@@ -422,12 +416,14 @@ pub fn lose(key: &str) {
         &[
             "sh",
             "-c",
-            r#"curl -sf -X DELETE --aws-sigv4 aws:amz:us-east-1:s3 --user "$(cat /etc/niks3-test/s3-credentials)" "http://lb:9000/farm/$1""#,
+            r#"set -e
+curl -sf -X DELETE --aws-sigv4 aws:amz:us-east-1:s3 --user "$(cat /etc/niks3-test/s3-credentials)" "http://lb:9000/farm/$2"
+test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$2")" = 404"#,
             "sh",
+            &env("NGS_NIKS3_URL"),
             key,
         ],
     );
-    assert_eq!(cache_status(key), "404", "{key} is still in the cache");
 }
 
 /// `nix build` of DEP's `job` for `tag` through `store`, its input needing
@@ -465,20 +461,6 @@ pub fn build_dep_job(store: &str, tag: &str, job_features: &str, nondet: bool) -
     )
 }
 
-/// Starts `w`'s daemon again unless it runs, then waits for the farm to settle.
-pub fn restart_daemon(w: Node) {
-    wait_until_succeeds(
-        w,
-        &[
-            "sh",
-            "-c",
-            "systemctl is-active nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
-        ],
-    );
-    wait_members(&system(), &WORKERS);
-    retry(&[], "scheduler settled", settled);
-}
-
 /// Deletes the NAR of `path` from the bucket without telling niks3.
 pub fn lose_nar(path: &str) {
     succeed(
@@ -496,4 +478,17 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "$1/$nar")" = 404"#,
             &path["/nix/store/".len()..][..32],
         ],
     );
+}
+
+/// Runs niks3's own garbage collection: every closure no pin holds goes,
+/// with its narinfo and NAR, before it returns.
+pub fn collect_cache() {
+    let o = run(LB, &["sh", "-c", &env("NGS_NIKS3_GC")]);
+    assert_eq!(o.code, 0, "niks3 gc failed: {}", o.combined());
+}
+
+/// The HTTP status the cache answers for `key`, a narinfo or a NAR.
+pub fn cache_status(key: &str) -> String {
+    let url = format!("{}/{key}", env("NGS_NIKS3_URL"));
+    succeed(LB, &["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", &url])
 }

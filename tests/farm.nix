@@ -1,8 +1,6 @@
 # Multi-node end to end: niks3 + S3, two builder nodes (both may
 # schedule, niks3 picks one) behind envoy, a CI client using the build hook and an OIDC
-# developer. `part` picks the tests (`parts` below), so that each check fits
-# in one build client: every part boots this farm afresh and runs some of
-# tests/e2e/farm's modules.
+# developer.
 {
   pkgs,
   nixPkgs,
@@ -10,7 +8,8 @@
   niks3,
   mockOidc,
   e2eTests,
-  part,
+  # "main" or "restarts": each boots the farm afresh
+  phase ? "main",
 }:
 
 let
@@ -68,16 +67,14 @@ let
     ];
     testCerts.trusted = [ "public-ca" ];
     nix.package = nixPkgs.nix-everything;
-    # The other parts keep nix's default configuration, but for the
-    # ca-derivations the workers enable below.
+    # farm::ca's hook uploads an impure derivation to the builders, whose
+    # daemons must accept it. Like integration's ca part, every node
+    # enables these.
     nix.settings.experimental-features = [
       "nix-command"
-    ]
-    ++ lib.optionals (part == "ca") [
       "ca-derivations"
       "dynamic-derivations"
       "impure-derivations"
-      "recursive-nix"
     ];
   };
 
@@ -89,8 +86,13 @@ let
         common
         module
       ];
-      # The recovery test uploads a floating content-addressed derivation.
-      nix.settings.experimental-features = [ "ca-derivations" ];
+      # The recovery test uploads a floating content-addressed derivation;
+      # farm::ca checks the features these add and builds dynamic ones.
+      nix.settings.experimental-features = [
+        "ca-derivations"
+        "dynamic-derivations"
+        "recursive-nix"
+      ];
       # Without cache.nixos.org, which the VM cannot reach.
       nix.settings.substituters = lib.mkForce [ config.services.nix-grpc-daemon.niks3.cacheUrl ];
       services.nix-grpc-daemon = {
@@ -146,7 +148,7 @@ let
         };
       };
       nix.settings.extra-substituters = [ "${offerUrl}?want-mass-query=true" ];
-      # A test resets one NAR download of worker1's nix-daemon (root).
+      # A test resets one NAR download of a worker's nix-daemon (root).
       environment.systemPackages = [ pkgs.iptables ];
       programs.nix-grpc-store.enable = true;
       networking.firewall.allowedTCPPorts = [ 50051 ];
@@ -225,91 +227,9 @@ let
       ];
     }
   '';
-  # Floating content-addressed derivations: `a`, `b` on `a`, and `slow` (as
-  # in slow.nix), and `dynamic`, which reads the output of `inner`, the
-  # derivation that the text-hashed `producer` outputs, byte for byte.
-  caExpr = pkgs.writeText "ca.nix" ''
-    { tag }:
-    let
-      ca = name: script: derivation {
-        inherit name;
-        system = builtins.currentSystem;
-        builder = "/bin/sh";
-        args = [ "-c" script ];
-        __contentAddressed = true;
-        outputHashMode = "recursive";
-        outputHashAlgo = "sha256";
-      };
-    in
-    rec {
-      a = ca "ca-a-''${tag}" "echo a-''${tag} > $out";
-      b = ca "ca-b-''${tag}" "read x < ''${a}; echo b-$x > $out";
-      slow = ca "ca-slow-''${tag}" "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-holding; echo slow-''${tag} > $out";
-      inner = ca "ca-inner-''${tag}" "echo inner-''${tag} > $out";
-      producer = derivation {
-        name = "ca-inner-''${tag}.drv";
-        system = builtins.currentSystem;
-        builder = "/bin/sh";
-        args = [ "-c" "read -r d < ''${builtins.unsafeDiscardOutputDependency inner.drvPath}; printf %s \"$d\" > $out" ];
-        __contentAddressed = true;
-        outputHashMode = "text";
-        outputHashAlgo = "sha256";
-      };
-      dynamic = derivation {
-        name = "ca-dynamic-''${tag}";
-        system = builtins.currentSystem;
-        builder = "/bin/sh";
-        args = [ "-c" "read x < ''${builtins.outputOf producer.outPath "out"}; echo dynamic-$x > $out" ];
-      };
-      impure = derivation {
-        name = "ca-impure-''${tag}";
-        system = builtins.currentSystem;
-        builder = "/bin/sh";
-        args = [ "-c" "echo impure-''${tag} > $out" ];
-        __impure = true;
-      };
-    }
-  '';
-
-  # Subtests per part, each an e2e module run with that many test threads.
-  parts = {
-    scheduling = [
-      {
-        title = "independent builds";
-        module = "independent";
-        threads = 3;
-      }
-      {
-        title = "scheduling, placement and the cache";
-        module = "scheduling";
-        threads = 1;
-      }
-    ];
-    restarts = [
-      {
-        title = "schedulers and builders restarting, draining and dying";
-        module = "restarts";
-        threads = 1;
-      }
-    ];
-    cutoffs = [
-      {
-        title = "calls, streams and uploads cut off";
-        module = "cutoffs";
-        threads = 1;
-      }
-    ];
-    ca = [
-      {
-        title = "floating content-addressed and dynamic derivations";
-        module = "ca";
-        threads = 1;
-      }
-    ];
-  };
 in
 pkgs.testers.runNixOSTest {
-  name = "nix-grpc-farm-${part}";
+  name = "nix-grpc-farm-${phase}";
   globalTimeout = 3600;
 
   # For the vsock device the agent of tests/e2e listens on.
@@ -334,6 +254,8 @@ pkgs.testers.runNixOSTest {
       # Pins a build to worker2, like vip does for worker1.
       nix.settings.system-features = [ "w2" ];
       services.nix-grpc-daemon.extraSystems = [ "riscv64-linux" ];
+      # Absent at first, then written by the machines subtest.
+      services.nix-grpc-daemon.machinesFile = "/run/nix-grpc-machines.json";
       services.nix-grpc-daemon.schedulerTokenFile = "/run/scheduler-token";
       systemd.services.scheduler-token = {
         requiredBy = [ "nix-grpc-daemon.service" ];
@@ -457,28 +379,46 @@ pkgs.testers.runNixOSTest {
         "NGS_SIGNING_PUBKEY": "${signingPublicKey}",
         "NGS_NIKS3_URL": "${niks3Url}",
         "NGS_NIKS3_PUSH": "${lib.getExe niks3Pkgs.niks3} push --server-url ${niks3Url} --auth-token-path ${tokenFile}",
+        # Drops every closure no pin holds, with no grace period: the cache's own collection, now.
+        "NGS_NIKS3_GC": "${lib.getExe niks3Pkgs.niks3} gc --server-url ${niks3Url} --auth-token-path ${tokenFile} --older-than 0s --force",
         "NGS_OFFER_URL": "${offerUrl}",
         "NGS_JOB_EXPR": "${jobExpr}",
         "NGS_DEP_EXPR": "${depExpr}",
         "NGS_FAIL_EXPR": "${failExpr}",
         "NGS_SLOW_EXPR": "${slowExpr}",
-        "NGS_CA_EXPR": "${caExpr}",
     }
     nodes = {"client": client, "lb": lb, "worker1": worker1, "worker2": worker2}
+  '' + lib.optionalString (phase == "main") ''
+    with subtest("extraSystems are advertised"):
+        # Either worker may hold the scheduler role.
+        def advertised() -> bool:
+            return any(
+                w.execute("journalctl -u nix-grpc-daemon -o cat | grep worker_hello | grep '${ip.worker2}' | grep -q riscv64-linux", timeout=None)[0] == 0
+                for w in [worker1, worker2]
+            )
+        wait_until("worker2's hello with riscv64-linux", advertised)
 
-    ${lib.optionalString (part == "scheduling") ''
-      with subtest("extraSystems are advertised"):
-          # Either worker may hold the scheduler role.
-          def advertised() -> bool:
-              return any(
-                  w.execute("journalctl -u nix-grpc-daemon -o cat | grep worker_hello | grep '${ip.worker2}' | grep -q riscv64-linux", timeout=None)[0] == 0
-                  for w in [worker1, worker2]
-              )
-          wait_until("worker2's hello with riscv64-linux", advertised)
-    ''}
-    ${lib.concatMapStringsSep "\n" (s: ''
-      with subtest("${s.title}"):
-          run_e2e(nodes, env, "farm::${s.module}::", "--test-threads=${toString s.threads}")
-    '') parts.${part}}
+    with subtest("a builder reads its machines file again when it changes"):
+        # One machine of a system no test builds for, so that it bounds nothing here.
+        worker2.succeed("echo '{\"machines\": [{\"systems\": {\"s390x-linux\": []}, \"jobs\": 1}]}' > /run/nix-grpc-machines.json")
+        worker2.wait_until_succeeds("journalctl -u nix-grpc-daemon -o cat | grep 'event=machines count=1'", timeout=60)
+        worker2.succeed("echo '{\"machines\": []}' > /run/nix-grpc-machines.json")
+        worker2.wait_until_succeeds("journalctl -u nix-grpc-daemon -o cat | grep 'event=machines count=0 error=\"\"'", timeout=60)
+
+    with subtest("independent builds"):
+        run_e2e(nodes, env, "farm::independent::", "--test-threads=3")
+
+    with subtest("scheduler and lifecycle"):
+        run_e2e(nodes, env, "farm::serial::", "--test-threads=1")
+
+    with subtest("content-addressed derivations"):
+        run_e2e(nodes, env, "farm::ca::", "--test-threads=1")
+
+    # Last: the collection empties the cache the tests above use.
+    with subtest("the cache's own collection"):
+        run_e2e(nodes, env, "farm::collection::", "--test-threads=1")
+  '' + lib.optionalString (phase == "restarts") ''
+    with subtest("restarts and deploys"):
+        run_e2e(nodes, env, "farm::restarts::", "--test-threads=1")
   '';
 }

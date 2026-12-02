@@ -36,7 +36,6 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <sys/socket.h>
@@ -90,6 +89,7 @@
 #include "builder.hh"
 #include "cache.hh"
 #include "coordinator.hh"
+#include "drain-pass.hh"
 #include "options.hh"
 #include "push.hh"
 #include "tunnel.hh"
@@ -113,7 +113,6 @@
 #include "upload-claims.hh"
 #include "parse-int.hh"
 #include "sandbox.hh"
-#include "sd-notify.hh"
 #include "takeover.hh"
 #include "upload-spool.hh"
 
@@ -128,14 +127,14 @@ volatile std::sig_atomic_t nixgrpc::stopSignal = 0;
 
 namespace {
 using nixgrpc::stopSignal;
-// A successor took the node over (takeover.hh): drain like after a SIGTERM,
-// which a second one still cancels.
+// A successor took the node over (takeover.hh): the handlers answer as after
+// a SIGTERM.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): read by the RPC handlers.
-std::atomic<bool> handedOver{false};
+std::atomic<bool> nodeHandedOver{false};
 
 auto stopping() -> bool
 {
-    return stopSignal != 0 || handedOver;
+    return stopSignal != 0 || nodeHandedOver;
 }
 // SIGHUP count: each one asks the builder to read nix's max-jobs anew.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): signal handler.
@@ -158,53 +157,19 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     nixgrpc::UploadClaims uploads;
     nixgrpc::SessionRoots sessions;
 
-    // This node's disk, not the caller, failed. Nix's error says so where it
-    // survives; where Nix drops the reason (a failed fetch) the disk does.
-    [[nodiscard]] auto outOfSpace(const std::exception & err) const -> bool
-    {
-        std::string_view const what = err.what();
-        // NOLINTBEGIN(misc-include-cleaner): EDQUOT is POSIX, <cerrno> has it.
-        return what.contains(std::system_category().message(ENOSPC))
-               || what.contains(std::system_category().message(EDQUOT)) || coord.outOfSpace(0);
-        // NOLINTEND(misc-include-cleaner)
-    }
-
-    // A fetch of `path` failed. Nix drops the reason, so the disk is also to
-    // blame where the farm's cache has the path and its NAR is bigger than
-    // what is left.
-    [[nodiscard]] auto outOfSpace(nix::Store & store, const nix::StorePath & path, const std::exception & err) const
-        -> bool
-    {
-        bool const full = outOfSpace(err);
-        if (full || !coord.cache.hasRemote()) {
-            return full;
-        }
-        nix::SubstitutablePathInfos infos;
-        try {
-            store.querySubstitutablePathInfos({{path, std::nullopt}}, infos);
-        } catch (nix::Error &) {
-            return false;
-        }
-        auto const found = infos.find(path);
-        return found != infos.end() && coord.outOfSpace(found->second.narSize);
-    }
-
-    // The answer for this node's full disk. Like a failed publish it is an
-    // answer, not a call cut off (cutOff, retry.hh), so a client's retries
-    // end when they stop getting anywhere.
-    static auto noSpace(std::string_view what) -> grpc::Status
-    {
-        return {grpc::StatusCode::UNAVAILABLE, "out of space: " + std::string(what)};
-    }
-
     // Retryable on another worker or later: guarded() maps it to UNAVAILABLE.
     struct Unavailable : nix::Error
     {
         using nix::Error::Error;
     };
 
-    // Publishing makes our paths everyone's. Without it the client may not
-    // rely on them. Tells the scheduler whether this worker can.
+    // The answer for this node's full disk: another worker may have room.
+    static auto noSpace(std::string_view what) -> grpc::Status
+    {
+        return {grpc::StatusCode::UNAVAILABLE, "out of space: " + std::string(what)};
+    }
+
+    // Publishing makes our paths everyone's. Without it the client may not rely on them.
     // Returns the paths the cache took from us.
     auto publish(
         nix::Store & localStore,
@@ -212,20 +177,13 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
         const nixgrpc::Cancelled & cancelled,
         bool verify = false) -> nixgrpc::PushProcess::Signatures
     {
-        bool const reports = coord.builder && coord.cache.hasRemote() && !paths.empty();
         nixgrpc::PushProcess::Signatures signed_;
         try {
             signed_ = coord.cache.publish(paths, cancelled, verify);
         } catch (nixgrpc::CancelledWait &) {
             throw;
         } catch (nix::Error & err) {
-            if (reports) {
-                coord.builder->published(false);
-            }
             throw Unavailable("publish failed: %s", err.what());
-        }
-        if (reports) {
-            coord.builder->published(true);
         }
         // Built here the paths are only "ultimate", a client checking
         // signatures would refuse them. Outside the catch: a local nix-daemon
@@ -322,7 +280,7 @@ private:
             }
             nixgrpc::logLine(
                 nixgrpc::LogLevel::info, {{"event", "handler_error"}, {"error", std::string(err.what())}});
-            if (outOfSpace(err)) {
+            if (full(err)) {
                 return noSpace(err.what());
             }
             return {grpc::StatusCode::INTERNAL, err.what()};
@@ -373,22 +331,15 @@ private:
         return Rpc{.context = &context, .method = method, .caller = std::move(caller)};
     }
 
-    // Writers only: a session pins disk until it expires. Whether `paths`
-    // are held.
-    auto holdForSession(
-        const Rpc & rpc,
-        const std::vector<nix::StorePath> & paths,
-        nixgrpc::SessionRoots::Hold why = nixgrpc::SessionRoots::Hold::kept) -> bool
+    // Writers only: a session pins disk until it expires.
+    void holdForSession(const Rpc & rpc, const std::vector<nix::StorePath> & paths, nixgrpc::SessionRoots::Hold why)
     {
         if (rpc.caller.role < nixgrpc::Role::write) {
-            return false;
+            return;
         }
-        auto const session = sessionOf(*rpc.context);
-        if (session.empty()) {
-            return false;
+        if (auto const session = sessionOf(*rpc.context); !session.empty()) {
+            sessions.hold(session, paths, why);
         }
-        sessions.hold(session, paths, why);
-        return true;
     }
 
     // The client's session, empty if it names none.
@@ -497,10 +448,10 @@ public:
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
             auto here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
+                holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried);
             // Present only if still valid once held: the garbage collector
-            // may take a path between the query and the hold. Nix's goals,
-            // too, root a path before they check it.
-            if (holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried)) {
+            // may take a path between the query and the hold.
+            if (rpc.context->client_metadata().contains("x-nix-session")) {
                 here = localStore->queryValidPaths(here, nix::NoSubstitute);
             }
             for (const auto & path : here) {
@@ -614,11 +565,15 @@ public:
             if (!reader->Read(&first)) {
                 return {grpc::StatusCode::INVALID_ARGUMENT, "empty AddMultipleToStore stream"};
             }
-            // Importing and publishing can take minutes. A client cut off
-            // meanwhile retries without counting that against its window:
-            // it reached the farm.
-            context->AddInitialMetadata("x-nix-accepted", "1");
-            reader->SendInitialMetadata();
+            // Importing and publishing can take minutes. A client that asks
+            // is told now that its upload was taken, and does not count
+            // that time if the call is cut off. Only if it asks: after
+            // early headers a balancer reports a cut in other words, which
+            // a client that does not know them does not retry.
+            if (context->client_metadata().contains("x-nix-tell-accepted")) {
+                context->AddInitialMetadata("x-nix-accepted", "1");
+                reader->SendInitialMetadata();
+            }
             auto repair = first.repair() ? nix::Repair : nix::NoRepair;
             // The nix-daemon downgrades this to CheckSigs if we are not a
             // trusted user, same as for the tunnelled protocol.
@@ -643,7 +598,8 @@ public:
                 rpc,
                 imported | std::views::transform([&](const auto & path) -> nix::StorePath {
                     return localStore->parseStorePath(path);
-                }) | std::ranges::to<std::vector>());
+                }) | std::ranges::to<std::vector>(),
+                nixgrpc::SessionRoots::Hold::kept);
             phase.next("publish");
             publish(*localStore, imported, cancelled);
             phase.done();
@@ -672,7 +628,7 @@ public:
                     if (nixgrpc::LocalStore::lost(err)) {
                         throw;
                     }
-                    if (outOfSpace(*localStore, path, err)) {
+                    if (noRoomFor(*localStore, path, err)) {
                         return noSpace(err.what());
                     }
                     // invalid here and not substitutable: omitted from the reply
@@ -879,6 +835,30 @@ public:
         return coord.cache.offered(store, path);
     }
 
+    // This node's disk failed, not the caller. Nix's error says so where it
+    // survives; where Nix drops the reason, the disk does: no inode or no
+    // byte left.
+    [[nodiscard]] auto full(const std::exception & err) const -> bool
+    {
+        return nixgrpc::LocalStore::outOfSpace(err) || coord.outOfInodes() || coord.tooSmallFor(0);
+    }
+
+    // A fetch of `path` failed, and nix does not say why. A full disk, or
+    // less room than a substituter's NAR of it, is this node's disk, not the
+    // path.
+    auto noRoomFor(nix::Store & store, const nix::StorePath & path, const std::exception & err) const -> bool
+    {
+        if (full(err)) {
+            return true;
+        }
+        try {
+            auto const offered = offeredIfRemote(store, path);
+            return offered.has_value() && coord.tooSmallFor(offered->info->narSize);
+        } catch (nix::Error &) {
+            return false;
+        }
+    }
+
     static auto parseTargets(nix::Store & store, const auto & strings) -> std::vector<nix::DerivedPath>
     {
         std::vector<nix::DerivedPath> targets;
@@ -911,8 +891,7 @@ public:
 
     // Inputs may have been uploaded to, or built on, another worker. On
     // failure, `missing` names the input if the cache lost it, or if this
-    // node has no cache that can tell (Cache::tellsLost) and its disk is
-    // not full.
+    // node has no cache that can tell (Cache::tellsLost).
     auto gatherInputs(
         nix::Store & localStore,
         const nix::BasicDerivation & drv,
@@ -950,17 +929,19 @@ public:
             // No worker can get an input the cache lost, however full this
             // node is.
             bool const lost = fetching && cacheLost(*fetching, err);
-            // This node's disk failed, not the input: another worker may have room.
-            if (!lost && (fetching ? outOfSpace(localStore, *fetching, err) : outOfSpace(err))) {
-                return noSpace(workerName + ": " + err.what());
+            // Nix does not say why a fetch failed. Without room for the NAR
+            // (or a free inode) it is this node's disk, not the input:
+            // another worker may have room.
+            if (!lost && (fetching ? noRoomFor(localStore, *fetching, err) : full(err))) {
+                return noSpace(err.what());
             }
             metrics.event("input_not_substitutable");
             // No worker can get an input the cache lost: named, the client
             // builds it. Past a cache or nix-daemon that failed, another
             // worker may: unnamed, the client asks the scheduler for one, up
             // to its reschedule-retries. Without a cache that can tell, any
-            // input not got is named, as upstream does: else one the GC
-            // took after the client planned is never built.
+            // input not got is named: else one the GC took after the client
+            // planned is never built.
             if (lost) {
                 metrics.event("input_lost");
             }
@@ -995,9 +976,17 @@ public:
         return res;
     }
 
+    // Who a build runs for. It does not have to be an RPC.
+    struct Caller
+    {
+        std::function<bool()> gone; // it no longer waits for the result
+        nixgrpc::BuildEventSink log;
+        bool cacheLost = false;   // it builds again because the cache lost the NAR
+        std::string missingInput; // out: the input that could not be fetched
+        std::function<void(const std::vector<nix::StorePath> &)> hold; // holds paths for its session
+    };
+
     // A floating content-addressed output the GC took before we held it.
-    // nix-daemon 2.35 through current master keeps the build trace that
-    // names it.
     static auto collected(
         const nix::Store & store, const nix::StorePath & drvPath, const nix::StorePath & path, std::string_view before)
         -> grpc::Status
@@ -1005,46 +994,62 @@ public:
         return {
             grpc::StatusCode::UNAVAILABLE,
             "output " + store.printStorePath(path) + " was garbage-collected before it was " + std::string(before)
-                + "; a nix-daemon 2.35 through current master keeps its build trace of "
-                + store.printStorePath(drvPath)
-                + " and refuses a rebuild here that makes other bytes"};
+                + "; this builder's nix-daemon may keep its build trace of " + store.printStorePath(drvPath)
+                + " and refuse a rebuild here that makes other bytes"};
     }
 
-    // A build trace of an output the GC took, and a rebuild that made other
-    // bytes, which a nix-daemon 2.35 through current master refuses
-    // (refusesOtherBuildTrace): another builder has no such trace. A
-    // nix-daemon with nix-fix/h1-build-traces replaces the stale trace
-    // instead, so this never happens there. Only nix-daemon's errors get here,
-    // never a build's log, and it builds drvPath alone: its inputs are all
-    // here.
-    static auto staleTrace(const nix::Store & store, const nix::StorePath & drvPath, std::string_view error)
-        -> std::optional<grpc::Status>
+    // nix-daemon does not root a floating content-addressed output, which has
+    // no path before the build. Rooted on `roots` once built, one still valid
+    // stays so until publish is done, and is held for the client's session
+    // before that root goes.
+    static auto rootFloating(
+        const Caller & caller, nix::Store & localStore, const nix::StorePath & drvPath, nix::Store & roots,
+        const std::vector<nix::StorePath> & floating) -> grpc::Status
     {
-        auto const plain = nix::filterANSIEscapes(error, true);
-        if (!nixgrpc::refusesOtherBuildTrace(plain)) {
-            return std::nullopt;
+        for (const auto & path : floating) {
+            roots.addTempRoot(path);
+            if (!localStore.isValidPath(path)) {
+                return collected(localStore, drvPath, path, "rooted");
+            }
         }
-        return grpc::Status{
-            grpc::StatusCode::UNAVAILABLE,
-            "this builder's build trace of " + store.printStorePath(drvPath)
-                + " names an output it no longer has, and a nix-daemon 2.35 through current master refuses the "
-                  "rebuild's other bytes: "
-                + plain};
+        if (!floating.empty() && caller.hold) {
+            caller.hold(floating);
+        }
+        return grpc::Status::OK;
     }
 
-    // Who a build runs for. It does not have to be an RPC.
-    struct Caller
+    // An attached caller learns floating outputs only once the owner is done,
+    // when only the owner's session holds them. Without a cache its client
+    // fetches them from here: hold them for its session, then check them. The
+    // build was reported done, so one the GC took only makes the client ask
+    // the scheduler again.
+    auto holdAttached(
+        const Caller & caller, nix::Store & localStore, const nix::StorePath & drvPath,
+        const std::map<std::string, nix::StorePath> & outPaths, const nix::remote::BuildDerivationDone & done) const
+        -> grpc::Status
     {
-        std::function<bool()> gone; // it no longer waits for the result
-        nixgrpc::BuildEventSink log;
-        // Keeps outputs known only once built (floating content-addressed
-        // ones) for whoever fetches them.
-        std::function<void(const std::vector<nix::StorePath> &)> hold = [](const auto &) -> void {};
-        bool cacheLost = false;   // it builds again because the cache lost the NAR
-        std::string missingInput; // out: the input that could not be fetched
-    };
+        std::vector<nix::StorePath> floating;
+        for (const auto & output : done.outputs()) {
+            if (nix::StorePath path(output.path()); !std::ranges::contains(outPaths | std::views::values, path)) {
+                floating.push_back(std::move(path));
+            }
+        }
+        if (floating.empty()) {
+            return grpc::Status::OK;
+        }
+        if (caller.hold) {
+            caller.hold(floating);
+        }
+        for (const auto & path : floating) {
+            if (!coord.cache.hasRemote() && !localStore.isValidPath(path)) {
+                return collected(localStore, drvPath, path, "held");
+            }
+        }
+        return grpc::Status::OK;
+    }
 
     // Second caller for a drv that already builds here: wait for its result.
+    // Its admission counts it in shared.attached until the call ends.
     static auto attach(const Caller & caller, nixgrpc::Expected::Shared & shared) -> std::optional<std::string>
     {
         const auto & log = caller.log;
@@ -1128,13 +1133,11 @@ public:
     };
 
     // The drv here, fetched if need be. NOT_FOUND makes the client upload it.
-    // A drv this node has no disk for is given back where it was expected:
-    // another worker may have room.
+    // Without room the upload would find none here either, so a drv this
+    // node expected is given back.
     auto ensureDrv(
-        nix::Store & localStore,
-        const nix::StorePath & drvPath,
-        nixgrpc::Builder & builder,
-        const nixgrpc::Builder::Call & call) const -> grpc::Status
+        nix::Store & localStore, const nix::StorePath & drvPath, nixgrpc::Builder & builder, bool expected) const
+        -> grpc::Status
     {
         if (localStore.isValidPath(drvPath)) {
             return grpc::Status::OK;
@@ -1142,10 +1145,10 @@ public:
         try {
             nixcompat::ensurePath(localStore, drvPath);
         } catch (nix::Error & err) {
-            if (!outOfSpace(localStore, drvPath, err)) {
+            if (!noRoomFor(localStore, drvPath, err)) {
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
             }
-            if (call.expected()) {
+            if (expected) {
                 builder.finished(
                     std::string(drvPath.to_string()), nix::remote::Done::GIVEN_BACK, {}, {},
                     nix::remote::Done::TRANSIENT_FAILURE);
@@ -1172,11 +1175,9 @@ public:
         }
         auto & builder = *coord.builder;
         auto const outPaths = staticOutputs(localStore, drv);
+        auto const type = nixcompat::drvType(drv);
         // A floating content-addressed output's path comes with the result.
-        if (!std::ranges::all_of(drv.outputs, [&](const auto & output) -> bool {
-                return outPaths.contains(output.first)
-                       || std::holds_alternative<nix::DerivationOutput::CAFloating>(output.second.raw);
-            })) {
+        if (outPaths.size() != drv.outputs.size() && (!type.isCA() || type.isImpure())) {
             return {
                 grpc::StatusCode::UNIMPLEMENTED,
                 "builds need statically known or floating content-addressed output paths"};
@@ -1189,11 +1190,12 @@ public:
         // makes it upload the closure and retry, so admit comes after.
         nixgrpc::Builder::Call const call(builder, drvName, assignId);
         // A client that names no assignment may be ahead of its Expect.
-        if (!call.expected() && assignId != 0) {
+        bool const expected = call.expected();
+        if (!expected && assignId != 0) {
             metrics.event("unexpected_build");
             return {grpc::StatusCode::FAILED_PRECONDITION, "not scheduled here: " + drvName};
         }
-        if (auto status = ensureDrv(localStore, drvPath, builder, call); !status.ok()) {
+        if (auto status = ensureDrv(localStore, drvPath, builder, expected); !status.ok()) {
             return status;
         }
         auto adm = builder.admit(drvName);
@@ -1204,7 +1206,8 @@ public:
         static_assert(nixgrpc::Expected::Shared::checkMode == nix::bmCheck);
         std::array<uint64_t, 3> const settings{static_cast<uint64_t>(mode), limits.buildTimeout, limits.maxSilentTime};
         if (adm->attach) {
-            return attached(caller, *adm->shared, settings, done);
+            auto status = attached(caller, *adm->shared, settings, done);
+            return status.ok() ? holdAttached(caller, localStore, drvPath, outPaths, done) : status;
         }
 
         // From here on we own the Expect and must report Done exactly once.
@@ -1242,9 +1245,10 @@ public:
                 return {grpc::StatusCode::ABORTED, "superseded, another worker was already building this"};
             }
             throw;
-        } catch (std::exception & err) {
-            // This node's disk failed, not the build: another worker may have room.
-            if (outcome != nix::remote::Done::BUILT && outOfSpace(err)) {
+        } catch (nix::Error & err) {
+            // This node's disk failed, not the build. A build that is BUILT
+            // stays so: it is not given back to be built again.
+            if (outcome != nix::remote::Done::BUILT && full(err)) {
                 outcome = nix::remote::Done::GIVEN_BACK;
                 reason = nix::remote::Done::TRANSIENT_FAILURE;
             }
@@ -1269,36 +1273,6 @@ public:
         }
     }
 
-    // nix-daemon's build, or the status that gives it back when a stale
-    // build trace refused it.
-    auto buildOnDaemon(
-        const nixgrpc::Cancelled & cancelled,
-        nix::Store & localStore,
-        const nix::StorePath & drvPath,
-        nix::BuildMode mode,
-        const nixgrpc::Backends::Limits & limits,
-        const nixgrpc::BuildEventSink & log) -> std::variant<nix::BuildResult, grpc::Status>
-    {
-        nix::BuildResult res;
-        try {
-            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, log);
-        } catch (nix::Error & err) {
-            if (cancelled()) {
-                throw nixgrpc::CancelledWait("build interrupted");
-            }
-            if (auto stale = staleTrace(localStore, drvPath, err.what())) {
-                return *stale;
-            }
-            throw;
-        }
-        if (!nixcompat::succeeded(res) && cancelled()) {
-            // nix-daemon killed the builder when we hung up and still got its
-            // "failed: signal 9" result out before the socket closed.
-            throw nixgrpc::CancelledWait("build interrupted");
-        }
-        return res;
-    }
-
     auto buildExpected(
         Caller & caller,
         nixgrpc::Expected::Shared & shared,
@@ -1314,10 +1288,6 @@ public:
         nix::remote::Done::Outcome & outcome,
         std::vector<std::pair<std::string, uint64_t>> & outputs) -> grpc::Status
     {
-        // Not when our caller's stream breaks: the scheduler sends it back here
-        // to attach. It revokes the build once no client wants it any more. A
-        // scheduler handing over cannot send it back here, its successor
-        // having the socket: it revokes the build once no call waits for it.
         auto const cancelled = [&] -> bool {
             return shared.revoked || shared.endsUncalled(caller.gone()) || stopSignal >= nixgrpc::kCancelBuilds;
         };
@@ -1334,15 +1304,32 @@ public:
         }
         nix::BuildResult res;
         log({.text = workerName + ": building " + std::string(drvPath.to_string())});
-        {
+        try {
             phase.next("build");
             nixgrpc::Metrics::Held const building(metrics, "build_slot");
-            auto built = buildOnDaemon(cancelled, localStore, drvPath, mode, limits, log);
-            if (auto * status = std::get_if<grpc::Status>(&built)) {
-                return *status;
-            }
-            res = std::move(std::get<nix::BuildResult>(built));
+            res = backends.storedBuild(cancelled, localStore, drvPath, mode, limits, log);
             phase.done();
+        } catch (nix::Error & err) {
+            if (cancelled()) {
+                throw nixgrpc::CancelledWait("build interrupted");
+            }
+            // nix-daemon refused a rebuild of drvPath that made other bytes
+            // than its build trace of an output the GC took; another builder
+            // has no such trace. Only nix-daemon's errors get here, never a log,
+            // and it builds drvPath alone: its inputs are all here.
+            if (auto const plain = nix::filterANSIEscapes(err.what(), true); nixgrpc::refusesOtherBuildTrace(plain)) {
+                return {
+                    grpc::StatusCode::UNAVAILABLE,
+                    "this builder's build trace of " + localStore.printStorePath(drvPath)
+                        + " names an output it no longer has, and its nix-daemon refuses the rebuild's other bytes: "
+                        + plain};
+            }
+            throw;
+        }
+        if (!nixcompat::succeeded(res) && cancelled()) {
+            // nix-daemon killed the builder when we hung up and still got its
+            // "failed: signal 9" result out before the socket closed.
+            throw nixgrpc::CancelledWait("build interrupted");
         }
         metrics.event(nixcompat::succeeded(res) ? "built" : "build_failed");
         if (auto const status = nixcompat::failureStatus(res)) {
@@ -1350,28 +1337,20 @@ public:
             coord.cache.publishLog(localStore.printStorePath(drvPath));
         }
         if (nixcompat::succeeded(res)) {
-            // From the result: a floating content-addressed output has no path
-            // before the build, and nix-daemon does not root it. Rooted now, an
-            // output still valid stays so until publish is done, and is held for
-            // the client's session before that root goes. One the GC took is
-            // given back: the scheduler places the build on another builder if
-            // one can run it.
             std::vector<nix::StorePath> paths;
             nixcompat::forBuiltOutputs(res, [&](const nix::StorePath & path) -> void { paths.push_back(path); });
+            std::vector<nix::StorePath> floating;
+            std::ranges::copy_if(paths, std::back_inserter(floating), [&](const nix::StorePath & path) -> bool {
+                return !std::ranges::contains(outPaths | std::views::values, path);
+            });
+            if (auto status = rootFloating(caller, localStore, drvPath, *roots, floating); !status.ok()) {
+                return status;
+            }
             std::vector<std::string> built;
             built.reserve(paths.size());
-            std::vector<nix::StorePath> floating;
             for (const auto & path : paths) {
-                if (!std::ranges::contains(outPaths | std::views::values, path)) {
-                    roots->addTempRoot(path);
-                    if (!localStore.isValidPath(path)) {
-                        return collected(localStore, drvPath, path, "rooted");
-                    }
-                    floating.push_back(path);
-                }
                 built.push_back(localStore.printStorePath(path));
             }
-            caller.hold(floating);
             phase.next("publish");
             // The build is paid for: publish it also when the client left or the
             // scheduler moved on. The cache keeps one of two builds of a path.
@@ -1383,7 +1362,7 @@ public:
                 outcome = nix::remote::Done::BUILT;
             }
             phase.done();
-        } else if (nixcompat::failureStatus(res) == nixcompat::FailureStatus::TransientFailure && nixcompat::isSandboxed(drv)) {
+        } else if (nixcompat::failureStatus(res) == nixcompat::FailureStatus::TransientFailure && nixcompat::drvType(drv).isSandboxed()) {
             // ENOSPC and the like: not the build's fault, let the scheduler place it again.
             // Nix reports every failed fixed-output build as transient too, which is the build's result.
             return {grpc::StatusCode::UNAVAILABLE, nixcompat::buildFailureMsg(res).value_or("transient failure")};
@@ -1426,15 +1405,15 @@ public:
             for (auto & [name, path] : staticOutputs(*localStore, drv)) {
                 held.push_back(std::move(path));
             }
-            holdForSession(rpc, held);
+            holdForSession(rpc, held, nixgrpc::SessionRoots::Hold::kept);
 
             nix::remote::BuildDerivationChunk chunk;
             nixgrpc::Metrics::Inputs inputs;
             Caller caller{
                 .gone = [context] -> bool { return context->IsCancelled(); },
                 .log = sendLogLine,
-                .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths); },
                 .cacheLost = context->client_metadata().contains("x-nix-cache-lost"),
+                .hold = [&](const std::vector<nix::StorePath> & paths) -> void { holdForSession(rpc, paths, nixgrpc::SessionRoots::Hold::kept); },
             };
             if (auto const status =
                     build(caller, *localStore, drvPath, drv, request->assign_id(), mode, limits, inputs, *chunk.mutable_done());
@@ -1443,27 +1422,6 @@ public:
                     context->AddTrailingMetadata("x-nix-missing-input", caller.missingInput);
                 }
                 return {status.error_code(), workerName + ": " + status.error_message()};
-            }
-            // An attached caller learns the floating content-addressed outputs
-            // only now. Without a cache to publish to, its client fetches them
-            // from here: held for its session from now on, and checked, since
-            // the owner's build let go of them and only the owner's session
-            // holds them. The build was reported done, so one the GC took only
-            // makes the client ask the scheduler again.
-            std::vector<nix::StorePath> floating;
-            for (const auto & output : chunk.done().outputs()) {
-                if (nix::StorePath path(output.path()); std::ranges::find(held, path) == held.end()) {
-                    floating.push_back(std::move(path));
-                }
-            }
-            holdForSession(rpc, floating);
-            if (!coord.cache.hasRemote()) {
-                for (const auto & path : floating) {
-                    if (!localStore->isValidPath(path)) {
-                        auto const status = collected(*localStore, drvPath, path, "held");
-                        return {status.error_code(), workerName + ": " + status.error_message()};
-                    }
-                }
             }
             writer->Write(chunk);
             rpc.done(
@@ -1521,7 +1479,7 @@ public:
             TaggingWriter tagged(writer);
             nixgrpc::ZstdWriterSink<TaggingWriter, nix::remote::NarFrame> sink(tagged);
 
-            uint64_t skip = request->offset();
+            uint64_t skip = request->offset(); // of the first path's NAR: the client has it
             uint64_t narBytes = 0;
             nix::LambdaSink counting([&](std::string_view data) -> void {
                 auto const skipped = std::min<uint64_t>(skip, data.size());
@@ -1534,18 +1492,16 @@ public:
             for (int idx = 0; idx < request->paths_size(); ++idx) {
                 nix::StorePath const path(request->paths(idx));
                 auto const remote = offeredIfRemote(*localStore, path);
-                nix::Store & from = remote ? *remote->store : *localStore;
-                auto const info = remote ? remote->info : from.queryPathInfo(path);
+                auto const info = remote ? remote->info.get_ptr() : localStore->queryPathInfo(path).get_ptr();
                 tagged.setPath(static_cast<uint32_t>(idx), info->narHash.to_string(nix::HashFormat::SRI, true));
-                if (skip != 0) { // path 0 only: past it, skip is 0
-                    // The client has this much of the NAR already.
+                if (skip != 0) { // the first path only: past it, skip is 0
                     nix::remote::NarFrame resumed;
                     resumed.set_offset(skip);
                     if (!tagged.Write(resumed)) {
                         throw nix::Error("gRPC stream closed by peer");
                     }
                 }
-                from.narFromPath(path, counting);
+                (remote ? *remote->store : *localStore).narFromPath(path, counting);
                 if (skip != 0) {
                     return {grpc::StatusCode::OUT_OF_RANGE, "resume offset past the end of " + request->paths(idx)};
                 }
@@ -1597,8 +1553,8 @@ struct Succession
     nixgrpc::Builder * builder;
     // Lives as long as this process: the successor waits for it to close.
     takeover::Offer offer;
-    // While a successor starts: whether the builder drained before it asked.
-    std::optional<bool> paused;
+    // A successor starts: no builds are assigned, nothing is accepted.
+    bool paused = false;
 };
 
 // This process's place in the succession of generations of such a node.
@@ -1612,15 +1568,14 @@ struct Generation
     // The older generations, which may still be draining: our predecessor
     // and those it passed on.
     std::vector<takeover::Link> older;
-    // We handed over to a successor that watches them itself.
-    bool successorWatchesOlder = false;
     // Shutdown() since the takeover: GOAWAY, then it waits for the calls.
     std::thread goaway;
-    // Their idle ones end with the takeover: our server takes none after it.
+    // Stopped at the takeover: our server takes none after it.
     nixgrpc::tunnel::Tunnels * tunnels = nullptr;
+    // A successor took the node over: drain like after a SIGTERM.
+    bool handedOver = false;
 
-    // While one lives the main process may not end: systemd would take that
-    // for the unit's end and kill that generation's builds (KillMode=mixed).
+    // Whether an older generation lives.
     auto olderAlive() -> bool
     {
         std::erase_if(older, [](takeover::Link & link) -> bool {
@@ -1633,11 +1588,15 @@ struct Generation
         return !older.empty();
     }
 
-    // The main process waits for them, and so does one that handed over to
-    // a successor that does not watch them (one that predates links).
+    // While an older generation lives the main process may not end: systemd
+    // would take that for the unit's end and kill that generation's builds
+    // (KillMode=mixed). Nor may one that handed over to a successor that
+    // does not watch them (one that predates links).
     auto mustOutliveOlder() -> bool
     {
-        return (!handedOver || !successorWatchesOlder) && olderAlive();
+        // Handed over, it keeps the offer it accepted on.
+        auto const * handedTo = handedOver && succession ? &succession->offer : nullptr;
+        return takeover::mustOutliveOlder(handedTo) && olderAlive();
     }
 
     // The links a successor gets with the unit: those that still live.
@@ -1680,7 +1639,7 @@ auto inherit(Generation & gen, const nixgrpc::Options & options) -> std::optiona
 // From now on a successor may take over, on a node that hands over.
 void offerTakeover(Generation & gen, nixgrpc::Coordinator & coord, const nixgrpc::Options & options)
 {
-    if (!takeover::supported || !gen.acceptor || !coord.builder || !options.handsOver()) {
+    if (!gen.acceptor || !coord.builder || !options.handsOver()) {
         return;
     }
     try {
@@ -1732,7 +1691,7 @@ void resume(Succession & next, nixgrpc::Metrics & metrics)
         logLine(LogLevel::info, {{"event", "metrics_unavailable"}, {"error", err.what()}});
     }
     next.acceptor->start();
-    next.paused.reset();
+    next.paused = false;
     // A stop that came meanwhile keeps the builder out for good.
     if (stopSignal == 0) {
         next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, false);
@@ -1772,11 +1731,12 @@ void takeOverStep(
         try {
             // No builds get assigned here any more, and new connections wait
             // in the backlog for the successor, whose scheduler assigns them.
-            next.paused = next.builder->draining();
+            next.paused = true;
             next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
             if (!next.acceptor->stop(acceptorGrace)) {
                 logLine(LogLevel::info, {{"event", "acceptor_stuck"}});
             }
+            // Frees the port for the successor.
             metrics.serve(false);
             offer.send(gen.listenFds, takeover::notifyEnv());
             logLine(LogLevel::info, {{"event", "takeover_started"}, {"pid", peer}});
@@ -1794,8 +1754,8 @@ void takeOverStep(
             resume(next, metrics);
             return;
         }
-        // First, so that the server, still running, took every tunnel it
-        // was handed.
+        // The idle tunnels close, so the balancer uses the successor's.
+        // First: the server, still running, took every tunnel it was handed.
         if (gen.tunnels != nullptr) {
             gen.tunnels->stop();
         }
@@ -1804,9 +1764,8 @@ void takeOverStep(
         gen.goaway = std::thread([&server] -> void { server.Shutdown(); });
         // Our scheduler's clients reconnect, to the successor's.
         coord.restarting();
-        next.paused.reset();
-        gen.successorWatchesOlder = offer.peerWatchesOlder();
-        handedOver = true;
+        gen.handedOver = true;
+        nodeHandedOver = true;
         logLine(LogLevel::info, {{"event", "handed_over"}, {"pid", peer}});
         try {
             offer.accept(gen.olderFds());
@@ -1829,7 +1788,7 @@ void waitTick(
     nixgrpc::Metrics & metrics,
     std::chrono::milliseconds tick)
 {
-    if (gen.succession && !handedOver && stopSignal != 0) {
+    if (gen.succession && !gen.handedOver && stopSignal != 0) {
         // A stop wins over a successor still starting.
         if (gen.succession->paused) {
             logLine(
@@ -1838,22 +1797,40 @@ void waitTick(
         }
         gen.succession.reset();
     }
-    if (gen.succession && !handedOver) {
+    if (gen.succession && !gen.handedOver) {
         takeOverStep(gen, *gen.succession, server, coord, metrics, tick);
     } else {
         std::this_thread::sleep_for(tick);
     }
 }
 
-// The first SIGTERM, or a successor taking over: no new builds, out of the
-// balancer.
-void startDrain(grpc::Server & server, nixgrpc::Coordinator & coord)
+// No builds are taken from now on, and the health check says so.
+void startDraining(grpc::Server & server, nixgrpc::Coordinator & coord)
 {
     nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "draining"}});
     if (coord.builder) {
         coord.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
     }
     server.GetHealthCheckService()->SetServingStatus("", false);
+}
+
+// Stops accepting, then looks again: a connection accepted meanwhile counts
+// as activity, later ones wait for the next activation. Nobody else accepts on
+// the fds here, so the threads leave at once.
+auto idledOut(
+    const nixgrpc::Options & options,
+    nixgrpc::IdleTracker const & idle,
+    Generation & gen,
+    std::chrono::milliseconds grace) -> bool
+{
+    if (!options.idleTimeout || !gen.acceptor || idle.idleFor() < *options.idleTimeout) {
+        return false;
+    }
+    if (gen.acceptor->stop(grace) && idle.idleFor() >= *options.idleTimeout) {
+        return true;
+    }
+    gen.acceptor->start();
+    return false;
 }
 
 // Returns on idle timeout or SIGTERM, or after a takeover. A builder's first
@@ -1877,26 +1854,27 @@ void serve(
     std::sig_atomic_t reloaded = 0;
     for (;;) {
         bool const older = gen.mustOutliveOlder();
+        // gen.handedOver and nodeHandedOver are set together (takeOverStep).
         if (!stopping()) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout && !older && !gen.paused()) {
+            if (!older && !gen.paused() && idledOut(options, idle, gen, tick)) {
                 return;
             }
             if (reloadSignal != reloaded) {
                 reloaded = reloadSignal;
                 coord.reloadNixConfig();
             }
+            // While a successor starts, the unavailable builder's tick would
+            // give back what it may still serve if the takeover fails.
             if (!gen.paused()) {
                 coord.tick();
             }
             service.tick();
         } else {
-            if (!std::exchange(draining, true)) {
-                startDrain(server, coord);
+            if (!draining) {
+                draining = true;
+                startDraining(server, coord);
             }
-            coord.tick(); // gives back unclaimed leases
-            // Sessions end as when serving: a draining process can live on
-            // for as long as a build or an older generation does.
-            service.tick();
+            nixgrpc::drainTick(coord, service);
             if (stopSignal >= nixgrpc::kCancelBuilds || (drained(coord, metrics) && !older)) {
                 return;
             }
@@ -1908,7 +1886,7 @@ void serve(
     }
 }
 
-auto exitEvent() -> const char *
+auto exitEvent(bool handedOver) -> const char *
 {
     if (handedOver) {
         return "handed_over_exit";
@@ -1995,6 +1973,7 @@ void startTunnels(
         .tls = {.cert = options.tlsCert, .key = options.tlsKey, .ca = options.clientCA},
         .name = nixgrpc::tunnel::certName(options.tlsCert),
         .instance = options.workerName,
+        .system = nix::settings.thisSystem.get(),
         .perSet = options.tunnelCount,
         .adopt = [listener = std::shared_ptr(std::move(listener))](nix::AutoCloseFD sock) -> void {
             if (auto const status = listener->AcceptConnectedFd(sock.get()); !status.ok()) {
@@ -2024,6 +2003,54 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
     }
     return std::optional<nixgrpc::oidc::Verifier>(std::in_place, std::move(cfg));
 }
+
+// main()'s last word on an error that ends it. Formatting or logging could
+// itself throw and escape main; use plain C stdio which cannot.
+void printFatal(const std::exception & err) noexcept
+{
+    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
+    try {
+        // nix colours its messages; the journal wants plain text.
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+    }
+    static_cast<void>(std::fputc('\n', stderr));
+}
+
+// Right after serving: new connections wait in the listen queue for the next
+// activation.
+void stopAccepting(Generation & gen, std::chrono::seconds grace)
+{
+    if (gen.acceptor) {
+        static_cast<void>(gen.acceptor->stop(grace));
+    }
+}
+
+// The end of serving: shuts the server down within `grace`, after which the
+// process exits whatever is left. Shutdown() waits for handlers stuck in nix.
+// Clients already got CANCELLED.
+void shutDown(grpc::Server & server, Generation & gen, std::chrono::seconds grace)
+{
+    std::thread([grace] -> void {
+        std::this_thread::sleep_for(grace + std::chrono::seconds(1));
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
+        nixgrpc::flushLog();
+        std::_Exit(0);
+    }).detach();
+    if (gen.goaway.joinable()) {
+        // Shutdown() has been under way since the takeover; give what is left
+        // the same grace. _Exit: that thread may still use the server.
+        std::thread([&server, grace] -> void {
+            std::this_thread::sleep_for(grace);
+            grpc_server_cancel_all_calls(server.c_server());
+        }).detach();
+        gen.goaway.join();
+        nixgrpc::exitLogged(0);
+    }
+    server.Shutdown(std::chrono::system_clock::now() + grace);
+    server.Wait();
+}
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -2039,11 +2066,10 @@ try {
     for (int const sig : {SIGTERM, SIGINT}) {
         sigaction(sig, &act, nullptr);
     }
-    // Picked up by the main loop too. Unhandled, SIGHUP would kill us mid-build.
+    // Picked up by the main loop too, in place of being ignored.
     act.sa_handler = [](int) -> void { reloadSignal = reloadSignal + 1; };
     sigaction(SIGHUP, &act, nullptr);
     // NOLINTEND(misc-include-cleaner)
-    nixgrpc::flushLogOnCrash();
 
     // Required before nix::openStore() in the native RPC handlers.
     nix::initLibStore();
@@ -2055,11 +2081,14 @@ try {
     auto detached = inherit(gen, options);
     auto const & listenFds = gen.listenFds;
     if (options.sandbox) {
-        // A thread running before the sandbox would escape it: the log
-        // writer, started by a line logged so far, starts again after.
-        nixgrpc::stopLogWriter();
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
     }
+    // How long Shutdown() waits for handlers stuck in nix.
+    static constexpr std::chrono::seconds shutdownGrace{5};
+    // Not before the sandbox, which refuses to apply once a second thread runs.
+    // A crash waits a second with no line written for the log writer: a
+    // choice, not a measurement.
+    nixgrpc::startLogWriter(std::chrono::seconds(1));
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");
@@ -2098,7 +2127,7 @@ try {
         options.logLevel,
         auth,
         coord,
-        options.sessionTtl);
+        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl));
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
@@ -2123,8 +2152,8 @@ try {
     std::shared_ptr<grpc::experimental::ExternalConnectionAcceptor> acceptor;
     int port = 0;
     if (listenFds.empty()) {
-        // The port is ours alone: with gRPC's default SO_REUSEPORT a second
-        // daemon on it would start too and get half the connections.
+        // The port is this daemon's alone: with gRPC's default SO_REUSEPORT a
+        // second daemon on it would start too and take some of the connections.
         builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
         builder.AddListeningPort(options.listen, creds, &port);
     } else {
@@ -2147,16 +2176,20 @@ try {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
     if (acceptor) {
-        gen.acceptor.emplace(listenFds, acceptor).start();
+        gen.acceptor.emplace(listenFds, acceptor, idle).start();
     }
     offerTakeover(gen, coord, options);
 
-    // The ports as bound, also for port 0: tests ask for it, since a port they
-    // picked and let go of may meanwhile be another test's.
-    nixgrpc::logLine(
-        nixgrpc::LogLevel::info,
-        {{"event", "startup"}, {"listen", options.listen}, {"port", listenFds.empty() ? std::to_string(port) : "activated"},
-         {"metrics_port", std::to_string(metrics.port())}, {"proxy_socket", options.socketPath}});
+    // The ports as bound, also for port 0, so that whoever started the daemon
+    // on port 0 can find where it listens. A unix socket has no port: gRPC
+    // gives 1 for it, which the line does not repeat.
+    std::vector<nixgrpc::LogField> startup{{"event", "startup"}, {"listen", options.listen}};
+    if (!options.listen.starts_with(unixPrefix)) {
+        startup.emplace_back("port", listenFds.empty() ? std::to_string(port) : "activated");
+    }
+    startup.emplace_back("metrics_port", std::to_string(metrics.port()));
+    startup.emplace_back("proxy_socket", options.socketPath);
+    nixgrpc::logLine(nixgrpc::LogLevel::info, startup);
     coord.start(*server);
     if (tunnelled && coord.builder) {
         startTunnels(tunnels, options, std::move(tunnelled), *coord.builder);
@@ -2167,7 +2200,8 @@ try {
     announceReady(detached, gen);
 
     serve(*server, service, options, idle, coord, metrics, gen);
-    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", exitEvent()}});
+    stopAccepting(gen, shutdownGrace);
+    nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", exitEvent(gen.handedOver)}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");
     server->GetHealthCheckService()->SetServingStatus(false);
@@ -2175,27 +2209,7 @@ try {
         tunnels->stop();
     }
     coord.restarting();
-    // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
-    static constexpr std::chrono::seconds shutdownGrace{5};
-    std::thread([] -> void {
-        std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
-        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
-        // Not before what was logged is out: while our stderr's reader holds
-        // it up, the watchdog waits for it, as its own write did.
-        nixgrpc::exitLogged(0);
-    }).detach();
-    if (gen.goaway.joinable()) {
-        // Shutdown() has been under way since the takeover; give what is left
-        // the same grace. exitLogged, an _Exit: that thread may still use the server.
-        std::thread([&server] -> void {
-            std::this_thread::sleep_for(shutdownGrace);
-            grpc_server_cancel_all_calls(server->c_server());
-        }).detach();
-        gen.goaway.join();
-        nixgrpc::exitLogged(0);
-    }
-    server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
-    server->Wait();
+    shutDown(*server, gen, shutdownGrace);
     if (coord.builder) {
         // The builder outlives the tunnels and still reports changes.
         coord.builder->onAvailability({});
@@ -2203,11 +2217,6 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    // Formatting or logging could itself throw and escape main; use plain
-    // C stdio which cannot, after the lines logged before.
-    nixgrpc::flushLog();
-    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    static_cast<void>(std::fputs(err.what(), stderr));
-    static_cast<void>(std::fputc('\n', stderr));
+    printFatal(err);
     return 1;
 }

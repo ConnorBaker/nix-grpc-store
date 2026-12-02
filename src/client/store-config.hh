@@ -1,12 +1,11 @@
 #pragma once
-// The grpc:// store's configuration and its global settings: everything Nix
-// needs to know about the store type before one is opened. The plugin the
-// loader opens (store-config.cc) holds this alone and links no gRPC; opening
-// a store loads the rest (nix-grpc-store-impl, store.hh), so that a process
-// that never opens a grpc:// store never maps gRPC. Nix execs a daemon worker
+// The grpc:// store's configuration: everything Nix needs to know about the
+// store type before one is opened. The plugin the loader opens
+// (store-config.cc) holds this alone and links no gRPC; opening a store loads
+// the rest (nix-grpc-store-impl, store.hh), so that a process that never
+// opens a grpc:// store never maps gRPC. Nix since 2.36 execs a daemon worker
 // per connection, and each of them loads plugin-files.
 
-#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -21,9 +20,13 @@
 
 #include "nix-compat.hh"
 
+namespace nix {
+struct GrpcStoreConfig;
+} // namespace nix
+
 namespace nixgrpc {
-// The `grpc-linger` setting (store-config.cc): seconds every Want asks the scheduler
-// to keep its build once this client leaves (Want.linger_s).
+// The `grpc-linger` setting (store-config.cc): seconds every Want asks the
+// scheduler to keep its build once this client leaves (Want.linger_s).
 auto lingerSeconds() -> unsigned;
 // The `grpc-lease` setting (store-config.cc): whose promise that is (Want.lease_id).
 auto leaseId() -> std::string;
@@ -33,18 +36,10 @@ auto leaseId() -> std::string;
 constexpr size_t leaseIdShown = 8;
 } // namespace nixgrpc
 
-namespace nix {
-struct GrpcStoreConfig;
-} // namespace nix
-
 // The one way into nix-grpc-store-impl: defined there (store.cc), looked up
 // with dlsym by GrpcStoreConfig::openStore (store-config.cc). Declared here
 // for both, so that the two cannot disagree on its type.
 extern "C" void nix_grpc_store_open(const nix::GrpcStoreConfig & config, std::shared_ptr<nix::Store> & store);
-
-namespace nixgrpc {
-using OpenGrpcStore = decltype(&nix_grpc_store_open);
-} // namespace nixgrpc
 
 namespace nix {
 

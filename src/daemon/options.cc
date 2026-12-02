@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -15,6 +17,8 @@
 #include <string_view>
 #include <vector>
 
+#include <grp.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <grpc/grpc_security_constants.h>
@@ -22,6 +26,9 @@
 #include <grpcpp/security/tls_certificate_provider.h>
 #include <grpcpp/security/tls_credentials_options.h>
 
+#include <nix/store/globals.hh>
+#include <nix/store/local-settings.hh>
+#include <nix/util/configuration.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
 #include <nix/util/strings.hh>
@@ -129,7 +136,55 @@ auto bracketHost(std::string_view addr) -> std::string
     }
     return "[" + std::string(addr.substr(0, colon)) + "]" + std::string(addr.substr(colon));
 }
+
+// build-users-group as root reads it from nix's files and NIX_CONFIG: Nix's
+// own setting starts from the reader's uid, which is not nix-daemon's.
+struct RootsGroup : nix::Config
+{
+    nix::Setting<std::string> name{this, "nixbld", "build-users-group", ""};
+};
 } // namespace
+
+// max-jobs, but no more than the nix-daemon at `socket` has build users
+// for: its auto-allocated uid slots, else the members of build-users-group,
+// as user-lock.cc takes them. Nix takes them as root alone: the socket's
+// owner stands for nix-daemon's uid; without a socket, root.
+auto servable(unsigned jobs, const std::string & socket) -> unsigned
+{
+    struct stat owner{};
+    if (stat(socket.c_str(), &owner) == 0 && owner.st_uid != 0) {
+        return jobs;
+    }
+    auto const & local = nix::settings.getLocalSettings();
+    RootsGroup root;
+    nix::loadConfFile(root);
+    std::optional<unsigned> users;
+    if (auto const * uids = local.getAutoAllocateUidSettings()) {
+        users = uids->uidCount / nix::maxIdsPerBuild;
+    } else if (auto const & name = root.name.get(); !name.empty()) {
+        group grp{};
+        group * found = nullptr;
+        // Grown until the entry fits.
+        std::vector<char> buf(sizeof grp);
+        while (getgrnam_r(name.c_str(), &grp, buf.data(), buf.size(), &found) == ERANGE) {
+            buf.resize(buf.size() * 2);
+        }
+        // Null when the group is missing and on any error.
+        if (found != nullptr) {
+            auto * const * const end = std::ranges::find(grp.gr_mem, std::unreachable_sentinel, nullptr);
+            users = static_cast<unsigned>(std::ranges::distance(grp.gr_mem, end));
+        }
+    }
+    // No group: nothing to go by. A group without members gives none:
+    // nix-daemon fails every build there.
+    if (!users || *users >= jobs) {
+        return jobs;
+    }
+    logLine(
+        LogLevel::info,
+        {{"event", "max_jobs_build_users"}, {"max_jobs", std::to_string(jobs)}, {"build_users", std::to_string(*users)}});
+    return *users;
+}
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): flat flag list.
 auto parseOptions(const std::vector<std::string_view> & args) -> Options
@@ -236,8 +291,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
                 throw nix::Error("--max-jobs expects a positive integer");
             }
             options.maxJobs = *jobs;
-        } else if (arg == "--farm-file") {
-            options.farmFile = next();
+        } else if (arg == "--machines-file") {
+            options.machinesFile = next();
         } else if (arg == "--lookup-threads") {
             auto threads = parseInt<unsigned>(next());
             if (!threads || *threads < 1 || *threads > maxLookupThreads) {
@@ -253,6 +308,8 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
         } else if (arg == "--take-over") {
             // NOLINTNEXTLINE(misc-include-cleaner): pid_t comes from <unistd.h>.
             auto pid = parseInt<pid_t>(next());
+            // Not 0 or below: kill() reads those as groups of processes. Not 1:
+            // init is no unit's main process.
             if (!pid || *pid <= 1) {
                 throw nix::Error("--take-over expects the PID of the unit's main process");
             }
@@ -288,7 +345,6 @@ auto parseOptions(const std::vector<std::string_view> & args) -> Options
     }
     if (!options.builder) {
         options.maxJobs = 0;
-        options.farmFile.clear();
     }
     if (options.schedulerAddr.empty() && !options.scheduler) {
         throw nix::Error("--role builder without --scheduler has nobody to take work from");

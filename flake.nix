@@ -8,7 +8,7 @@
     niks3.inputs.nixpkgs.follows = "nixpkgs";
     # The lease checks' hub and worker. Only those checks use it, in its own
     # package set: the Nix its hub patches.
-    tribuchet.url = "github:ConnorBaker/tribuchet/05a14690064881247f5ae1f821e03c0f45a103e1";
+    tribuchet.url = "github:ConnorBaker/tribuchet/cef31c92ae0c87406f8136c31e1729642f433408";
   };
 
   outputs =

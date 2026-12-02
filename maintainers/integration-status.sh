@@ -25,7 +25,16 @@
 #     naming the same <n> are placed in the order of their lines in the file;
 #   - every upstream `main` merged here is in refs/remotes/origin/main;
 #   - every row's refs/remotes/fork/<branch> exists and is at the head that
-#     row names (a local refs/heads/<branch> elsewhere is only reported);
+#     row names (a local refs/heads/<branch> elsewhere is only reported),
+#     except a row whose branch is also a draft below, checked there;
+#   - when INTEGRATION.md names "Landing merge first parent: `<sha>`": the
+#     first-parent history has a merge whose first parent is <sha> (the
+#     landing merge, not a row); its second parent holds the upstream `main`
+#     named by "Landing merge upstream `main`: `<sha>`", which is in
+#     refs/remotes/origin/main, and every head of the "## Drafts" and
+#     "## Other heads" tables; every merge on its first-parent history above
+#     that upstream `main` takes only commits that one of them holds; and
+#     every draft's refs/remotes/fork/<branch> is at the head named;
 # 1 otherwise, and 2 when <integration commit> or its INTEGRATION.md cannot
 # be read. A failing git command that a check depends on never yields 0:
 # it is reported as a mismatch (1) where it reads as one, otherwise the
@@ -61,6 +70,11 @@ if [[ -z $base ]]; then
     echo "integration-status: INTEGRATION.md names no base commit" >&2
     exit 2
 fi
+# shellcheck disable=SC2016 # the backticks are literal
+last=$(sed -n 's/^Landing merge first parent: `\([0-9a-f]\{40\}\)`$/\1/p' <<<"$manifest")
+# shellcheck disable=SC2016 # the backticks are literal
+landing_main=$(sed -n 's/^Landing merge upstream `main`: `\([0-9a-f]\{40\}\)`$/\1/p' <<<"$manifest")
+landing=
 if [[ -z $upstream ]]; then
     echo "MISSING: origin/main does not exist"
     problems=1
@@ -84,13 +98,19 @@ done <<<"$manifest"
 # A failing rev-list ends the loop before the base, which on_chain reports.
 declare -a merged_branches=() merged_shas=()
 on_chain=false
-while read -r commit _ parent2 rest; do
+while read -r commit parent1 parent2 rest; do
     if [[ $commit == "$base" ]]; then
         on_chain=true
         break
     fi
     subject=$(git log -1 --format=%s "$commit")
-    if [[ -n $parent2 ]]; then
+    if [[ -n $parent2 && -n $last && $parent1 == "$last" ]]; then
+        if [[ -n $rest ]]; then
+            echo "MISMATCH: the landing merge $commit is an octopus merge"
+            problems=1
+        fi
+        landing=$parent2
+    elif [[ -n $parent2 ]]; then
         if [[ -n $rest ]]; then
             echo "MISMATCH: $commit is an octopus merge"
             problems=1
@@ -127,21 +147,39 @@ if ! $on_chain; then
     echo "MISMATCH: base $base is not on the first-parent history of $rev"
     problems=1
 fi
+if [[ -n $last && -z $landing ]]; then
+    echo "MISMATCH: no merge on the first-parent history of $rev has first parent $last"
+    problems=1
+fi
 
-# The rows of the merged-branches table ("| <n> | `branch` | `sha` | ...").
+# The rows of the merged-branches table ("| <n> | `branch` | `sha` | ..."),
+# of the drafts table ("| #<n> | `branch` | `sha` |") and of the other
+# heads table ("| `sha` | subject |").
 declare -a row_branches=() row_shas=()
+declare -a draft_prs=() draft_branches=() draft_shas=() other_shas=()
+declare -A draft_of=()
 section=
 while IFS= read -r line; do
     if [[ $line == '## '* ]]; then
         section=${line#'## '}
         continue
     fi
-    [[ $section == "Merged branches" && $line == '| '* ]] || continue
+    [[ $line == '| '* ]] || continue
     IFS='|' read -r _ c1 c2 c3 _ <<<"$line"
     c1=${c1//[[:space:]\`]/}
     c2=${c2//[[:space:]\`]/}
     c3=${c3//[[:space:]\`]/}
-    [[ $c1 =~ ^[0-9]+$ ]] || continue
+    if [[ $section == Drafts && $c1 =~ ^#[0-9]+$ ]]; then
+        draft_prs+=("$c1")
+        draft_branches+=("$c2")
+        draft_shas+=("$c3")
+        draft_of[$c2]=$c1
+        continue
+    elif [[ $section == "Other heads" && $c1 =~ ^[0-9a-f]+$ ]]; then
+        other_shas+=("$c1")
+        continue
+    fi
+    [[ $section == "Merged branches" && $c1 =~ ^[0-9]+$ ]] || continue
     if ! number "$c1" || ((10#$c1 != ${#row_branches[@]} + 1)); then
         echo "MISMATCH: row $c1 ($c2) is not numbered in order"
         problems=1
@@ -244,27 +282,88 @@ for i in "${!merged_branches[@]}"; do
     fi
 done
 
+# branch_tip <label> <branch> <sha>: compare fork/<branch> (and a local
+# <branch>) with <sha>.
+branch_tip() {
+    local sha tip st
+    sha=$(git rev-parse --verify --quiet "$3^{commit}") || {
+        echo "$1. $2: MISMATCH: $3 is not a commit here"
+        problems=1
+        return
+    }
+    echo "$1. $2 at $sha"
+    if tip=$(git rev-parse --verify --quiet "refs/remotes/fork/$2^{commit}"); then
+        st=$(status "$sha" "$tip")
+        [[ $st == UP-TO-DATE ]] || problems=1
+        printf '    %-45s %s  %s\n' "fork/$2" "$tip" "$st"
+    else
+        echo "    MISSING: fork/$2 does not exist"
+        problems=1
+    fi
+    if tip=$(git rev-parse --verify --quiet "refs/heads/$2^{commit}") && [[ $tip != "$sha" ]]; then
+        printf '    note: %-39s %s  %s\n' "$2" "$tip" "$(status "$sha" "$tip")"
+    fi
+}
+
 echo
 echo "Branch tips (fork; a local branch elsewhere is only noted)"
 for r in "${!row_branches[@]}"; do
-    branch=${row_branches[r]}
-    sha=$(git rev-parse --verify --quiet "${row_shas[r]}^{commit}") || {
-        echo "$((r + 1)). $branch: MISMATCH: ${row_shas[r]} is not a commit here"
-        problems=1
-        continue
-    }
-    echo "$((r + 1)). $branch at $sha"
-    if tip=$(git rev-parse --verify --quiet "refs/remotes/fork/$branch^{commit}"); then
-        st=$(status "$sha" "$tip")
-        [[ $st == UP-TO-DATE ]] || problems=1
-        printf '    %-45s %s  %s\n' "fork/$branch" "$tip" "$st"
+    if [[ -n ${draft_of[${row_branches[r]}]-} ]]; then
+        echo "$((r + 1)). ${row_branches[r]}: now draft ${draft_of[${row_branches[r]}]}, checked below"
     else
-        echo "    MISSING: fork/$branch does not exist"
+        branch_tip "$((r + 1))" "${row_branches[r]}" "${row_shas[r]}"
+    fi
+done
+
+if [[ -z $landing ]]; then
+    if ((${#draft_prs[@]} + ${#other_shas[@]} > 0)); then
+        echo "MISMATCH: INTEGRATION.md lists drafts or other heads, but no landing merge"
         problems=1
     fi
-    if tip=$(git rev-parse --verify --quiet "refs/heads/$branch^{commit}") && [[ $tip != "$sha" ]]; then
-        printf '    note: %-39s %s  %s\n' "$branch" "$tip" "$(status "$sha" "$tip")"
+    exit "$problems"
+fi
+
+echo
+echo "Landing merge: second parent $landing, upstream main $landing_main"
+if [[ -z $landing_main ]] || ! git merge-base --is-ancestor "$landing_main" "$landing" 2>/dev/null; then
+    echo "MISMATCH: the second parent does not hold upstream main '$landing_main'"
+    problems=1
+    landing_main=
+elif [[ -n $upstream ]] && ! git merge-base --is-ancestor "$landing_main" "$upstream"; then
+    echo "MISMATCH: upstream main $landing_main is not in origin/main $upstream"
+    problems=1
+fi
+declare -a held=()
+for sha in "${draft_shas[@]}" "${other_shas[@]}"; do
+    if git merge-base --is-ancestor "$sha" "$landing" 2>/dev/null; then
+        held+=("$sha")
+    else
+        echo "MISMATCH: the second parent does not hold $sha"
+        problems=1
     fi
+done
+# Commits of the second parent that no listed head nor upstream main holds;
+# a merge on its first-parent line may take none of them.
+declare -A unheld=()
+if [[ -n $landing_main ]]; then
+    commits=$(git rev-list "$landing" --not "${held[@]}" "$landing_main")
+    for c in $commits; do
+        unheld[$c]=1
+    done
+    while read -r commit _ merged; do
+        for p in $merged; do
+            if [[ -n ${unheld[$p]-} ]]; then
+                echo "MISMATCH: merge $commit takes $p, which no listed head holds"
+                problems=1
+            fi
+        done
+    done < <(git rev-list --first-parent --parents "$landing" --not "$landing_main")
+fi
+
+echo
+echo "Draft tips (fork)"
+for i in "${!draft_prs[@]}"; do
+    branch_tip "${draft_prs[i]}" "${draft_branches[i]}" "${draft_shas[i]}"
 done
 
 exit "$problems"

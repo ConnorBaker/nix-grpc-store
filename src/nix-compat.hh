@@ -11,7 +11,6 @@
 #include <set>
 #include <string>
 #include <type_traits>
-#include <utility>
 #include <variant>
 
 // Must be a macro: it is evaluated in #if directives below and in the sources.
@@ -58,11 +57,6 @@
 
 #if __has_include(<nix/store/substituter.hh>)
 #include <nix/store/substituter.hh> // IWYU pragma: export
-#endif
-
-// Newer Nix declares DerivationOutput in a header of its own.
-#if __has_include(<nix/store/derivation/output.hh>)
-#include <nix/store/derivation/output.hh> // IWYU pragma: export
 #endif
 
 #if __has_include(<nix/store/derivation/aterm.hh>)
@@ -159,22 +153,12 @@ inline void readDrv(nix::Source &source, const nix::StoreDirConfig &store,
 
 // Late 2.36 made the derivation type a free function, found by ADL.
 template<typename D>
-auto isSandboxed(const D & drv) -> bool
+auto drvType(const D & drv) -> auto
 {
     if constexpr (requires { drv.type(); }) {
-        return drv.type().isSandboxed();
+        return drv.type();
     } else {
-        return type(drv).isSandboxed();
-    }
-}
-
-template<typename D>
-auto isImpure(const D & drv) -> bool
-{
-    if constexpr (requires { drv.type(); }) {
-        return drv.type().isImpure();
-    } else {
-        return type(drv).isImpure();
+        return type(drv);
     }
 }
 
@@ -417,23 +401,33 @@ public:
 };
 #endif
 
-
-// max-jobs as Nix's configuration says now, not as nix::settings read it at
-// startup: fresh settings filled by Nix's own loader (nix.conf and its
-// includes, the user files, NIX_CONFIG). Only the WorkerSettings base is
-// instantiated, so no other setting's parser runs (or warns). 0 (nix: no local
-// builds) still takes one.
-inline auto configuredMaxBuildJobs() -> unsigned {
-  using Worker = std::remove_cvref_t<decltype(nix::settings.getWorkerSettings())>;
-  // WorkerSettings' constructor is protected. Its bases are Nix's.
-  struct Fresh : Worker {}; // NOLINT(misc-multiple-inheritance)
-  Fresh fresh;
-  nix::loadConfFile(fresh);
-  return std::max<unsigned>(fresh.maxBuildJobs, 1U);
-}
+inline auto maxBuildJobs() -> unsigned { return nix::settings.getWorkerSettings().maxBuildJobs; }
 
 // The worker's own `cores`.
 inline auto buildCores() -> unsigned { return nix::settings.getLocalSettings().buildCores; }
+
+// max-jobs as Nix's configuration says now, not as nix::settings read it at
+// startup: fresh settings filled by Nix's own loader (nix.conf and its
+// includes, the user files, NIX_CONFIG). Where Nix has a WorkerSettings
+// base, only that base is instantiated, so no other setting's parser runs
+// (or warns). 0 (nix: no local builds) still takes one.
+inline auto configuredMaxBuildJobs() -> unsigned {
+  constexpr auto load = []<typename S>(S &settings) -> unsigned {
+    if constexpr (requires { settings.getWorkerSettings(); }) {
+      using Worker = std::remove_cvref_t<decltype(settings.getWorkerSettings())>;
+      // WorkerSettings' constructor is protected. Its bases are Nix's.
+      struct Fresh : Worker {}; // NOLINT(misc-multiple-inheritance)
+      Fresh fresh;
+      nix::loadConfFile(fresh);
+      return fresh.maxBuildJobs;
+    } else {
+      S fresh;
+      nix::loadConfFile(fresh);
+      return fresh.maxBuildJobs;
+    }
+  };
+  return std::max(load(nix::settings), 1U);
+}
 
 inline auto keepGoing() -> bool { return nix::settings.getWorkerSettings().keepGoing; }
 

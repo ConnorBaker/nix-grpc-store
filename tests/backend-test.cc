@@ -24,10 +24,6 @@ void sessionNamesTheClient()
     assert((Limits{.buildTimeout = timeout, .client = "c0ffee"}.overrides()
             == Overrides{{"build-client", "c0ffee"}, {"builders", ""}, {"timeout", "7"}}));
     assert((Limits{}.overrides() == Overrides{{"builders", ""}, {"timeout", "0"}}));
-    // A caller's own settings stay, under the build's.
-    assert((Limits{.client = "c0ffee"}.overrides({{"narinfo-cache-positive-ttl", "0"}, {"timeout", "9"}})
-            == Overrides{
-                {"build-client", "c0ffee"}, {"builders", ""}, {"narinfo-cache-positive-ttl", "0"}, {"timeout", "0"}}));
 }
 
 // A well-formed session names the client, under an authenticated name;

@@ -61,6 +61,10 @@ message BuildDerivationRequest {
   // The client's build-timeout / max-silent-time settings, 0 = none.
   uint64 build_timeout = 6;
   uint64 max_silent_time = 7;
+  // The client cancels the build at the scheduler when it no longer wants
+  // it, so the worker keeps it when this call breaks. Workers since keep
+  // every build until a Revoke, and no longer read it.
+  bool cancels_at_scheduler = 8;
 }
 
 // `result` is the worker-protocol BuildResult serialisation at the request's
@@ -105,7 +109,8 @@ message FetchNarsRequest {
   // Store paths to send, streamed back in this order.
   repeated string paths = 1;
   // How much of the first path's NAR the client already has, from a call
-  // that was cut off: the server sends the rest.
+  // that was cut off: the server sends the rest. Past the NAR's end:
+  // OUT_OF_RANGE.
   uint64 offset = 2;
 }
 
@@ -120,11 +125,11 @@ message NarFrame {
   uint32 path_index = 1;
   bytes data = 2;
   bool eof = 3;
-  // The request's `offset`, in a first frame without data, so a client knows
-  // the server resumes there rather than at the start.
+  // The request's `offset`, in a first frame without data, when it is not 0:
+  // a client then knows the server resumes there and does not start over.
   uint64 offset = 4;
-  // The NAR's hash, in each path's first frame: a resumed path must come from
-  // the same NAR as its start, and a balancer may send the retry elsewhere.
+  // The NAR's hash (SRI), in each path's first frame: a resumed path must
+  // come from the same NAR as its start, and a retry may reach another node.
   string nar_hash = 5;
 }
 
@@ -182,16 +187,29 @@ message Want {
   // The assignment this client got for the drv and whose worker would not
   // serve it. The scheduler places the drv on another worker.
   uint64 refused = 11;
-  // `refused` as clients before it name it. Clients send both, so that
-  // schedulers before `refused` read it too.
-  uint64 bounced_assign_id = 8;
-  // Seconds to keep this drv's build once no client follows it any more,
-  // because this client will ask for it again: a chain of time-bounded
-  // `nix build`s, each started as the last one ends. Until that long after
-  // its last follower left, the build stays assigned and running, whatever
-  // else waits, and a Want for it follows it again. Capped by the
-  // scheduler's --max-linger. 0, the default: this client keeps nothing.
+  // Seconds the scheduler does not forget this drv's build once no client
+  // follows it any more, because a client of this lease (lease_id) will ask
+  // for it again, counted from when the lease's last client left, at most
+  // the scheduler's --max-linger. A build
+  // that waits for a worker keeps its place but is not placed, and the next
+  // Want for it has it back. An assigned build is revoked once neither a
+  // lease nor its hold keeps it; if its worker gives it back before, it
+  // waits likewise. Until then the build stays assigned and running: its
+  // worker keeps it until a Revoke. A client's Cancel ends its own lease on the
+  // drv. 0, the default: this client asks for nothing.
   uint32 linger_s = 9;
+  // The worker this client's build of the drv runs on already, Wanted
+  // again because the client's stream ended (empty: none). A scheduler
+  // that has not placed the drv itself, such as one that took over from the
+  // one that did, does not place it for this client: it would not call the
+  // new placement. Another client's Want for the drv is placed as any
+  // other. Once the client gives that build up, it Wants the drv without
+  // this, and the drv is placed for it too.
+  string running_on = 12;
+  // `refused` as clients and schedulers of a downstream fork name it.
+  // Clients send both, so that such schedulers read it too. Removing this
+  // field later leaves `reserved 8;`.
+  uint64 bounced_assign_id = 8;
   // Whose promise linger_s is: one id for every client of a chain (a
   // lease). The scheduler keeps a build while any lease on it is live: a
   // client holding it follows the build, or its last such client left less
@@ -199,13 +217,6 @@ message Want {
   // another's, and Release ends a lease by id. Empty with a linger (older
   // clients): a lease of its own, the longest such linger, never released.
   string lease_id = 10;
-  // The worker this client's build of the drv runs on already, Wanted
-  // again because the client's stream ended (empty: none). A scheduler
-  // that has not placed the drv itself, such as one that took over from the
-  // one that did, does not place it while that build runs: the client would
-  // not call the new placement. Once the client gives that build up, it
-  // Wants the drv without this, and the drv is placed as any other.
-  string running_on = 12;
 }
 
 message Cancel {
@@ -296,21 +307,21 @@ message Hello {
   repeated RunningBuild running = 5;
   // See Load.
   bool publish_failing = 6;
-  // The farm it hands its builds to, if it does: a worker that forwards
-  // builds has room for a drv of system s requiring features R only as the
-  // machines of the farm that could build it do (Core::classRoom).
-  repeated FarmMachine farm = 7;
+  // The machines its nix-daemon hands builds on to, if it says: it then
+  // gets a build only while, by the scheduler's count, one of them that
+  // can run it has a free slot. A build none can run is bounded by
+  // max_jobs alone.
+  repeated Machine machines = 7;
 }
 
-message FarmMachine {
+message Machine {
   // The features it offers for each system it builds.
-  map<string, FarmFeatures> systems = 1;
-  // Builds it takes at once, of all its systems together; 0 while it is
-  // away.
+  map<string, MachineFeatures> systems = 1;
+  // Builds it takes at once, of all its systems together.
   uint32 jobs = 2;
 }
 
-message FarmFeatures {
+message MachineFeatures {
   repeated string features = 1;
 }
 
@@ -344,13 +355,12 @@ message Load {
   bool draining = 1;
   // Its last publish to the binary cache failed. The scheduler sends it
   // builds only if no other worker has a free slot, and the balancer sends
-  // it nothing else, until a publish succeeds again.
+  // it nothing else, until a publish succeeds again. Every Load says it.
   bool publish_failing = 2;
-  // The worker's capacity, as Hello.max_jobs, which says 0 while draining.
-  // Absent from workers that predate it.
+  // The worker's capacity changed: as Hello.max_jobs. Unset: as it was.
   optional uint32 max_jobs = 3;
-  // As Hello.farm, all of it, whenever max_jobs is present.
-  repeated FarmMachine farm = 4;
+  // As Hello.machines, all of them, whenever max_jobs is present.
+  repeated Machine machines = 4;
 }
 
 message WorkerMsg {
@@ -368,9 +378,8 @@ message Expect {
 
 message Revoke {
   string drv_path = 1;
-  // From a scheduler handing over, at the end of a linger or hold: a build
-  // that runs is revoked only once no call waits for it, a client that
-  // followed it there being one that still wants it.
+  // From a scheduler handing over: end the build only once no call waits
+  // for it. Older builders ignore it and end the build at once.
   bool once_uncalled = 2;
 }
 

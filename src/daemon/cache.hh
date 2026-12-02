@@ -2,6 +2,7 @@
 // Local store plus, if configured, a niks3 binary cache. Same calls in every topology.
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -63,6 +64,7 @@ class Cache
         }
     };
     std::optional<Remote> remote;
+    std::function<void(bool)> published = [](bool) -> void {};
 
 public:
     explicit Cache(const Niks3Config & cfg)
@@ -112,13 +114,30 @@ public:
     // Make locally valid paths visible to other nodes. No-op without niks3.
     // With `verify`, niks3 checks the bucket instead of trusting its database,
     // at one S3 lookup per object in the closure.
-    auto publish(const std::vector<std::string> & paths, const Cancelled & cancelled, bool verify = false)
+    auto publish(const std::vector<std::string> & paths, const Cancelled & cancelled = never, bool verify = false)
         -> PushProcess::Signatures
     {
         if (!remote || paths.empty()) {
             return {};
         }
-        return (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+        PushProcess::Signatures taken;
+        try {
+            taken = (verify ? remote->verifyingPush : remote->push).pushWait(paths, cancelled);
+        } catch (CancelledWait &) {
+            throw;
+        } catch (nix::Error &) {
+            published(false);
+            throw;
+        }
+        published(true);
+        return taken;
+    }
+
+    // `went` hears whether each push worked. A wait that was given up says
+    // nothing about the cache.
+    void onPublished(std::function<void(bool)> went)
+    {
+        published = std::move(went);
     }
 
     // The cache URL lost() asks, if niks3 and its cache URL are configured.
@@ -146,7 +165,7 @@ public:
         if (url == nullptr) {
             return false;
         }
-        auto const cacheUrl = *url;
+        auto const & cacheUrl = *url;
         auto const key = std::string(hashPart) + ".narinfo";
         if (!holds({key}).contains(key)) {
             return false;

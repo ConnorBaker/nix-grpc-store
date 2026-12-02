@@ -42,7 +42,7 @@ namespace nixgrpc {
 namespace {
 // No build hook: it would bypass the scheduler. Of `extra`, nix-daemon
 // takes some, narinfo-cache-positive-ttl among them, from a trusted user only.
-void buildLocally(Backend::Conn & conn, const Backends::Limits & limits, std::map<std::string, std::string> extra = {})
+void buildLocally(Backend::Conn & conn, const Backends::Limits & limits, const std::map<std::string, std::string> & extra = {})
 {
     constexpr uint64_t off = 0;
     constexpr uint64_t yes = 1;
@@ -50,7 +50,8 @@ void buildLocally(Backend::Conn & conn, const Backends::Limits & limits, std::ma
             << off /* tryFallback */ << off /* verbosity */ << yes /* maxBuildJobs */
             << limits.maxSilentTime << yes << off /* verbosity */ << off << off
             << uint64_t{nixcompat::buildCores()} << yes /* useSubstitutes */;
-    auto const overrides = limits.overrides(std::move(extra));
+    auto overrides = limits.overrides();
+    overrides.insert(extra.begin(), extra.end());
     conn.to << overrides.size();
     for (const auto & [name, value] : overrides) {
         conn.to << name << value;

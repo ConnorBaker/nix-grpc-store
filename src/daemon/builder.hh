@@ -13,7 +13,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -47,30 +46,34 @@ struct Expected
     {
         std::mutex mutex;
         std::condition_variable cv;
-        std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along, or nobody wants it
+        std::atomic<bool> revoked{false}; // scheduler moved the drv to a worker further along
+        // Calls attached to it, counted from their admission (Builder::admit,
+        // under the builder's lock) to their end (Waiting): the build outlives
+        // its first caller for them.
+        std::atomic<unsigned> attached{0};
+        // A caller came for it: a call that broke may come back, and only
+        // a Revoke says that none will, also for a client that does not
+        // cancel at the scheduler.
+        std::atomic<bool> kept{false};
         // A scheduler handing over revoked it once no call waits for it
-        // (Revoke.once_uncalled).
+        // (Revoke.once_uncalled): kept or not, it ends when uncalled.
         std::atomic<bool> revokeOnceUncalled{false};
-        // Attached calls waiting for its result. Builder::admit counts one
-        // under its lock, before the call can wait (Waiting).
-        std::atomic<uint32_t> attachedWaiting{0};
-        // The owner ended the build because uncalled() held.
+        // The owner ended it because it was uncalled after such a revoke.
         std::atomic<bool> endedUncalled{false};
-
-        // Whether no call waits for a build revoked once uncalled: its
-        // owner's caller is gone (`ownerGone`) and no attached call waits.
-        [[nodiscard]] auto uncalled(bool ownerGone) const -> bool
+        // Nobody waits for the build and nobody will: it ends.
+        [[nodiscard]] auto uncalled(bool callerGone) const -> bool
         {
-            return revokeOnceUncalled && ownerGone && attachedWaiting == 0;
+            return callerGone && attached == 0 && (!kept || revokeOnceUncalled);
         }
-        // Owner only: whether to end the build because uncalled() holds,
-        // noting that this is why it ended.
-        [[nodiscard]] auto endsUncalled(bool ownerGone) -> bool
+        // Owner only: uncalled(), noting when a revoke once uncalled is why.
+        [[nodiscard]] auto endsUncalled(bool callerGone) -> bool
         {
-            if (!uncalled(ownerGone)) {
+            if (!uncalled(callerGone)) {
                 return false;
             }
-            endedUncalled = true;
+            if (revokeOnceUncalled) {
+                endedUncalled = true;
+            }
             return true;
         }
         bool finished = false;
@@ -103,7 +106,7 @@ struct Expected
         }
     };
 
-    // An attached call counted in Shared::attachedWaiting until it ends.
+    // An attached call counted in Shared::attached until it ends.
     class Waiting
     {
     public:
@@ -111,7 +114,7 @@ struct Expected
         explicit Waiting(std::shared_ptr<Shared> shared)
             : shared_(std::move(shared))
         {
-            shared_->attachedWaiting++;
+            shared_->attached++;
         }
         Waiting(const Waiting &) = delete;
         auto operator=(const Waiting &) -> Waiting & = delete;
@@ -133,7 +136,7 @@ struct Expected
         void release()
         {
             if (shared_) {
-                shared_->attachedWaiting--;
+                shared_->attached--;
                 shared_.reset();
             }
         }
@@ -158,8 +161,6 @@ public:
         std::vector<std::string> systems; // first is the native one
         std::vector<std::string> features;
         uint32_t maxJobs = 0;
-        // The farm it hands its builds to (Hello.farm).
-        std::vector<sched::FarmMachine> farm;
         std::function<Clock::time_point()> now = Clock::now;
     };
 
@@ -186,6 +187,7 @@ public:
     // caller's assignment, 0 if it does not say. Waits a short while for an
     // assignment that is still on its way.
     auto claim(const std::string & drvPath, uint64_t assignId = 0) -> bool;
+    // Marks the build kept (Expected::Shared::kept).
     auto admit(const std::string & drvPath) -> std::optional<Admission>;
     void finished(
         const std::string & drvPath,
@@ -193,6 +195,11 @@ public:
         const std::vector<std::pair<std::string, uint64_t>> & outputs,
         std::string resultWire,
         nix::remote::Done::Reason reason = nix::remote::Done::REASON_UNSPECIFIED);
+    // The owner's build ended cancelled, after its finished(). Counts a revoke
+    // that ended it as one `revoked` event: the owner may have ended it
+    // uncalled and an outright Revoke for it still come before it gets here.
+    // True if one came outright: its caller hears it was superseded.
+    auto endedCancelled(const Expected::Shared & shared, const std::string & drvPath) -> bool;
     [[nodiscard]] auto holding() const -> size_t;
 
     // Sent on every (re)connect. Reports the builds a client came for and
@@ -209,6 +216,9 @@ public:
     void setUnavailable(Unavailable why, bool holds);
     // `changed` hears whether the worker takes builds, now and on every change.
     void onAvailability(std::function<void(bool)> changed);
+    // Every publish to the cache reports how it went. The scheduler hears
+    // when that changes, see Load.publish_failing.
+    void published(bool works);
     // The `reason` label of nix_grpc_unavailable.
     [[nodiscard]] static constexpr auto name(Unavailable why) -> std::string_view
     {
@@ -233,36 +243,23 @@ public:
     {
         return maxJobs_;
     }
-    // The capacity changed (nix's max-jobs read anew): tell the scheduler.
+    // A change is also sent to the scheduler, in a Load.
     void setMaxJobs(uint32_t maxJobs);
-    // Likewise for Config::farm.
-    void setFarm(std::vector<sched::FarmMachine> farm);
-    // Every publish to the cache reports how it went. The scheduler hears
-    // when that changes, see Load.publish_failing.
-    void published(bool works);
+    // The machines its nix-daemon hands builds on to (Hello.machines), none
+    // at first. A change is also sent to the scheduler, in a Load.
+    void setMachines(std::vector<sched::Machine> machines);
+    [[nodiscard]] auto machineCount() -> size_t
+    {
+        std::scoped_lock const lock(unavailableMutex);
+        return machines_.size();
+    }
 
     // Give back Expects nobody came for, or whose client went quiet. Called
-    // from the serve loop.
+    // from the serve loop. With checkBuiltWith, it settles the unclaimed ones
+    // from the node's store (see builder.cc).
     void tick();
-
-    // The outputs of a drv, all valid in this node's store, with their NAR
-    // sizes; nullopt if any is not. It asks the node's nix-daemon, which may
-    // not answer: never from the serve loop, which pets the watchdog.
-    using BuiltHere = std::function<std::optional<std::vector<std::pair<std::string, uint64_t>>>(const std::string &)>;
-    // Before the builder serves.
-    void checkBuiltWith(BuiltHere built);
-    // Finishes the Expects nobody claimed whose outputs this node's store
-    // has (see builder.cc), until `stop`. On a thread of its own.
-    void probeBuiltHere(const std::stop_token & stop);
-    // One round of that, at the builder's now(): for tests.
-    void finishBuiltHere();
     // A call that claimed `drvPath` returns, however it went.
     void callEnded(const std::string & drvPath);
-    // The owner's build ended cancelled, after its finished(). Counts a revoke
-    // that ended it as one `revoked` event: the owner may have ended it
-    // uncalled and an outright Revoke for it still come before it gets here.
-    // True if one came outright: its caller hears it was superseded.
-    auto endedCancelled(const Expected::Shared & shared, const std::string & drvPath) -> bool;
 
     // A call for a drv, from claim() to callEnded().
     class Call
@@ -296,6 +293,32 @@ public:
         }
     };
 
+    // How long an Expect waits unclaimed for its client's call.
+    static constexpr auto unclaimedFor() -> std::chrono::seconds
+    {
+        return expectTimeout;
+    }
+
+    // The outputs of a drv, all valid in this node's store, with their NAR
+    // sizes; nullopt if any is not. It asks the node's nix-daemon, which may
+    // not answer: never on the serve loop, which pets the watchdog.
+    using Outputs = std::vector<std::pair<std::string, uint64_t>>;
+    using BuiltHere = std::function<std::optional<Outputs>(const std::string &)>;
+    // One connection's worth of asks, and what makes one blocked on it
+    // return (throw) at once.
+    struct Asker
+    {
+        BuiltHere ask;
+        std::function<void()> end;
+    };
+    using NewAsker = std::function<Asker()>;
+    // Runs a task off the caller's thread; it may outlive the builder.
+    using Spawn = std::function<void(std::function<void()>)>;
+    // Before the builder serves. Each batch of asks gets a new asker and
+    // runs through `spawn`.
+    void checkBuiltWith(NewAsker asker, Spawn spawn = detached);
+    static void detached(std::function<void()> task);
+
     // Swapped by the session thread on every (re)connect.
     void setSend(SendFn send);
     auto send(const nix::remote::WorkerMsg & msg) const -> bool;
@@ -315,26 +338,37 @@ private:
     mutable nix::Sync<SendFn> sendFn;
     std::atomic<uint8_t> unavailable_{0};
     std::atomic<uint32_t> maxJobs_;
-    std::vector<sched::FarmMachine> farm_; // under unavailableMutex
-    std::atomic<bool> publishFailing_{false};
-    // Orders the Load messages of concurrent setUnavailable() and
-    // setMaxJobs() calls, and keeps them behind the Hello of their session.
+    std::vector<sched::Machine> machines_; // under unavailableMutex
+    // Orders the Load messages of concurrent setUnavailable() calls, and
+    // keeps them behind the Hello of their session.
     std::mutex unavailableMutex;
     std::function<void(bool)> availability_;
     bool greeted_ = false;
+    std::atomic<bool> publishFailing_{false};
     static constexpr std::chrono::seconds expectTimeout{60};
     // How long a call waits for an Expect the scheduler has sent but this
     // worker has not read yet.
     static constexpr std::chrono::seconds expectLag{5};
     std::condition_variable expectArrived;
-    BuiltHere builtHere;
-    void settleBuiltHere(const std::string & drv, uint64_t assignId);
-    // An Expect nobody claimed for this long is asked about (builtHere): a
-    // client's own call claims it sooner.
-    static constexpr std::chrono::seconds probeAfter{10};
+    NewAsker newAsker;
+    Spawn spawn;
+    // The store's answers, by assignment; shared with an ask that may
+    // outlive the builder.
+    struct Asks
+    {
+        std::mutex mutex;
+        bool inFlight = false;
+        bool ended = false; // the batch in flight was ended: ask no more
+        std::function<void()> end;
+        std::unordered_map<uint64_t, std::optional<Outputs>> answers;
+    };
+    std::shared_ptr<Asks> asks = std::make_shared<Asks>();
+    // Unclaimed for longer than the wait for a call: the store is asked.
+    static auto dueForStore(const Expected & ent, Clock::time_point now) -> bool;
+    void askBuiltHere(Clock::time_point now);
+    void settleBuiltHere(Clock::time_point now);
+    void endAsk();
 
-    // Draining and capacity. Under unavailableMutex.
-    [[nodiscard]] auto load() const -> nix::remote::WorkerMsg;
     void sendDone(
         const std::string & drvPath,
         uint64_t assignId,

@@ -23,7 +23,9 @@ fn scheduler_down_the_other_node_takes_the_lock_and_keeps_it() {
     let before = journal_count(nxt, UNIT, pattern);
     succeed(was, &["systemctl", "stop", "nix-grpc-daemon.service"]);
     wait_journal_above(nxt, UNIT, pattern, before, &[UNIT]);
-    retry(&[], "one worker on the new scheduler", || sched_workers(nxt) == 1);
+    retry(&[], "one worker on the new scheduler", || {
+        sched_workers(nxt) == 1
+    });
     build(&envoy(), "on-standby", &[]);
     succeed(was, &["systemctl", "start", "nix-grpc-daemon.service"]);
     retry(&[], "scheduler settled", settled);
@@ -51,8 +53,6 @@ fn clean_scheduler_restart_peers_are_told_and_running_builds_survive() {
             "nix-grpc-daemon.service",
         ],
     );
-    // An absence window, which a restart that leaves the build alone
-    // never fails.
     sleep(5);
     assert_eq!(building(), who, "restart killed or moved the build");
     release_slow();
@@ -77,11 +77,8 @@ fn scheduler_restart_mid_build_finishes_without_a_double_build() {
         &["systemctl", "kill", "-s", "KILL", "nix-grpc-daemon.service"],
     );
     succeed(ldr, &["systemctl", "start", "nix-grpc-daemon.service"]);
-    // An absence window: no second copy, which a correct scheduler never
-    // starts.
     sleep(5);
     assert!(building().len() <= 1, "{:?}", building());
-    // A build that died with the leader is built again, maybe after this.
     release_until_done("mid");
     assert_unit_success("mid");
 }
@@ -109,52 +106,14 @@ fn a_deploy_mid_build_drains_and_the_new_generation_takes_over() {
     succeed(busy, &["pkill", "-f", BUILDER[2]]);
     wait_unit_done("sw");
     assert_unit_success("sw");
-    restart_daemon(busy);
-}
-
-#[test]
-fn a_draining_builder_lets_a_client_attach_to_the_build_it_runs() {
-    farm_ready();
-    spawn_build("da1", "drain-attach");
-    wait_building("da1");
-    let busy = building()[0];
-    let draining = "event=draining";
-    let before = journal_count(busy, UNIT, draining);
-    succeed(
+    wait_until_succeeds(
         busy,
-        &["systemctl", "stop", "--no-block", "nix-grpc-daemon.service"],
+        &[
+            "sh",
+            "-c",
+            "systemctl is-active nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
+        ],
     );
-    wait_journal_above(busy, UNIT, draining, before, &[UNIT]);
-    // The scheduler sends whoever wants the drv to the worker that runs it,
-    // draining or not. Like a client whose stream to it broke.
-    let attached = events(busy, "attached");
-    spawn_build("da2", "drain-attach");
-    retry(&[(CLIENT, "da2")],"the second client attached", || {
-        events(busy, "attached") > attached
-    });
-    release_slow();
-    wait_unit_done("da1 da2");
-    for unit in ["da1", "da2"] {
-        assert_unit_success(unit);
-    }
-    // Before, the worker answered "worker draining" until reschedule-retries ran out.
-    assert_no_journal(CLIENT, "da2", "asking the scheduler again");
-    restart_daemon(busy);
-}
-
-#[test]
-fn a_builder_killed_mid_build_sends_the_build_elsewhere() {
-    farm_ready();
-    spawn_build("killed", "killed");
-    wait_building("killed");
-    let busy = building()[0];
-    succeed(
-        busy,
-        &["systemctl", "kill", "-s", "KILL", "nix-grpc-daemon.service"],
-    );
-    // How the stream ends depends on the path to the worker: here a reset,
-    // in a farm behind tunnels also CANCELLED. Neither may fail the build.
-    release_until_done("killed");
-    assert_unit_success("killed");
-    restart_daemon(busy);
+    wait_members(&system(), &WORKERS);
+    retry(&[], "scheduler settled", settled);
 }

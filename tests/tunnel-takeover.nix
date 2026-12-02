@@ -1,7 +1,8 @@
 # A node that is its own scheduler's only builder and gets its builds and
 # queries through tunnels to the balancer, reloaded mid-build: its successor
-# opens tunnels of its own, and the balancer has to stop using the old
-# process's, which it shut down when it handed over (src/daemon/takeover.hh).
+# opens tunnels of its own, and the old process, whose server takes no new
+# connection once it handed over, must offer the balancer none
+# (src/daemon/takeover.hh).
 {
   pkgs,
   nixPkgs,
@@ -32,22 +33,24 @@ let
   };
   cert = commonName: subjectAltName: { inherit commonName subjectAltName; };
 
-  # Says when it starts and, with `hold` other than 0, runs until the test
-  # kills its inner sh (a read of a pipe it also holds open for writing),
-  # without inputs to upload.
+  # Says when it starts, without inputs to upload. If `hold`, it runs until
+  # the test ends the inner sh.
   jobExpr = pkgs.writeText "job.nix" ''
-    { tag, hold }:
+    { tag, hold ? false }:
     derivation {
       name = "takeover-''${tag}";
       system = builtins.currentSystem;
       builder = "/bin/sh";
-      args = [ "-c" "echo STARTED-''${tag} >&2; [ ''${hold} = 0 ] || /bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' takeover-''${tag}-holding; echo ''${tag} > $out" ];
+      args = [
+        "-c"
+        "echo STARTED-''${tag} >&2; ''${if hold then "/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' takeover-''${tag}-holding" else ":"}; echo ''${tag} > $out"
+      ];
     }
   '';
 in
 pkgs.testers.runNixOSTest {
   name = "nix-grpc-tunnel-takeover";
-  globalTimeout = 600;
+  globalTimeout = 900;
 
   nodes = {
     client = {
@@ -73,6 +76,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         # Builds and queries go through the tunnels; only the scheduler is dialled.
         systems = [ ];
+        tunnel.systems = [ system ];
         scheduler = [ "${singleIp}:50051" ];
         healthCheckInterval = "1s";
         tunnel.listen = "[::]:${toString tunnelPort}";
@@ -127,8 +131,7 @@ pkgs.testers.runNixOSTest {
             publicKeys = [ "farm-test-1:RkClDwvfixdOwourBI4UD9hudE3xfU5EBQcMFUVuRV8=" ];
           };
           tunnel.balancers = [ "lb:${toString tunnelPort}" ];
-          # More idle tunnels per balancer thread than its route has retries:
-          # a request must never be offered a tunnel the old process cannot take.
+          # More idle tunnels on a balancer thread than its route has retries.
           tunnel.count = 32;
         };
         programs.nix-grpc-store.enable = true;
@@ -160,13 +163,18 @@ pkgs.testers.runNixOSTest {
     store = f"grpc://lb:50051?client-cert={certs}/node.pem&client-key={certs}/node.key&ca-cert={certs}/ca.pem"
     unit = "nix-grpc-daemon.service"
 
-    def build(tag: str, hold: int) -> str:
-        return f"nix build -L --no-link --print-out-paths --store '{store}' --eval-store auto -f ${jobExpr} --argstr tag {tag} --argstr hold {hold}"
+    def build(tag: str, hold: bool = False) -> str:
+        held = "true" if hold else "false"
+        return f"nix build -L --no-link --print-out-paths --store '{store}' --eval-store auto -f ${jobExpr} --argstr tag {tag} --arg hold {held}"
 
+    names = ["rq_total", "rq_5xx", "rq_retry", "cx_total"]
+    counters = [f"cluster.{cluster}.upstream_{stat}" for cluster in ["tunnelled", "tunnelled-system"] for stat in names]
+
+    # Envoy creates some counters, such as rq_5xx, only when they first count.
     def stats() -> dict[str, int]:
-        keys = "upstream_(rq_total|rq_5xx|rq_retry|cx_total|cx_destroy_remote_with_active_rq)"
-        out = lb.succeed(f"curl -sf 'localhost:9901/stats?filter=^cluster\\.tunnelled(-any)?\\.{keys}$'")
-        return {key: int(value) for key, value in (line.split(": ") for line in out.strip().splitlines())}
+        out = lb.succeed(f"curl -sf 'localhost:9901/stats?filter=^cluster\\.tunnelled(-system)?\\.upstream_({'|'.join(names)})$'")
+        found = {key: int(value) for key, value in (line.split(": ") for line in out.strip().splitlines())}
+        return {key: found.get(key, 0) for key in counters}
 
     def main_pid() -> str:
         return single.succeed(f"systemctl show -P MainPID {unit}").strip()
@@ -176,14 +184,14 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the node gets its builds and queries through its tunnels"):
         # The tunnels may still be opening, so the first build can find nobody.
-        warm = wait_succeeds(client, build("warm", 0)).strip()
+        warm = wait_succeeds(client, build("warm")).strip()
         client.succeed(f"nix path-info --store '{store}' {warm}")
         now = stats()
         assert now["cluster.tunnelled.upstream_rq_total"] > 0, now
-        assert now["cluster.tunnelled-any.upstream_rq_total"] > 0, now
+        assert now["cluster.tunnelled-system.upstream_rq_total"] > 0, now
 
-    with subtest("after a takeover the balancer sends nothing to the old process"):
-        client.succeed(f"systemd-run --unit long --setenv=PATH=/run/current-system/sw/bin sh -c \"{build('long', 1)} > /root/long.out\"")
+    with subtest("after a takeover the balancer offers the old process no request"):
+        client.succeed(f"systemd-run --unit long --setenv=PATH=/run/current-system/sw/bin sh -c \"{build('long', True)} > /root/long.out\"")
         wait_succeeds(client, "journalctl -u long | grep -q STARTED-long", clients=[(client, "long")])
         old = main_pid()
         # A copy through the tunnels for any builder, slowed down to run across the takeover. Once
@@ -209,27 +217,26 @@ pkgs.testers.runNixOSTest {
         client.succeed(f"nix path-info {big}")
         new = main_pid()
         assert new != old, f"no new main process: {new}"
-        # The successor says ready before its tunnels are open: the builds
-        # below go once they are.
-        tunnels = f"journalctl -a -o cat _PID={new}"
-        wait_stream(single, f"{tunnels} -f --no-tail", "event=tunnels_open ", clients=[(single, unit)], now=tunnels)
         before, old_calls = stats(), calls(old)
+        failed: list[str] = []
         for i in range(4):
-            client.succeed(build(f"after{i}", 0))
-            client.succeed(f"nix path-info --store '{store}' {warm}")
+            for command in [build(f"after{i}"), f"nix path-info --store '{store}' {warm}"]:
+                status, out = client.execute(f"{command} 2>&1")
+                if status != 0:
+                    failed.append(out)
         after = stats()
-        # Envoy creates some counters, such as rq_5xx, only when they first count.
-        keys = [f"cluster.{c}.upstream_{s}" for c in ["tunnelled", "tunnelled-any"] for s in ["rq_total", "rq_5xx", "rq_retry", "cx_total", "cx_destroy_remote_with_active_rq"]]
-        delta = {key: after.get(key, 0) - before.get(key, 0) for key in keys}
+        delta = {key: after[key] - before[key] for key in counters}
         print(f"envoy counters during the takeover's drain: {delta}")
-        assert client.execute("systemctl is-active long", timeout=None)[0] == 0, "the builds after the takeover waited for the old process"
-        assert calls(old) == old_calls, single.succeed(f"journalctl -o cat _PID={old}")
+        print(f"commands that failed after the takeover: {len(failed)}")
         # Once handed over, the old process offers no tunnel and has none taken.
-        since = single.succeed(f"journalctl -o cat _PID={old}").split("event=handed_over pid=", 1)[1]
-        assert "event=tunnels_open" not in since and "event=tunnel_failed" not in since, since
+        since = single.succeed(f"journalctl -o cat _PID={old}").split("event=handed_over", 1)[1]
+        assert "event=tunnels_open" not in since and "event=tunnel_failed" not in since, f"the old process still offers tunnels:\n{since}"
+        assert not failed, f"failed after the takeover: {failed}"
+        assert client.execute("systemctl is-active long")[0] == 0, "the builds after the takeover waited for the old process"
+        assert calls(old) == old_calls, single.succeed(f"journalctl -o cat _PID={old}")
         assert delta["cluster.tunnelled.upstream_rq_total"] >= 4, delta
         assert delta["cluster.tunnelled.upstream_rq_5xx"] == 0, delta
-        assert delta["cluster.tunnelled-any.upstream_rq_5xx"] == 0, delta
+        assert delta["cluster.tunnelled-system.upstream_rq_5xx"] == 0, delta
 
     with subtest("the old process finishes its build and leaves"):
         single.succeed("pkill -f 'takeover-long-holdin[g]$'")
@@ -242,6 +249,6 @@ pkgs.testers.runNixOSTest {
         # waited for, each irreversible.
         wait_journal(single, unit, f"event=predecessor_exited pid={old}( |$)", clients=[(single, unit)])
         wait_succeeds(single, f"! test -d /proc/{old}")
-        client.succeed(build("later", 0))
+        client.succeed(build("later"))
   '';
 }

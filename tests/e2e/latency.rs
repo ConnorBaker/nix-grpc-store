@@ -56,7 +56,7 @@ const BUILD_RPCS_PER_DRV: [(&str, u64); 6] = [
 ];
 const BUILD_CONNECTIONS_PER_DRV: u64 = 2;
 // What the client prints when it repeats a call after a transport failure
-// (GrpcStore::retryingWithProgress, NarFetcher, buildAssigned, recover,
+// (GrpcStore::retrying, NarFetcher, buildAssigned, recover,
 // logReconnect). None is allowed: a retry on loopback is a fault in itself.
 const RETRY_MARKERS: [&str; 4] = [
     ", retrying",

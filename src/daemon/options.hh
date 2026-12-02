@@ -27,10 +27,9 @@ struct Options
     std::string socketPath = "/nix/var/nix/daemon-socket/socket";
     // Store URI for the native bulk RPCs. Defaults to the proxy socket.
     std::string storeUri;
-    // The farm this builder hands its builds to (Hello.farm), as JSON written
-    // by whoever runs that farm (parseFarm). Read at start and whenever it
-    // changes.
-    std::string farmFile;
+    // The machines this builder's nix-daemon hands builds on to, as JSON
+    // (machines.hh). Read at start and whenever the file changes.
+    std::string machinesFile;
     std::string tlsCert;
     std::string tlsKey;
     std::string clientCA;
@@ -65,21 +64,19 @@ struct Options
     // Systems the local nix-daemon builds without them being in extra-platforms,
     // e.g. through external-builders.
     std::vector<std::string> extraSystems;
-    unsigned maxJobs = 0; // 0 = nix's max-jobs, read at start and on SIGHUP (Coordinator::reloadNixConfig)
+    unsigned maxJobs = 0; // 0 = take nix's max-jobs
     unsigned lookupThreads = 0; // scheduler: concurrent cache lookups for Wants, 0 = default
     uint64_t minFree = 0;
     // The longest a departed client's lease may keep a build, and its slot,
     // for it (Want.linger_s). 600 s because most revoked builds that were
     // asked for again were asked for within it: 892 of 1,093 on one farm's
-    // scheduler over 13 days, 2026-10-14..27, from the revoke to the next
-    // BuildDerivation, which includes the wait for the slot the revoke freed.
+    // scheduler over 13 days, from the revoke to the next BuildDerivation.
     static constexpr std::chrono::seconds defaultMaxLinger{600};
     std::chrono::seconds maxLinger = defaultMaxLinger;
-    // How long a client session's paths stay held after its last call
-    // (SessionRoots).
-    static constexpr std::chrono::seconds defaultSessionTtl{3600};
-    std::chrono::seconds sessionTtl = defaultSessionTtl;
     std::string storeDir;
+    // How long a client session's paths stay held after its last call
+    // (SessionRoots); unset: its default.
+    std::optional<std::chrono::seconds> sessionTtl;
     // --take-over: start as the successor of this main process, see takeover.hh.
     std::optional<pid_t> takeOverFrom;
     bool sandbox = false;
@@ -95,6 +92,9 @@ struct Options
 };
 
 auto parseOptions(const std::vector<std::string_view> & args) -> Options;
+
+// max-jobs, but no more than the nix-daemon at `socket` has build users for.
+auto servable(unsigned jobs, const std::string & socket) -> unsigned;
 
 // --scheduler http://host:port is dialed without TLS.
 constexpr std::string_view plaintextScheme = "http://";

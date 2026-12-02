@@ -4,14 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -23,11 +19,9 @@
 #include <utility>
 #include <vector>
 
-#include <grp.h>
-#include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <unistd.h>
 
+#include <grpc/impl/channel_arg_names.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 #include <grpcpp/health_check_service_interface.h>
@@ -42,10 +36,10 @@
 #include <grpcpp/support/sync_stream.h>
 
 #include <nix/store/globals.hh>
-#include <nix/store/local-settings.hh>
 #include <nix/store/store-api.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/terminal.hh>
 
 #include "acl.hh"
 #include "auth.hh"
@@ -54,6 +48,7 @@
 #include "client/channel.hh"
 #include "client/retry-pause.hh"
 #include "daemon-probe.hh"
+#include "keepalive.hh"
 #include "local-store.hh"
 #include "logfmt.hh"
 #include "metrics.hh"
@@ -62,7 +57,6 @@
 #include "nix_remote.pb.h"
 #include "options.hh"
 #include "sched-reactor.hh"
-#include "farm.hh"
 
 namespace nixgrpc {
 
@@ -73,36 +67,12 @@ using nix::remote::SchedMsgs;
 using nix::remote::WorkerMsgs;
 
 namespace {
-// max-jobs, but no more than nix-daemon has build users for: its
-// auto-allocated uid slots, else the members of build-users-group, as
-// user-lock.cc takes them (settings as read at start, as nix-daemon's).
-auto servable(unsigned jobs) -> unsigned
+constexpr int minReconnectBackoffMs = 2'000;
+
+// Nix's max-jobs as its configuration says now. 0 (no local builds) still takes one.
+auto nixMaxJobs() -> unsigned
 {
-    auto const & local = nix::settings.getLocalSettings();
-    std::optional<unsigned> users;
-    if (auto const * uids = local.getAutoAllocateUidSettings()) {
-        users = uids->uidCount / nix::maxIdsPerBuild;
-    } else if (auto const & name = local.buildUsersGroup.get(); !name.empty()) {
-        group grp{};
-        group * found = nullptr;
-        auto const hint = sysconf(_SC_GETGR_R_SIZE_MAX);
-        std::vector<char> buf(hint > 0 ? static_cast<size_t>(hint) : 1);
-        int err = 0;
-        while ((err = getgrnam_r(name.c_str(), &grp, buf.data(), buf.size(), &found)) == ERANGE) {
-            buf.resize(buf.size() * 2);
-        }
-        if (err == 0 && found != nullptr) {
-            auto * const * const end = std::ranges::find(grp.gr_mem, std::unreachable_sentinel, nullptr);
-            users = static_cast<unsigned>(std::ranges::distance(grp.gr_mem, end));
-        }
-    }
-    if (!users || *users >= jobs) {
-        return jobs;
-    }
-    logLine(
-        LogLevel::info,
-        {{"event", "max_jobs_build_users"}, {"max_jobs", std::to_string(jobs)}, {"build_users", std::to_string(*users)}});
-    return *users;
+    return std::max(nixcompat::configuredMaxBuildJobs(), 1U);
 }
 } // namespace
 
@@ -215,14 +185,9 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
     : cache(options.niks3)
     , options(options)
     , metrics(metrics)
-    , builtHereStore(options.storeUri)
 {
     if (options.builder) {
-        Builder::Config self{
-            .advertise = options.advertise,
-            .systems = {nix::settings.thisSystem.get()},
-            .features = {},
-            .maxJobs = servable(options.maxJobs != 0 ? options.maxJobs : nixcompat::configuredMaxBuildJobs())};
+        Builder::Config self{.advertise = options.advertise, .systems = {nix::settings.thisSystem.get()}, .features = {}, .maxJobs = servable(options.maxJobs != 0 ? options.maxJobs : nixMaxJobs(), options.socketPath)};
         self.systems.append_range(nix::settings.extraPlatforms.get());
         self.systems.append_range(options.extraSystems);
         // nix.conf may list the daemon's own system under extra-platforms.
@@ -232,8 +197,13 @@ Coordinator::Coordinator(const Options & options, Auth & auth, Metrics & metrics
         // features imply, such as ca-derivations.
         self.features.append_range(nix::StoreConfig::getDefaultSystemFeatures());
         builder.emplace(std::move(self), metrics);
+        // The scheduler hears whether this builder can publish.
+        cache.onPublished([this](bool works) -> void { builder->published(works); });
         metrics.buildSlots(builder->maxJobs());
-        readFarm(*builder);
+        if (!options.machinesFile.empty()) {
+            machinesFile.emplace(options.machinesFile);
+            readMachines(*builder);
+        }
     }
     if (options.scheduler) {
         Dispatcher::PresentFn present;
@@ -278,13 +248,6 @@ Coordinator::~Coordinator()
         probeThread.request_stop();
         probeThread.join();
     }
-    // Before the send is cut and the dispatcher goes: a round may be sending
-    // a Done through the loopback. The body runs before any member's
-    // destructor, so declaring the thread last would not do.
-    if (builtHereThread.joinable()) {
-        builtHereThread.request_stop();
-        builtHereThread.join();
-    }
     if (sessionThread.joinable()) {
         sessionThread.request_stop();
         sessionThread.join();
@@ -322,8 +285,18 @@ void Coordinator::start(grpc::Server & server)
     auto & bld = *builder;
     askLocalDaemon(bld);
     probeThread = std::jthread([this, &bld](const std::stop_token & stop) -> void { watchLocalDaemon(bld, stop); });
-    bld.checkBuiltWith(std::bind_front(&LocalStore::builtHere, &builtHereStore));
-    builtHereThread = std::jthread([&bld](const std::stop_token & stop) -> void { bld.probeBuiltHere(stop); });
+    // Placements nobody claims are settled from this store, each batch of
+    // asks on a connection of its own: one the nix-daemon never answers on
+    // is shut down at the bound (RemoteStore::shutdownConnections), which
+    // ends the ask. A store without connections has nothing to end.
+    bld.checkBuiltWith([uri = options.storeUri] -> Builder::Asker {
+        auto const store = LocalStore(uri).scoped();
+        return {
+            .ask = [store](const std::string & drv) -> std::optional<LocalStore::Outputs> {
+                return LocalStore::builtHereIn(*store, drv);
+            },
+            .end = [store] -> void { LocalStore::shutDown(*store); }};
+    });
     if (options.schedulerAddr.empty()) {
         bld.greet();
     } else {
@@ -359,7 +332,12 @@ auto follow(grpc::ClientReaderWriter<WorkerMsgs, SchedCmds> & stream, Builder & 
 void Coordinator::runRemoteSession(Builder & bld, const std::stop_token & stop)
 {
     auto const creds = schedulerCreds(options);
-    auto const args = daemonChannelArgs();
+    grpc::ChannelArguments args;
+    args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, kKeepaliveTimeMs);
+    args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, kKeepaliveTimeoutMs);
+    args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
+    // A replaced balancer pod blackholes the first SYN; do not sit out gRPC's 20s.
+    args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, minReconnectBackoffMs);
     auto const target = options.schedulerAddr.starts_with(plaintextScheme) ? options.schedulerAddr.substr(plaintextScheme.size())
                                                                     : options.schedulerAddr;
     auto const channel = grpc::CreateCustomChannel(target, creds, args);
@@ -410,7 +388,8 @@ void Coordinator::runRemoteSession(Builder & bld, const std::stop_token & stop)
 // no error tells the scheduler. So ask it, and take no builds meanwhile.
 void Coordinator::askLocalDaemon(Builder & bld)
 {
-    bool const answers = nixDaemonAnswers(options.socketPath, daemonPatience);
+    constexpr std::chrono::seconds patience{5};
+    bool const answers = nixDaemonAnswers(options.socketPath, patience);
     if (answers == daemonAnswered) {
         return;
     }
@@ -433,16 +412,16 @@ void Coordinator::watchLocalDaemon(Builder & bld, const std::stop_token & stop)
     }
 }
 
-// As an unprivileged user sees it, which runs out before root's reserve. A
-// filesystem that reports no blocks or inodes at all (ramfs) has no limit.
-auto Coordinator::outOfSpace(uint64_t need) const -> bool
+auto Coordinator::outOfInodes() const -> bool
 {
     struct statvfs vfs{};
-    if (statvfs(options.storeDir.c_str(), &vfs) != 0) {
-        return false;
-    }
-    auto const avail = static_cast<uint64_t>(vfs.f_bavail) * vfs.f_frsize;
-    return (vfs.f_blocks > 0 && need >= avail) || (vfs.f_files > 0 && vfs.f_favail == 0);
+    return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::outOfInodes(vfs);
+}
+
+auto Coordinator::tooSmallFor(uint64_t need) const -> bool
+{
+    struct statvfs vfs{};
+    return statvfs(options.storeDir.c_str(), &vfs) == 0 && LocalStore::tooSmallFor(vfs, need);
 }
 
 void Coordinator::tick()
@@ -451,7 +430,7 @@ void Coordinator::tick()
         return;
     }
     auto & bld = *builder;
-    readFarm(bld);
+    readMachines(bld);
     bld.tick();
     struct statvfs vfs{};
     if (options.minFree == 0 || statvfs(options.storeDir.c_str(), &vfs) != 0) {
@@ -464,49 +443,20 @@ void Coordinator::tick()
     }
 }
 
-// Options::farmFile, when it appeared, changed or went away since last
-// looked at (its change time and size). Without a farm the builder
-// takes builds as it would without the option: a file that is absent,
-// unreadable or not a farm (readFarmText) is logged and leaves no farm.
-void Coordinator::readFarm(Builder & bld)
+void Coordinator::readMachines(Builder & bld)
 {
-    if (options.farmFile.empty()) {
+    if (!machinesFile) {
         return;
     }
-    struct stat info{};
-    FarmSeen seen;
-    if (stat(options.farmFile.c_str(), &info) == 0) {
-        constexpr int64_t nsPerSec = 1'000'000'000;
-        seen.ctimeNs = (static_cast<int64_t>(info.st_ctim.tv_sec) * nsPerSec) + info.st_ctim.tv_nsec;
-        seen.size = info.st_size;
-    } else {
-        seen.error = errno;
-    }
-    if (farmSeen && *farmSeen == seen) {
+    auto read = machinesFile->changed();
+    if (!read) {
         return;
     }
-    farmSeen = seen;
-    FarmText text;
-    if (seen.error == 0) {
-        try {
-            text = nix::readFile(options.farmFile);
-        } catch (nix::Error & err) {
-            text = FarmUnreadable{err.msg()};
-        }
-    } else if (seen.error != ENOENT) {
-        text = FarmUnreadable{nix::SysError(seen.error, "stat '%s'", options.farmFile).msg()};
-    }
-    auto read = readFarmText(text);
-    if (read.event == "farm") {
-        logLine(LogLevel::info, {{"event", read.event}, {"machines", std::to_string(read.farm.size())}, {"said", describeFarm(read.farm)}});
-    } else {
-        logLine(LogLevel::info, {{"event", read.event}, {"path", options.farmFile}, {"error", read.error}});
-    }
-    bld.setFarm(std::move(read.farm));
+    bld.setMachines(std::move(read->machines));
+    // The count is what the builder states now.
+    logLine(LogLevel::info, {{"event", "machines"}, {"count", std::to_string(bld.machineCount())}, {"error", read->error}});
 }
 
-// Whoever rewrites nix's configuration signals us; a Tribuchet hub rewrites
-// max-jobs, in a file nix.conf includes, whenever a worker joins or leaves.
 void Coordinator::reloadNixConfig()
 {
     if (!builder || options.maxJobs != 0) {
@@ -514,17 +464,15 @@ void Coordinator::reloadNixConfig()
     }
     unsigned jobs = 0;
     try {
-        jobs = servable(nixcompat::configuredMaxBuildJobs());
+        jobs = servable(nixMaxJobs(), options.socketPath);
     } catch (nix::Error & err) {
-        logLine(LogLevel::info, {{"event", "max_jobs_unreadable"}, {"error", err.msg()}});
+        // A value nix refuses must not end a daemon that has builds running.
+        logLine(LogLevel::info, {{"event", "max_jobs_unreadable"}, {"error", nix::filterANSIEscapes(err.info().msg.str(), true)}});
         return;
     }
-    auto const was = builder->maxJobs();
-    logLine(LogLevel::info, {{"event", "max_jobs"}, {"from", std::to_string(was)}, {"to", std::to_string(jobs)}});
-    if (was != jobs) {
-        metrics.buildSlots(jobs);
-        builder->setMaxJobs(jobs);
-    }
+    logLine(LogLevel::info, {{"event", "max_jobs"}, {"from", std::to_string(builder->maxJobs())}, {"to", std::to_string(jobs)}});
+    metrics.buildSlots(jobs);
+    builder->setMaxJobs(jobs);
 }
 
 } // namespace nixgrpc
