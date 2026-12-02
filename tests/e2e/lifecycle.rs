@@ -66,22 +66,23 @@ fn connect_during_exit(how: &str) {
                  { echo "no call open"; exit; }
                pid=$(systemctl show -P MainPID nix-grpc-daemon.service)
                timeout 120 strace -qq -o /dev/null -p "$pid" -e trace=sendto,sendmsg \
-                 -e inject=sendto,sendmsg:delay_enter=100000000 </dev/null >/dev/null 2>&1 &
+                 -e inject=sendto,sendmsg:delay_enter=100000000 </dev/null >/dev/null 2>&1 4>&- &
                strace=$!
                timeout 10 sh -c 'until grep -q "^TracerPid:[[:space:]]*[1-9]" "/proc/$1/status"; do sleep 0.05; done' sh "$pid" ||
                  { echo "not traced"; exit; }
                if [ "$2" = stop ]; then
-                 timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1 &
+                 timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1 4>&- &
                else
                  exec 4>&-
                fi
                # sendto or sendmsg (x86_64 44, 46; aarch64 206, 211): the daemon is in STOPPING=1.
                timeout 60 sh -c 'until read -r nr rest <"/proc/$1/syscall" && case $nr in 44|46|206|211) true;; *) false;; esac; do sleep 0.1; done' sh "$pid" &&
                  echo held
-               timeout 60 nix store info --store "$1" </dev/null >/tmp/exit-client 2>&1 &
+               timeout 60 nix store info --store "$1" </dev/null >/tmp/exit-client 2>&1 4>&- &
                client=$!
                timeout 30 sh -c 'until ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" || ! kill -0 "$2" ||
-                 journalctl _PID="$1" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start; do sleep 0.1; done' sh "$pid" "$client"
+                 journalctl _PID="$1" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start; do sleep 0.1; done' sh "$pid" "$client" ||
+                 echo "released after 30 s: the client was neither queued, served nor done"
                kill "$strace"
                wait "$client"
                echo "client=$?"
