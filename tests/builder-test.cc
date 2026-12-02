@@ -56,6 +56,7 @@ auto greetsFirst() -> bool
 }
 
 constexpr std::chrono::seconds hung{20}; // N13's bound on a settled placement's Done
+constexpr std::chrono::seconds atOnce{2}; // well below the wait for a late assignment
 
 auto expectOf(uint64_t assignId, const std::string & drv = "a.drv") -> nix::remote::Expect
 {
