@@ -1959,8 +1959,15 @@ void anExpiryRevokeReachesAWorkerThatWritesAfterTheUnlock()
     disp.clientMsgs(client, msgs);
     disp.clientGone(client);
     assert(written == 0);
-    written.wait(0);
-    assert(written == 1);
+    // Past the hold, thirty stats rounds more is a failure, not a wait.
+    constexpr auto poll = std::chrono::milliseconds(100);
+    auto const deadline = std::chrono::steady_clock::now()
+                          + std::chrono::milliseconds(static_cast<int64_t>(nixgrpc::sched::Core::holdMs))
+                          + std::chrono::seconds(30);
+    while (written == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(poll);
+    }
+    assert(written == 1 && "the expiry's Revoke did not reach the worker");
     disp.workerGone(worker);
 }
 
