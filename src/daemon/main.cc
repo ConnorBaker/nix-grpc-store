@@ -2005,6 +2005,20 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
     return std::optional<nixgrpc::oidc::Verifier>(std::in_place, std::move(cfg));
 }
 
+// main()'s last word on an error that ends it. Formatting or logging could
+// itself throw and escape main; use plain C stdio which cannot.
+void printFatal(const std::exception & err) noexcept
+{
+    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
+    try {
+        // nix colours its messages; the journal wants plain text.
+        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
+    } catch (...) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+    }
+    static_cast<void>(std::fputc('\n', stderr));
+}
+
 // Right after serving: new connections wait in the listen queue for the next
 // activation.
 void stopAccepting(Generation & gen, std::chrono::seconds grace)
@@ -2204,15 +2218,6 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    // Formatting or logging could itself throw and escape main; use plain
-    // C stdio which cannot.
-    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
-    try {
-        // nix colours its messages; the journal wants plain text.
-        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
-    } catch (...) {
-        static_cast<void>(std::fputs(err.what(), stderr));
-    }
-    static_cast<void>(std::fputc('\n', stderr));
+    printFatal(err);
     return 1;
 }
