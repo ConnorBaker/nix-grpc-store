@@ -97,6 +97,8 @@ pkgs.testers.runNixOSTest {
       services.nix-grpc-daemon.trustClients = true;
       # A second group with members, for the build-users subtest.
       users.groups.fewbld.members = [ "nixbld1" "nixbld2" ];
+      # Its only sd_notify after READY=1 is then STOPPING=1, where lifecycle tests hold it.
+      systemd.services.nix-grpc-daemon.serviceConfig.WatchdogSec = lib.mkForce 0;
 
 
       environment.systemPackages = [

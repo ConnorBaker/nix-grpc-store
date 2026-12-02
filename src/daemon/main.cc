@@ -2005,15 +2005,20 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
     return std::optional<nixgrpc::oidc::Verifier>(std::in_place, std::move(cfg));
 }
 
-// The end of serving: stops accepting, then shuts the server down within
-// `grace`, after which the process exits whatever is left. Shutdown() waits
-// for handlers stuck in nix. Clients already got CANCELLED.
-void shutDown(grpc::Server & server, Generation & gen, std::chrono::seconds grace)
+// Right after serving: new connections wait in the listen queue for the next
+// activation.
+void stopAccepting(Generation & gen, std::chrono::seconds grace)
 {
     if (gen.acceptor) {
-        // New connections wait in the listen queue for the next activation.
         static_cast<void>(gen.acceptor->stop(grace));
     }
+}
+
+// The end of serving: shuts the server down within `grace`, after which the
+// process exits whatever is left. Shutdown() waits for handlers stuck in nix.
+// Clients already got CANCELLED.
+void shutDown(grpc::Server & server, Generation & gen, std::chrono::seconds grace)
+{
     std::thread([grace] -> void {
         std::this_thread::sleep_for(grace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
@@ -2182,6 +2187,7 @@ try {
     announceReady(detached, gen);
 
     serve(*server, service, options, idle, coord, metrics, gen);
+    stopAccepting(gen, shutdownGrace);
     nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", exitEvent(gen.handedOver)}});
     stopSignal = nixgrpc::kCancelBuilds;
     nixgrpc::sdNotify("STOPPING=1");

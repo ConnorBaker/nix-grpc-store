@@ -137,6 +137,22 @@ void stopSaysWhetherAThreadStillAccepts()
     assert(said() == 'e');
 }
 
+// A connection handed to gRPC counts as activity, so an idle exit that has
+// stopped accepting sees it when it looks again.
+void anAcceptedConnectionIsActivity()
+{
+    nixgrpc::IdleTracker idle;
+    auto const conns = pending();
+    auto const start = std::chrono::steady_clock::now();
+    nixgrpc::Acceptor acceptor({conns.sock.get()}, std::make_shared<Handed>(), idle);
+    acceptor.start();
+    assert(said() == 'h');
+    assert(acceptor.stop(kLimit));
+    assert(said() == 'e');
+    auto const idleFor = idle.idleFor();
+    assert(idleFor <= std::chrono::steady_clock::now() - start);
+}
+
 } // namespace
 
 // NOLINTNEXTLINE(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,misc-use-internal-linkage): the name --wrap gives it.
@@ -167,5 +183,6 @@ auto main() -> int
     heard = saying.readSide.get();
     acceptingGoesOnAfterEagain();
     stopSaysWhetherAThreadStillAccepts();
+    anAcceptedConnectionIsActivity();
     return 0;
 }
