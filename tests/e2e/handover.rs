@@ -24,12 +24,19 @@ fn alive(pid: &str) -> bool {
     run(&["test", "-d", &format!("/proc/{pid}")]).code == 0
 }
 
-// The processes of the unit, main and others.
+// The processes of the unit, main and others. None once it has stopped.
 fn unit_pids() -> Vec<String> {
-    query(MACHINE, &["cat", CGROUP_PROCS])
-        .split_whitespace()
-        .map(String::from)
-        .collect()
+    query(
+        MACHINE,
+        &[
+            "sh",
+            "-c",
+            &format!("cat {CGROUP_PROCS} 2>/dev/null || true"),
+        ],
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect()
 }
 
 fn store() -> String {
