@@ -2,7 +2,7 @@
 //! reloaded while a build runs into other configurations (its
 //! specialisations).
 use crate::fixtures::*;
-use crate::harness::{MACHINE, STEP_SECS, env, within, journal_count, metrics, query, retry, unit_result};
+use crate::harness::{MACHINE, STEP_SECS, collect, env, within, journal_count, metrics, query, retry, unit_result};
 
 const UNIT: &str = "nix-grpc-daemon.service";
 const CGROUP_PROCS: &str = "/sys/fs/cgroup/system.slice/nix-grpc-daemon.service/cgroup.procs";
@@ -852,26 +852,6 @@ ss -xpn | awk -v ours=" $1 " '
     holders(path).into_iter().filter(|p| served.contains(&p.as_str())).collect()
 }
 
-// The input goes as a garbage collector that wins the race takes it: the
-// connections holding it end first, as a session's expiry would. Within 20
-// tries, else the test fails with what holds it.
-fn collect(path: &str) {
-    let mut last = String::new();
-    for _ in 0..20 {
-        for p in daemon_holders(path) {
-            run(&["kill", "-9", &p]);
-        }
-        let out = run(&["nix-store", "--delete", path]);
-        if out.code == 0 {
-            return;
-        }
-        last = out.combined();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    let roots = run(&["nix-store", "-q", "--roots", path]).combined();
-    panic!("{path} not deleted: {last}\nroots: {roots}\nnix-grpc-daemon's: {:?}", unit_pids());
-}
-
 fn log_of(tag: &str) -> String {
     query(MACHINE, &["journalctl", "-u", tag])
 }
@@ -884,7 +864,8 @@ fn an_input_collected_after_the_plan_is_built_again() {
     let tag = "gc-lost";
     let input = input_built_here(tag);
     start_consumer(tag);
-    collect(&input);
+    // The nix-grpc-daemon connections holding it end, as at the session's expiry.
+    collect(MACHINE, &input, || daemon_holders(&input), || format!("\nnix-grpc-daemon's: {:?}", unit_pids()));
     let gate = format!("{tag}-gate");
     within(STEP_SECS, "the slow build released", || try_release(&gate));
     within(STEP_SECS, &format!("{tag} ended"), || ended(tag));

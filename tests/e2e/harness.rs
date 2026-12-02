@@ -406,6 +406,28 @@ pub fn within(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
     assert!(cond(), "not within {secs}s: {what}");
 }
 
+/// `path` goes from `node` as a garbage collector that wins the race takes
+/// it: the processes `holders` names, the connections holding it, end first,
+/// as a session's expiry would. Within 20 tries, else the test fails with
+/// what holds it, and what `context` adds. (integration's
+/// tests/e2e/handover.rs collect(); shared.)
+pub fn collect(node: Node, path: &str, holders: impl Fn() -> Vec<String>, context: impl Fn() -> String) {
+    let mut last = String::new();
+    for _ in 0..20 {
+        for p in holders() {
+            run(node, &["kill", "-9", &p]);
+        }
+        let out = run(node, &["nix-store", "--delete", path]);
+        if out.code == 0 {
+            return;
+        }
+        last = out.combined();
+        thread::sleep(Duration::from_millis(500));
+    }
+    let roots = run(node, &["nix-store", "-q", "--roots", path]).combined();
+    panic!("{path} not deleted: {last}\nroots: {roots}{}", context());
+}
+
 /// Re-checks `f` until it holds, with no deadline: for a state the nodes
 /// give no event of. `what` names it for whoever reads a hung run. A unit of
 /// `clients` that brings the state about and is no longer active, with the

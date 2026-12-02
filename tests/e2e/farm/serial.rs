@@ -123,16 +123,11 @@ fn repeat_is_answered_from_the_cache_without_building() {
     farm_ready();
     let top = build(&envoy(), "cached1", &[]);
     for w in WORKERS {
-        // The client's session still roots it on the builder: end that
-        // nix-daemon connection, as its expiry would, and wait for each
-        // holder's exit (an event: tail --pid), then delete once.
-        let script = format!(
-            "pids=$(nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2); \
-             for p in $pids; do kill -9 \"$p\" 2>/dev/null; done; \
-             for p in $pids; do timeout {STEP_SECS} tail --pid=\"$p\" -f /dev/null || exit; done"
-        );
-        succeed(w, &["sh", "-c", &script]);
-        succeed(w, &["nix-store", "--delete", &top]);
+        // The client's session still roots it on the builder: its nix-daemon
+        // connections (temp roots) end, as at the session's expiry.
+        let script = format!("nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2; true");
+        let held = || -> Vec<String> { query(w, &["sh", "-c", &script]).split_whitespace().map(String::from).collect() };
+        collect(w, &top, held, || format!("\n{}'s temp-root holders: {:?}", w.0, held()));
     }
     let (_, builds) = input_counts();
     build(&envoy(), "cached1", &[]);
