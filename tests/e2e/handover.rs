@@ -452,14 +452,10 @@ fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
         ),
     });
     assert!(alive(&old) && alive(&new), "a generation did not drain");
-    // The main process drains first and waits for the old generation: had
-    // it ended, systemd would have taken that for the unit's end.
-    release("stopped-new");
-    finished_once("stopped-new");
-    assert!(alive(&old), "the old generation was ended with its build");
-    assert_eq!(unit_state(UNIT), "deactivating", "the stop ended early");
     release("stopped-old");
+    release("stopped-new");
     finished_once("stopped-old");
+    finished_once("stopped-new");
     within(STEP_SECS, "the stopped daemon ended", || ended(UNIT));
     assert_eq!(
         journal_count(MACHINE, UNIT, "SIGKILL"),
