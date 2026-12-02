@@ -666,6 +666,8 @@ void theReloadWaitsForTheVerdictAcrossSignals()
     nix::Pipe goOn;
     goOn.create();
     auto const reload = spawn([&] -> bool {
+        // The test alone writes it: its end ends every read of it.
+        goOn.writeSide.close();
         ticked = handled.writeSide.get();
         // NOLINTBEGIN(misc-include-cleaner): <signal.h> forwards these.
         struct sigaction act{};
@@ -706,6 +708,8 @@ void aDaemonWhoseReloadWasKilledGivesUp()
         nix::Pipe verdict;
         verdict.create();
         auto const reload = spawn([&] -> bool {
+            // The test alone writes it: its end ends every read of it.
+            goOn.writeSide.close();
             Detached detached;
             char byte = 0;
             assert(::write(daemonUp.writeSide.get(), "u", 1) == 1);
