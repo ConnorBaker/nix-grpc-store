@@ -129,7 +129,7 @@ fn repeat_is_answered_from_the_cache_without_building() {
         let script = format!(
             "pids=$(nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2); \
              for p in $pids; do kill -9 \"$p\" 2>/dev/null; done; \
-             for p in $pids; do timeout 30 tail --pid=\"$p\" -f /dev/null || exit; done"
+             for p in $pids; do timeout {STEP_SECS} tail --pid=\"$p\" -f /dev/null || exit; done"
         );
         succeed(w, &["sh", "-c", &script]);
         succeed(w, &["nix-store", "--delete", &top]);

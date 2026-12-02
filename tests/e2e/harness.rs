@@ -13,6 +13,10 @@ pub struct Node(pub &'static str);
 
 pub const MACHINE: Node = Node("machine");
 
+/// The bound of one step a test waits for by itself (handover.rs within(),
+/// the end of a killed process): 120 s, G3b'''s STEP_SECS.
+pub const STEP_SECS: u64 = 120;
+
 /// Between two looks at a condition. A look costs a round trip of about 20ms.
 const POLL: Duration = Duration::from_millis(100);
 

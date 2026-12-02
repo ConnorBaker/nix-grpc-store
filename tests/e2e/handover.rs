@@ -2,7 +2,7 @@
 //! reloaded while a build runs into other configurations (its
 //! specialisations).
 use crate::fixtures::*;
-use crate::harness::{MACHINE, env, journal_count, metrics, query, retry, unit_result};
+use crate::harness::{MACHINE, STEP_SECS, env, journal_count, metrics, query, retry, unit_result};
 
 const UNIT: &str = "nix-grpc-daemon.service";
 const CGROUP_PROCS: &str = "/sys/fs/cgroup/system.slice/nix-grpc-daemon.service/cgroup.procs";
@@ -443,8 +443,7 @@ fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
     succeed(&["systemctl", "stop", "--no-block", UNIT]);
     // The stop drains: had it killed the held builds, they would not finish
     // once below, and the journal would count a SIGKILL.
-    // Bounded by the head's STEP_SECS (120 s) with this module's within().
-    within(120, "the stop drains", || match unit_state(UNIT).as_str() {
+    within(STEP_SECS, "the stop drains", || match unit_state(UNIT).as_str() {
         "deactivating" => true,
         "active" => false,
         s => panic!(
@@ -461,7 +460,7 @@ fn a_stop_after_a_takeover_drains_and_the_running_builds_complete_once() {
     assert_eq!(unit_state(UNIT), "deactivating", "the stop ended early");
     release("stopped-old");
     finished_once("stopped-old");
-    within(120, "the stopped daemon ended", || ended(UNIT));
+    within(STEP_SECS, "the stopped daemon ended", || ended(UNIT));
     assert_eq!(
         journal_count(MACHINE, UNIT, "SIGKILL"),
         kills,
@@ -525,7 +524,7 @@ fn the_hold_of_a_build_nobody_follows_after_a_takeover_ends_in_a_revoke() {
     within(60, "the orphan's build revoked once uncalled", || {
         journal_count(MACHINE, UNIT, "event=revoked_uncalled drv=.*-slow-orphan.drv") > 0
     });
-    within(120, "the old generation exited", || !alive(&old));
+    within(STEP_SECS, "the old generation exited", || !alive(&old));
     quick_build("after-orphan");
 }
 
@@ -628,7 +627,7 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     quick_build("chain-second");
     let (_, third) = hand_over_to(other());
     quick_build("chain-third");
-    within(120, "the second generation exited", || !alive(&second));
+    within(STEP_SECS, "the second generation exited", || !alive(&second));
     assert_eq!(
         unit_state("chain"),
         "active",
@@ -637,7 +636,7 @@ fn a_middle_generation_exits_once_drained_while_the_first_still_builds() {
     assert!(alive(&first), "the first generation left early");
     release("chain");
     finished_once("chain");
-    within(120, "the first generation exited", || !alive(&first));
+    within(STEP_SECS, "the first generation exited", || !alive(&first));
     assert_eq!(main_pid(), third);
     within(
         10,
@@ -664,7 +663,7 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     let (_, third) = hand_over_to(other());
     // A generation that waits for its predecessor would not go by itself.
     let _ = run(&["kill", "-KILL", &second]);
-    within(120, "the second generation gone", || !alive(&second));
+    within(STEP_SECS, "the second generation gone", || !alive(&second));
     within(
         10,
         "the main process saw the second generation go",
@@ -687,7 +686,7 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     }
     release("oldest");
     finished_once("oldest");
-    within(120, "the stopped daemon ended", || {
+    within(STEP_SECS, "the stopped daemon ended", || {
         !matches!(unit_state(UNIT).as_str(), "active" | "deactivating")
     });
     assert_eq!(
@@ -724,7 +723,7 @@ fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     assert_eq!(unit_state("sessions-long"), "active");
     release("sessions-long");
     finished_once("sessions-long");
-    within(120, "the old generation exited", || !alive(&old));
+    within(STEP_SECS, "the old generation exited", || !alive(&old));
 }
 
 // tests/handover.nix's short-sessions: --session-ttl.
@@ -741,7 +740,7 @@ fn idle_exit_after_a_takeover_waits_for_the_predecessor() {
     finished_once("idle-long");
     // 20 s idle timeout, counted from the last call (28.5 s at most in
     // earlier runs).
-    within(120, "the daemon idled out", || ended(UNIT));
+    within(STEP_SECS, "the daemon idled out", || ended(UNIT));
     assert!(!alive(&old) && !alive(&new));
     let log = query(MACHINE, &["journalctl", "-u", UNIT, "--no-pager"]);
     let at = |what: &str| {
@@ -800,7 +799,7 @@ pub mod chain {
             "the second generation holds nothing, so its letting go proves nothing: {workers:?}"
         );
         hand_over_to(other());
-        within(120, "the second generation's nix-daemon connections ended", || {
+        within(STEP_SECS, "the second generation's nix-daemon connections ended", || {
             daemon_connections(&second) == 0
         });
         within(10, "its nix-daemon processes' temp roots are gone", || {
@@ -851,7 +850,7 @@ pub mod chain {
         }
         release("rollback");
         finished_once("rollback");
-        within(120, "the stopped daemon ended", || ended(UNIT));
+        within(STEP_SECS, "the stopped daemon ended", || ended(UNIT));
         assert_eq!(
             journal_count(MACHINE, UNIT, "SIGKILL"),
             kills,

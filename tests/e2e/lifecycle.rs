@@ -1,5 +1,5 @@
 use crate::fixtures::*;
-use crate::harness::{MACHINE, journal, journal_count, listening, query, retry, sleep, unit_result};
+use crate::harness::{MACHINE, STEP_SECS, journal, journal_count, listening, query, retry, sleep, unit_result};
 
 /// A port nothing listens on is not open, even when the kernel gives the
 /// probe that same port as its source. The probe runs in a network namespace
@@ -289,9 +289,10 @@ fn an_input_deleted_after_the_plan_is_built_again() {
             "-c",
             r#"pids=; for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
   p=${f##*/}; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = nix-daemon ] && kill -9 "$p" && pids="$pids $p"; done
-for p in $pids; do timeout 30 tail --pid="$p" -f /dev/null || exit; done"#,
+for p in $pids; do timeout "$2" tail --pid="$p" -f /dev/null || exit; done"#,
             "sh",
             &input,
+            &STEP_SECS.to_string(),
         ]);
         succeed(&["nix-store", "--delete", &input]);
         run(&["pkill", "-f", "gc-gate-holdin[g]$"]);
