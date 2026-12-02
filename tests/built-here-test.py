@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # A placement nobody claims, whose outputs the node's store has, all of them,
-# is settled from that store: the builder's own thread asks it
-# (Coordinator's builtHereThread, LocalStore::builtHere) and finishes the
-# placement as built, which frees its slot. After a takeover such placements
+# is settled from that store: once it went unclaimed for the builder's wait
+# for a call, a tick asks it off the serve loop (Builder::checkBuiltWith,
+# LocalStore::builtHere), and a later tick finishes the placement as built,
+# which frees its slot. After a takeover such placements
 # are the builds a client runs through the predecessor and never claims here.
 #
 # The daemon's store is a real one (--proxy-store local?root=...) that holds a
@@ -31,11 +32,16 @@ spec = importlib.util.spec_from_file_location("gone", os.path.join(os.path.dirna
 h2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h2)
 
-# Builder::probeAfter (10 s) and one round of its thread (1 s), with room.
+# Named here as the other tests here name the daemon's times (client-keepalive-
+# test.py's IDLE_S): Builder::expectTimeout, and serve()'s tick, at most 1 s.
+EXPECT_TIMEOUT_S = 60
+TICK_S = 1
 # Counted in the loop's own steps, each at most STEP_S: a pause of the whole
 # sandbox pauses the daemon too, and spends none of it.
-SETTLE_S = 60
 STEP_S = 2
+# The tick that asks the store and the one that reads its answer, both past
+# the wait for a call, and one step of this loop to see it.
+SETTLE_S = EXPECT_TIMEOUT_S + 2 * TICK_S + STEP_S
 
 
 def main(daemon, local_store_test, tmp):
