@@ -2004,6 +2004,35 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
     }
     return std::optional<nixgrpc::oidc::Verifier>(std::in_place, std::move(cfg));
 }
+
+// The end of serving: stops accepting, then shuts the server down within
+// `grace`, after which the process exits whatever is left. Shutdown() waits
+// for handlers stuck in nix. Clients already got CANCELLED.
+void shutDown(grpc::Server & server, Generation & gen, std::chrono::seconds grace)
+{
+    if (gen.acceptor) {
+        // New connections wait in the listen queue for the next activation.
+        static_cast<void>(gen.acceptor->stop(grace));
+    }
+    std::thread([grace] -> void {
+        std::this_thread::sleep_for(grace + std::chrono::seconds(1));
+        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
+        nixgrpc::flushLog();
+        std::_Exit(0);
+    }).detach();
+    if (gen.goaway.joinable()) {
+        // Shutdown() has been under way since the takeover; give what is left
+        // the same grace. _Exit: that thread may still use the server.
+        std::thread([&server, grace] -> void {
+            std::this_thread::sleep_for(grace);
+            grpc_server_cancel_all_calls(server.c_server());
+        }).detach();
+        gen.goaway.join();
+        nixgrpc::exitLogged(0);
+    }
+    server.Shutdown(std::chrono::system_clock::now() + grace);
+    server.Wait();
+}
 } // namespace
 
 auto main(int argc, char ** argv) -> int
@@ -2161,29 +2190,7 @@ try {
         tunnels->stop();
     }
     coord.restarting();
-    // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
-    if (gen.acceptor) {
-        // New connections wait in the listen queue for the next activation.
-        static_cast<void>(gen.acceptor->stop(shutdownGrace));
-    }
-    std::thread([] -> void {
-        std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
-        nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
-        nixgrpc::flushLog();
-        std::_Exit(0);
-    }).detach();
-    if (gen.goaway.joinable()) {
-        // Shutdown() has been under way since the takeover; give what is left
-        // the same grace. _Exit: that thread may still use the server.
-        std::thread([&server] -> void {
-            std::this_thread::sleep_for(shutdownGrace);
-            grpc_server_cancel_all_calls(server->c_server());
-        }).detach();
-        gen.goaway.join();
-        nixgrpc::exitLogged(0);
-    }
-    server->Shutdown(std::chrono::system_clock::now() + shutdownGrace);
-    server->Wait();
+    shutDown(*server, gen, shutdownGrace);
     if (coord.builder) {
         // The builder outlives the tunnels and still reports changes.
         coord.builder->onAvailability({});
