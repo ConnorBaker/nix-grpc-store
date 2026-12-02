@@ -300,6 +300,8 @@ if build_server
   )
   test('oidc', find_program('tests/oidc-test.sh'), args : [oidc_test], timeout : 60)
 
+  test('fatal-error', find_program('tests/fatal-error-test.sh'), args : [daemon_exe], timeout : 30)
+
   test('http', executable('http-test',
     sources : ['tests/http-test.cc'],
     include_directories : [src_inc],
