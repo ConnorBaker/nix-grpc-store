@@ -18,7 +18,11 @@ pub const MACHINE: Node = Node("machine");
 pub const STEP_SECS: u64 = 120;
 
 /// Between two looks at a condition. A look costs a round trip of about 20ms.
-const POLL: Duration = Duration::from_millis(100);
+pub const POLL: Duration = Duration::from_millis(100);
+
+/// How long one command may run, and one attempt of a command that is retried.
+pub const COMMAND_SECS: u64 = 300;
+pub const ATTEMPT_SECS: u64 = 60;
 
 pub fn env(key: &str) -> String {
     std_env::var(key).unwrap_or_else(|_| panic!("missing env var {key}"))

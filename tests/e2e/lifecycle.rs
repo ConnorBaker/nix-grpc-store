@@ -1,5 +1,5 @@
 use crate::fixtures::*;
-use crate::harness::{MACHINE, STEP_SECS, journal, journal_count, listening, query, retry, sleep, unit_result};
+use crate::harness::{ATTEMPT_SECS, COMMAND_SECS, MACHINE, POLL, STEP_SECS, journal, journal_count, listening, query, retry, sleep, unit_result};
 
 /// A port nothing listens on is not open, even when the kernel gives the
 /// probe that same port as its source. The probe runs in a network namespace
@@ -43,60 +43,106 @@ fn idle_exit_and_socket_activation() {
 /// connection must wait for the next daemon, not reach this one. strace holds
 /// the daemon's main thread in its one sd_notify after READY=1, STOPPING=1
 /// (the VM runs it without a watchdog), until the client is queued or served.
+/// Each wait gives up after the harness's attempt bound, the hold after its
+/// command bound; every helper's exit status and stderr end up in the output.
 fn connect_during_exit(how: &str) {
-    // The union's run() has no deadline (N5); `timeout 400` keeps the
-    // follow-up's bound on the whole script.
+    let (command, attempt, step) = (
+        COMMAND_SECS.to_string(),
+        ATTEMPT_SECS.to_string(),
+        POLL.as_secs_f64().to_string(),
+    );
+    // The union's run() has no deadline (N5): `timeout COMMAND_SECS` is the
+    // head's run_t(..., COMMAND_SECS).
     let out = run(
         &[
             "timeout",
-            "400",
+            &command,
             "bash",
             "-c",
-            r#"timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1
-               hold=$(mktemp -u) && mkfifo "$hold"
+            r#"store=$1 how=$2 command=$3 attempt=$4 step=$5
+               trap '' PIPE
+               log=$(mktemp -d)
+               said() { echo "$1: exit $2"; sed "s/^/$1: /" "$log/$1" 2>/dev/null; }
+               # poll WHAT FEED CHECK...: until CHECK, at most $attempt s.
+               poll() {
+                 local what=$1 feed=$2 end=$((SECONDS + attempt)); shift 2
+                 until "$@"; do
+                   [ "$SECONDS" -lt "$end" ] || { echo "$what: gave up after $attempt s"; return 1; }
+                   # curl reads its body before it sends or reads anything: an
+                   # empty gRPC message sends the call and answers the pings.
+                   [ "$feed" = 0 ] || printf '\0\0\0\0\0' >&4
+                   sleep "$step"
+                 done
+                 echo "$what: yes"
+               }
+               timeout "$command" systemctl stop nix-grpc-daemon.service </dev/null >"$log/stop0" 2>&1
+               said stop0 $?
+               mkfifo "$log/hold"
                # A Connect call open until we close its input: it starts a
                # daemon, which cannot go idle while the call lasts.
-               timeout 120 curl -s --http2-prior-knowledge -X POST -T - -H "content-type: application/grpc" \
-                 -H "te: trailers" http://127.0.0.1:50051/nix.remote.NixRemote/Connect \
-                 <"$hold" >/dev/null 2>&1 &
-               exec 4>"$hold"
+               timeout "$command" curl -sS --http2-prior-knowledge -X POST -T - -H "content-type: application/grpc" \
+                 -H "te: trailers" http://127.0.0.1:50051/nix.remote.NixRemote/Connect <"$log/hold" >/dev/null 2>"$log/curl" &
+               curl=$!
+               exec 4>"$log/hold"
                trap 'kill "$strace" 2>/dev/null; exec 4>&-' EXIT
-               timeout 60 sh -c 'until pid=$(systemctl show -P MainPID nix-grpc-daemon.service) && [ "$pid" != 0 ] &&
-                 journalctl _PID="$pid" -o cat | grep -q "event=rpc_start method=Connect"; do sleep 0.1; done' ||
-                 { echo "no call open"; exit; }
-               pid=$(systemctl show -P MainPID nix-grpc-daemon.service)
-               timeout 120 strace -qq -o /dev/null -p "$pid" -e trace=sendto,sendmsg \
-                 -e inject=sendto,sendmsg:delay_enter=100000000 </dev/null >/dev/null 2>&1 4>&- &
+               call() {
+                 pid=$(systemctl show -P MainPID nix-grpc-daemon.service)
+                 [ "$pid" != 0 ] && journalctl _PID="$pid" -o cat | grep -q "event=rpc_start method=Connect"
+               }
+               poll call 1 call || { exec 4>&-; wait "$curl"; said curl $?; exit; }
+               # The daemon serves before it sends READY=1; only once systemd
+               # has it is STOPPING=1 the main thread's one sd_notify left.
+               active() { [ "$(systemctl show -P ActiveState nix-grpc-daemon.service)" = active ]; }
+               poll active 1 active && was=active
+               timeout "$command" strace -qq -o /dev/null -p "$pid" -e trace=sendto,sendmsg \
+                 -e inject=sendto,sendmsg:delay_enter="$((command * 1000000))" </dev/null 2>"$log/strace" 4>&- &
                strace=$!
-               timeout 10 sh -c 'until grep -q "^TracerPid:[[:space:]]*[1-9]" "/proc/$1/status"; do sleep 0.05; done' sh "$pid" ||
-                 { echo "not traced"; exit; }
-               if [ "$2" = stop ]; then
-                 timeout 120 systemctl stop nix-grpc-daemon.service </dev/null >/dev/null 2>&1 4>&- &
-               else
-                 exec 4>&-
+               traced() { grep -q "^TracerPid:[[:space:]]*[1-9]" "/proc/$pid/status" || ! kill -0 "$strace"; }
+               poll traced 1 traced
+               kill -0 "$strace" || { wait "$strace"; said strace $?; exec 4>&-; wait "$curl"; said curl $?; exit; }
+               if [ "$how" = stop ]; then
+                 timeout "$command" systemctl stop nix-grpc-daemon.service </dev/null >"$log/stop" 2>&1 4>&- &
+                 stop=$!
+                 stopping() { [ "$(systemctl show -P ActiveState nix-grpc-daemon.service)" = deactivating ]; }
+                 poll stopping 1 stopping
                fi
-               # sendto or sendmsg (x86_64 44, 46; aarch64 206, 211): the daemon is in STOPPING=1.
-               timeout 60 sh -c 'until read -r nr rest <"/proc/$1/syscall" && case $nr in 44|46|206|211) true;; *) false;; esac; do sleep 0.1; done' sh "$pid" &&
-                 echo held
-               timeout 60 nix store info --store "$1" </dev/null >/tmp/exit-client 2>&1 4>&- &
-               client=$!
-               timeout 30 sh -c 'until ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" || ! kill -0 "$2" ||
-                 journalctl _PID="$1" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start; do sleep 0.1; done' sh "$pid" "$client" ||
-                 echo "released after 30 s: the client was neither queued, served nor done"
-               kill "$strace"
-               wait "$client"
-               echo "client=$?"
                exec 4>&-
-               wait
-               journalctl _PID="$pid" -o cat | awk '/event=(idle|signal)_exit/ { after = 1 } after && /event=rpc_start/ { n++ } END { print "late=" n + 0 }'
-               cat /tmp/exit-client"#,
+               wait "$curl"
+               said curl $?
+               # sendto or sendmsg (x86_64 44, 46; aarch64 206, 211) by an active unit
+               # after the exit line: the daemon is in STOPPING=1, which follows it.
+               exit_logged() { journalctl _PID="$pid" -o cat | grep -q -E "event=(idle|signal)_exit"; }
+               stopping_held() { read -r nr rest <"/proc/$pid/syscall" && case $nr in 44|46|206|211) [ "$was" = active ] && exit_logged;; *) false;; esac; }
+               poll held 0 stopping_held || echo "held at: $(cat "/proc/$pid/syscall")"
+               echo "exit line: $(journalctl _PID="$pid" -o cat | grep -o -m1 -E "event=(idle|signal)_exit")"
+               timeout "$attempt" nix store info --store "$store" </dev/null >"$log/client" 2>&1 &
+               client=$!
+               released() {
+                 ss -Hltn "sport = :50051" | grep -q "^LISTEN *[1-9]" || ! kill -0 "$client" ||
+                   journalctl _PID="$pid" -o cat | grep -A1000 -E "event=(idle|signal)_exit" | grep -q event=rpc_start
+               }
+               poll release 0 released
+               kill "$strace"
+               wait "$strace"
+               said strace $?
+               wait "$client"
+               code=$?
+               echo "client=$code"
+               said client "$code"
+               if [ "$how" = stop ]; then wait "$stop"; said stop $?; fi
+               journalctl _PID="$pid" -o cat | awk '/event=(idle|signal)_exit/ { after = 1 } after && /event=rpc_start/ { n++ } END { print "late=" n + 0 }'"#,
             "bash",
             STORE,
             how,
+            &command,
+            &attempt,
+            &step,
         ],
     );
     let o = out.combined();
-    assert!(o.contains("held"), "the daemon was gone before we connected:\n{o}");
+    let left = if how == "stop" { "event=signal_exit" } else { "event=idle_exit" };
+    assert!(o.contains("held: yes"), "the daemon never sat in STOPPING=1:\n{o}");
+    assert!(o.contains(&format!("exit line: {left}")), "the daemon left another way:\n{o}");
     assert!(o.contains("client=0"), "the client failed:\n{o}");
     assert!(o.contains("late=0"), "the exiting daemon served it:\n{o}");
 }
