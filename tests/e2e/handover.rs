@@ -852,8 +852,48 @@ ss -xpn | awk -v ours=" $1 " '
     holders(path).into_iter().filter(|p| served.contains(&p.as_str())).collect()
 }
 
+// The input goes as a garbage collector that wins the race takes it: the
+// connections holding it end first, as a session's expiry would. Within 20
+// tries, else the test fails with what holds it.
+fn collect(path: &str) {
+    let mut last = String::new();
+    for _ in 0..20 {
+        for p in daemon_holders(path) {
+            run(&["kill", "-9", &p]);
+        }
+        let out = run(&["nix-store", "--delete", path]);
+        if out.code == 0 {
+            return;
+        }
+        last = out.combined();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let roots = run(&["nix-store", "-q", "--roots", path]).combined();
+    panic!("{path} not deleted: {last}\nroots: {roots}\nnix-grpc-daemon's: {:?}", unit_pids());
+}
+
 fn log_of(tag: &str) -> String {
     query(MACHINE, &["journalctl", "-u", tag])
+}
+
+// Built again on the one builder, with no cache to tell whether it was lost:
+// given back unnamed, the client would ask the scheduler until its
+// reschedule-retries ran out.
+#[test]
+fn an_input_collected_after_the_plan_is_built_again() {
+    let tag = "gc-lost";
+    let input = input_built_here(tag);
+    start_consumer(tag);
+    collect(&input);
+    let gate = format!("{tag}-gate");
+    within(STEP_SECS, "the slow build released", || try_release(&gate));
+    within(STEP_SECS, &format!("{tag} ended"), || ended(tag));
+    let log = log_of(tag);
+    assert!(log.contains(&format!("farm lacks '{input}'")), "not built again:\n{log}");
+    assert_eq!(unit_result(MACHINE, tag), "success", "{log}");
+    assert!(!log.contains("gave up after"), "{log}");
+    assert_eq!(log.matches(&format!("GC-INPUT-BUILT-{tag}")).count(), 1, "{log}");
+    succeed(&["nix-store", "--verify-path", &input]);
 }
 
 // The farm holds an input it told the client is present, for the client's

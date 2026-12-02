@@ -1,5 +1,5 @@
 use crate::fixtures::*;
-use crate::harness::{ATTEMPT_SECS, COMMAND_SECS, MACHINE, POLL, STEP_SECS, journal, journal_count, listening, query, retry, sleep, unit_result};
+use crate::harness::{ATTEMPT_SECS, COMMAND_SECS, MACHINE, POLL, journal, journal_count, listening, query, retry, sleep, unit_result};
 
 /// A port nothing listens on is not open, even when the kernel gives the
 /// probe that same port as its source. The probe runs in a network namespace
@@ -291,64 +291,6 @@ in rec {
         "{}",
         journal(MACHINE, "held.service")
     );
-}
-
-/// The node has no niks3, so no cache can tell whether an input it cannot
-/// get was lost: it names the input, and the client builds it. Here the
-/// input goes after the client planned the build that needs it, as a
-/// garbage collector would take it.
-#[test]
-fn an_input_deleted_after_the_plan_is_built_again() {
-    let input = succeed(&["nix-build", "--no-out-link", "/etc/gc.nix", "-A", "input"])
-        .trim()
-        .to_string();
-    let gate = ["pgrep", "-f", "gc-gate-holdin[g]$"];
-    let built = std::thread::scope(|s| {
-        let client = s.spawn(|| {
-            run(
-                &[
-                    "nix",
-                    "build",
-                    "-L",
-                    "--no-link",
-                    "--store",
-                    &format!("{STORE}&reschedule-retries=2"),
-                    "--eval-store",
-                    "local",
-                    "-f",
-                    "/etc/gc.nix",
-                    "consumer",
-                ],
-            )
-        });
-        // The consumer waits for the gate: the client has planned, with the
-        // input present.
-        retry(&[], "the gate builds", || {
-            client.is_finished() || run(&gate).code == 0
-        });
-        // The session that planned holds the input on a nix-daemon
-        // connection of its own; that connection ends first, as at the
-        // session's expiry. Each holder's exit is waited for as an event
-        // (tail --pid), then the input is deleted once.
-        succeed(&[
-            "sh",
-            "-c",
-            r#"pids=; for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
-  p=${f##*/}; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = nix-daemon ] && kill -9 "$p" && pids="$pids $p"; done
-for p in $pids; do timeout "$2" tail --pid="$p" -f /dev/null || exit; done"#,
-            "sh",
-            &input,
-            &STEP_SECS.to_string(),
-        ]);
-        succeed(&["nix-store", "--delete", &input]);
-        run(&["pkill", "-f", "gc-gate-holdin[g]$"]);
-        client.join().expect("the client")
-    });
-    let log = built.stderr;
-    assert_eq!(built.code, 0, "{log}");
-    assert!(log.contains(&format!("farm lacks '{input}'")), "not built again:\n{log}");
-    assert_eq!(log.matches("GC-INPUT-BUILT").count(), 1, "{log}");
-    succeed(&["nix-store", "--verify-path", &input]);
 }
 
 #[test]
