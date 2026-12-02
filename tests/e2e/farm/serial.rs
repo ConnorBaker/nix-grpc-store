@@ -124,12 +124,15 @@ fn repeat_is_answered_from_the_cache_without_building() {
     let top = build(&envoy(), "cached1", &[]);
     for w in WORKERS {
         // The client's session still roots it on the builder: end that
-        // nix-daemon connection, as its expiry would.
+        // nix-daemon connection, as its expiry would, and wait for each
+        // holder's exit (an event: tail --pid), then delete once.
         let script = format!(
-            "nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2 | xargs -r kill -9; \
-             until nix-store --delete {top}; do sleep 0.2; done"
+            "pids=$(nix-store -q --roots {top} | grep -o 'temp:[0-9]*' | cut -d: -f2); \
+             for p in $pids; do kill -9 \"$p\" 2>/dev/null; done; \
+             for p in $pids; do timeout 30 tail --pid=\"$p\" -f /dev/null || exit; done"
         );
         succeed(w, &["sh", "-c", &script]);
+        succeed(w, &["nix-store", "--delete", &top]);
     }
     let (_, builds) = input_counts();
     build(&envoy(), "cached1", &[]);

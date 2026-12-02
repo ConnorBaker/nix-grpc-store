@@ -282,20 +282,18 @@ fn an_input_deleted_after_the_plan_is_built_again() {
         });
         // The session that planned holds the input on a nix-daemon
         // connection of its own; that connection ends first, as at the
-        // session's expiry.
-        retry(&[], "the input is deleted", || {
-            run(
-                &[
-                    "sh",
-                    "-c",
-                    r#"for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
-  p=${f##*/}; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = nix-daemon ] && kill -9 "$p"; done; true"#,
-                    "sh",
-                    &input,
-                ],
-            );
-            run(&["nix-store", "--delete", &input]).code == 0
-        });
+        // session's expiry. Each holder's exit is waited for as an event
+        // (tail --pid), then the input is deleted once.
+        succeed(&[
+            "sh",
+            "-c",
+            r#"pids=; for f in $(grep -lF -e "$1" /nix/var/nix/temproots/* 2>/dev/null); do
+  p=${f##*/}; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = nix-daemon ] && kill -9 "$p" && pids="$pids $p"; done
+for p in $pids; do timeout 30 tail --pid="$p" -f /dev/null || exit; done"#,
+            "sh",
+            &input,
+        ]);
+        succeed(&["nix-store", "--delete", &input]);
         run(&["pkill", "-f", "gc-gate-holdin[g]$"]);
         client.join().expect("the client")
     });
