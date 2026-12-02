@@ -683,14 +683,19 @@ struct ReplayOnExit
 // Known limits: a pushLog that waits a short while and then drops, rather
 // than until the child acts, is caught only when the watcher reads it
 // asleep three times running, which under load it may not be; and one that
-// spins instead of sleeping is never read asleep, so the test hangs on it
-// instead of failing. What the test printed while its stderr went to the
-// file is lost where no handler runs: a stack overflow without a sanitizer
-// (there is no alternate signal stack), SIGTERM or SIGKILL (a hung test
-// killed by the build's timeout among them), _exit and exit.
+// spins instead of sleeping is never read asleep: the alarm ends the test
+// rather than leaving it to hang. What the test printed while its stderr
+// went to the file is lost where no handler runs: a stack overflow without
+// a sanitizer (there is no alternate signal stack), the alarm's SIGALRM,
+// SIGTERM or SIGKILL (a hung test killed by the build's timeout among
+// them), _exit and exit.
 void aLogDoesNotWaitForTheChild()
 {
     constexpr mode_t ownerOnly = S_IRUSR | S_IWUSR;
+    // Only for a pushLog that spins instead of sleeping, which the watcher
+    // never reads asleep: the alarm ends the test rather than leaving it to
+    // hang. The assertions below decide every other case.
+    constexpr unsigned room = 60; // seconds: far above a slow run
     // Its own directory: a run that aborted leaves its directory behind.
     std::string unique = (std::filesystem::temp_directory_path() / "push-test-XXXXXX").string();
     if (mkdtemp(unique.data()) == nullptr) {
@@ -776,6 +781,7 @@ void aLogDoesNotWaitForTheChild()
             pushed++;
             return true;
         };
+        ::alarm(room);
         try {
             // Ends: the child drains nothing, so the writes fill its pipe.
             while (!opened && !aWriteToTheChildSleeps() && log()) {
@@ -792,6 +798,7 @@ void aLogDoesNotWaitForTheChild()
             static_cast<void>(std::fputs((std::string("push-test: the detector threw: ") + err.what() + "\n").c_str(), stderr));
             detectorThrew = true;
         }
+        ::alarm(0);
         done = true;
         watch.join();
         openGate();
