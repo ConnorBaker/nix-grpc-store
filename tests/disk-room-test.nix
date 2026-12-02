@@ -100,7 +100,14 @@ pkgs.testers.runNixOSTest {
 
     def only_in_niks3(path):
         machine.succeed(f"curl -sf ${niks3Url}/$(basename {path} | cut -d- -f1).narinfo")
-        machine.succeed(f"nix store delete --ignore-liveness {path}")
+        # A build's session still roots what it built: end that nix-daemon
+        # connection, as its expiry would.
+        machine.succeed(
+            f"pids=$(nix-store -q --roots {path} | "
+            r"sed -n 's/^{temp:\([0-9]*\)} -> .*/\1/p'); "
+            '[ -z "$pids" ] || kill -9 $pids; for p in $pids; do tail --pid=$p -f /dev/null; done'
+        )
+        machine.succeed(f"nix-store --delete {path}")
         machine.fail(f"nix path-info {path}")
 
     big, inp, user = inst("big"), inst("input"), inst("user")
