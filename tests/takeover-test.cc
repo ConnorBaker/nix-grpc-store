@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <ios>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -651,16 +652,30 @@ void aTakeoverThatFailsOtherwiseSignalsNobody()
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 
-// What a unit's ExecReload sees: the status the child reports.
+// How many descriptors this process has open.
+auto openFds() -> std::ptrdiff_t
+{
+    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator{});
+}
+
+// What a unit's ExecReload sees: the status the daemon reports, failure
+// without a report. Once it has reported, the daemon holds no end of the
+// verdict pipe ('c'), which its later children would inherit.
 void theReloadExitsWithTheChildsVerdict()
 {
     for (bool const succeeded : {true, false}) {
-        auto const reload = spawn([succeeded] -> bool {
-            Detached detached; // returns in the child only
+        nix::Pipe closed;
+        closed.create();
+        auto const reload = spawn([&closed, succeeded] -> bool {
+            Detached detached; // returns in the daemon only
+            auto const before = openFds();
             detached.report(succeeded);
+            auto const after = openFds();
+            assert(::write(closed.writeSide.get(), before - after == 1 ? "c" : "o", 1) == 1);
             ::_exit(0);
         });
         assert(exitStatus(reload) == (succeeded ? 0 : 1));
+        assert(said(closed.readSide.get()) == "c");
     }
     auto const crashed = spawn([] -> bool {
         Detached const detached;
