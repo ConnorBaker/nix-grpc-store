@@ -877,6 +877,18 @@ auto ptraceEvent(int status) -> unsigned
     return static_cast<unsigned>(status) >> kEventShift;
 }
 
+// The next change of traced process `which` (-1: any), by `deadline`.
+auto nextTraced(pid_t which, std::chrono::steady_clock::time_point deadline, int & status) -> pid_t
+{
+    for (;;) {
+        auto const pid = ::waitpid(which, &status, __WALL | WNOHANG);
+        if (pid != 0) {
+            return pid;
+        }
+        assert(std::chrono::steady_clock::now() < deadline);
+    }
+}
+
 // The processes a traced reload forked: the child between the control
 // process and the daemon, and the daemon.
 struct Forked
@@ -890,16 +902,21 @@ struct Forked
 // (each first stops with SIGSTOP). That child stays stopped.
 auto holdTheMiddleAtItsExit(pid_t control) -> Forked
 {
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
     int first = 0;
-    assert(::waitpid(control, &first, __WALL) == control && WIFSTOPPED(first));
-    assert(::ptrace(PTRACE_SETOPTIONS, control, nullptr, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXIT) == 0);
+    assert(nextTraced(control, deadline, first) == control && WIFSTOPPED(first));
+    // A failing assert ends the tracer, and with it every traced process:
+    // none is left holding the test's output.
+    assert(
+        ::ptrace(PTRACE_SETOPTIONS, control, nullptr, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL)
+        == 0);
     assert(::ptrace(PTRACE_CONT, control, nullptr, nullptr) == 0);
     Forked forked;
     int starts = 0;
     bool held = false;
     while (!held || starts < 2) {
         int status = 0;
-        auto const pid = ::waitpid(-1, &status, __WALL);
+        auto const pid = nextTraced(-1, deadline, status);
         assert(pid > 0 && WIFSTOPPED(status));
         auto const event = ptraceEvent(status);
         int sig = 0;
@@ -929,9 +946,10 @@ void runToTheEnd(pid_t control, pid_t daemon)
 {
     bool controlEnded = false;
     bool daemonEnded = false;
+    auto const deadline = std::chrono::steady_clock::now() + kLimit;
     while (!controlEnded || !daemonEnded) {
         int status = 0;
-        auto const pid = ::waitpid(-1, &status, __WALL);
+        auto const pid = nextTraced(-1, deadline, status);
         assert(pid > 0);
         if (WIFSTOPPED(status)) {
             int const sig = ptraceEvent(status) == 0 && WSTOPSIG(status) != SIGSTOP ? WSTOPSIG(status) : 0;
