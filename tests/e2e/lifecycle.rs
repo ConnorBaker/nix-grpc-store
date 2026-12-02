@@ -40,6 +40,40 @@ fn idle_exit_and_socket_activation() {
 }
 
 #[test]
+fn a_connection_during_idle_exit_waits_for_the_next_daemon() {
+    // strace holds each sd_notify of the daemon's main thread for 5 s, so
+    // it stays between its idle_exit line and STOPPING=1 while we connect.
+    // The connection must wait for the next daemon, not reach this one.
+    let out = run_t(
+        &[
+            "bash",
+            "-c",
+            r#"timeout 60 nix store info --store "$1" </dev/null >/dev/null 2>&1
+               pid=$(systemctl show -P MainPID nix-grpc-daemon.service)
+               exec 3< <(exec timeout 60 journalctl -f -n0 -o cat _PID="$pid" 2>/dev/null)
+               journal=$!
+               timeout 60 strace -qq -o /dev/null -p "$pid" -e trace=sendto,sendmsg \
+                 -e inject=sendto,sendmsg:delay_enter=5000000 </dev/null >/dev/null 2>&1 &
+               grep -m1 -q event=idle_exit <&3 || { echo "no idle exit"; exit; }
+               kill "$journal"
+               kill -0 "$pid" && echo held
+               timeout 60 nix store info --store "$1" </dev/null >/tmp/idle-client 2>&1
+               echo "client=$?"
+               wait
+               journalctl _PID="$pid" -o cat | awk '/event=idle_exit/ { after = 1 } after && /event=rpc_start/ { n++ } END { print "late=" n + 0 }'
+               cat /tmp/idle-client"#,
+            "bash",
+            STORE,
+        ],
+        200,
+    );
+    let o = out.combined();
+    assert!(o.contains("held"), "the daemon was gone before we connected:\n{o}");
+    assert!(o.contains("client=0"), "the client failed:\n{o}");
+    assert!(o.contains("late=0"), "the exiting daemon served it:\n{o}");
+}
+
+#[test]
 fn nix_daemon_restart_does_not_fail_the_next_rpc() {
     let p = hello_path();
     write_file("/tmp/warm", "warm");

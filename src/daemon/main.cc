@@ -1815,6 +1815,25 @@ void startDraining(grpc::Server & server, nixgrpc::Coordinator & coord)
     server.GetHealthCheckService()->SetServingStatus("", false);
 }
 
+// Stops accepting, then looks again: a connection accepted meanwhile counts
+// as activity, later ones wait for the next activation. Nobody else accepts on
+// the fds here, so the threads leave at once.
+auto idledOut(
+    const nixgrpc::Options & options,
+    nixgrpc::IdleTracker const & idle,
+    Generation & gen,
+    std::chrono::milliseconds grace) -> bool
+{
+    if (!options.idleTimeout || !gen.acceptor || idle.idleFor() < *options.idleTimeout) {
+        return false;
+    }
+    if (gen.acceptor->stop(grace) && idle.idleFor() >= *options.idleTimeout) {
+        return true;
+    }
+    gen.acceptor->start();
+    return false;
+}
+
 // Returns on idle timeout or SIGTERM, or after a takeover. A builder's first
 // SIGTERM, or a successor taking over, only stops it taking builds, and this
 // returns once those in flight have reported. The supervisor's stop timeout or
@@ -1838,7 +1857,7 @@ void serve(
         bool const older = gen.mustOutliveOlder();
         // gen.handedOver and nodeHandedOver are set together (takeOverStep).
         if (!stopping()) {
-            if (options.idleTimeout && idle.idleFor() >= *options.idleTimeout && !older && !gen.paused()) {
+            if (!older && !gen.paused() && idledOut(options, idle, gen, tick)) {
                 return;
             }
             if (reloadSignal != reloaded) {
@@ -2110,7 +2129,7 @@ try {
         throw nix::Error("failed to start gRPC server on '%s'", options.listen);
     }
     if (acceptor) {
-        gen.acceptor.emplace(listenFds, acceptor).start();
+        gen.acceptor.emplace(listenFds, acceptor, idle).start();
     }
     offerTakeover(gen, coord, options);
 
@@ -2143,6 +2162,10 @@ try {
     }
     coord.restarting();
     // Shutdown() then waits for handlers stuck in nix. Clients already got CANCELLED.
+    if (gen.acceptor) {
+        // New connections wait in the listen queue for the next activation.
+        static_cast<void>(gen.acceptor->stop(shutdownGrace));
+    }
     std::thread([] -> void {
         std::this_thread::sleep_for(shutdownGrace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
