@@ -298,6 +298,39 @@ pkgs.testers.runNixOSTest {
         '';
       };
 
+      # Another such relay, for nix-grpc-daemon-paused: tests/e2e/floating.rs
+      # pauses one session's hold there while another's goes on.
+      systemd.services.nix-daemon-pauser = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "nix-daemon.socket" ];
+        serviceConfig = {
+          RuntimeDirectory = "nix-grpc-paused";
+          ExecStart = "${pkgs.python3}/bin/python3 ${./lib/daemon-recorder.py} /run/nix-grpc-paused/socket /nix/var/nix/daemon-socket/socket /run/nix-grpc-paused/sent";
+        };
+      };
+
+      systemd.services.nix-grpc-daemon-paused = {
+        wantedBy = [ "multi-user.target" ];
+        after = [
+          "nix-daemon-pauser.service"
+          "nix-grpc-certs.service"
+        ];
+        requires = [
+          "nix-daemon-pauser.service"
+          "nix-grpc-certs.service"
+        ];
+        serviceConfig.Type = "notify";
+        serviceConfig.StateDirectory = "nix-grpc-daemon-paused";
+        serviceConfig.ExecStart = ''
+          ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50058 \
+            --proxy-socket /run/nix-grpc-paused/socket \
+            --tls-cert ${certDir}/server.pem --tls-key ${certDir}/server.key \
+            --client-ca ${certDir}/ca.pem \
+            --allow localhost=trusted \
+            --metrics-listen 127.0.0.1:9467
+        '';
+      };
+
       # The same, for callers named by their client certificate.
       systemd.services.nix-grpc-daemon-recorded-tls = {
         wantedBy = [ "multi-user.target" ];

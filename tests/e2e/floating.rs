@@ -178,7 +178,7 @@ fn unlink_sessions(path: &str) {
     succeed(&[
         "sh",
         "-c",
-        r#"nix-store -q --roots "$1" | grep -o '^/var/lib/nix-grpc-daemon-mtls/sessions/[^ ]*' | xargs -r rm -f"#,
+        r#"nix-store -q --roots "$1" | grep -o '^/var/lib/nix-grpc-daemon-[a-z]*/sessions/[^ ]*' | xargs -r rm -f"#,
         "sh",
         path,
     ]);
@@ -309,34 +309,74 @@ fn a_second_client_attaches_to_a_floating_build() {
     }
 }
 
+/// nix-grpc-daemon-paused (tests/nixos-test.nix): as the mTLS node, but its
+/// nix-daemon connections pass a relay that can pause a session's hold.
+const PAUSED_UNIT: &str = "nix-grpc-daemon-paused.service";
+const PAUSE: &str = "/run/nix-grpc-paused";
+
+/// Starts `tag`'s slow build into `store` as `unit`, through nix-grpc-daemon-paused.
+fn spawn_paused(unit: &str, store: &str, tag: &str) {
+    let mut cmd = Vec::from(["systemd-run", "--unit", unit].map(String::from));
+    cmd.extend(build_argv(store, "slow", tag, "").into_iter().map(|a| a.replace("localhost:50052", "localhost:50058")));
+    succeed(&strs(&cmd));
+}
+
+/// While this lives, the relay lets the first session's indirect root for
+/// `out` through and holds any other session's back.
+struct Paused;
+
+impl Paused {
+    fn new(out: &str) -> Self {
+        let name = out.trim_start_matches("/nix/store/");
+        succeed(&["sh", "-c", r#"rm -f "$1/passed" "$1/paused" && printf %s "$2" > "$1/pause""#, "sh", PAUSE, name]);
+        Paused
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        run(&["rm", "-f", &format!("{PAUSE}/pause")]);
+    }
+}
+
 /// A second client attached to the build learns its floating output only
 /// once the owner is done, and the owner's session alone holds it then. With
-/// that session's connection gone and the second's stopped, the GC takes
-/// the output before the second's hold: that client is told to ask again,
-/// not handed a path the builder lost.
+/// that session's link gone and the second's hold held back at the relay, the
+/// GC takes the output before the second's hold: that client is told to ask
+/// again, not handed a path the builder lost.
 #[test]
-#[ignore = "sessions hold through the shared pool (session-roots.hh): the owner's and the second's holds can no longer be paused apart"]
 fn a_floating_output_the_gc_took_before_an_attached_client_held_it_is_built_again() {
-    wait_for_unit(UNIT);
+    wait_for_unit(PAUSED_UNIT);
     write_expr();
     let out = ca_path("floating-slow-share", "slow-share");
     let other = "/root/floating-client-b";
+    let events = |kind: &str| -> i64 {
+        let name = format!(r#"nix_grpc_events_total{{kind="{kind}"}} "#);
+        crate::harness::metrics(MACHINE, 9467)
+            .iter()
+            .find_map(|l| l.strip_prefix(&name))
+            .map_or(0, |v| v.trim().parse::<f64>().unwrap_or(0.0) as i64)
+    };
     let attached = events("attached");
-    spawn_slow("floating-share-a", CLIENT_STORE, "share");
-    spawn("floating-share-b", other, "share");
+    spawn_paused("floating-share-a", CLIENT_STORE, "share");
+    retry(&[(MACHINE, "floating-share-a")], "the slow build runs", || {
+        run(&["pgrep", "-f", &slow("share")]).code == 0
+    });
+    spawn_paused("floating-share-b", other, "share");
     retry(&[(MACHINE, "floating-share-b")], "the second client attached", || {
         events("attached") > attached
     });
-    // Each session's connection, the owner's opened first.
-    let sessions = connections("share", "-floating-slow-share.drv");
-    assert_eq!(sessions.len(), 2, "{sessions:?}");
     {
-        let stopped = Stopped::new(vec![sessions[1].clone()]);
+        // The owner holds the output first, so its session's passes.
+        let _paused = Paused::new(&out);
         succeed(&["pkill", "-f", &slow("share")]);
-        stopped.wait_request();
+        retry(&[(MACHINE, "floating-share-b")], "the second client's hold waits", || {
+            run(&["test", "-e", &format!("{PAUSE}/paused")]).code == 0
+        });
         retry(&[], "floating-share-a ended", || ended("floating-share-a"));
         assert_eq!(unit_result(MACHINE, "floating-share-a"), "success");
-        succeed(&["kill", "-KILL", &sessions[0]]);
+        // Only registered links are roots: the waiting hold's is not yet.
+        unlink_sessions(&out);
         wait_until_succeeds(&["nix", "store", "delete", &out]);
     }
     finish_slow("floating-share-b", other, "share", &out);
