@@ -960,6 +960,14 @@ fn an_input_whose_nar_the_cache_lost_is_built_again() {
         lost(WORKER1) > lost1 || lost(WORKER2) > lost2,
         "no miss of {input} was counted as lost"
     );
+    // But no worker counted a loss without a miss. Losses first: a miss
+    // is counted before its loss.
+    let (l1, l2) = (lost(WORKER1) - lost1, lost(WORKER2) - lost2);
+    let (m1, m2) = (missed(WORKER1) - missed1, missed(WORKER2) - missed2);
+    assert!(
+        l1 <= m1 && l2 <= m2,
+        "losses {l1} and {l2} of {input} exceed its misses {m1} and {m2}"
+    );
 }
 
 /// An input whose narinfo the bucket lost, while niks3 still holds it, is
