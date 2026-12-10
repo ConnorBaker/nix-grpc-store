@@ -1112,7 +1112,8 @@ impl Drop for NoLogDir {
 }
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it.
+/// free space that `minFree` looks at does not show it. Nor do its temp
+/// roots, which share the store's disk.
 struct NoInodes;
 
 const NO_INODES: &str = "/nix/.rw-store/noinodes";
@@ -1124,8 +1125,10 @@ impl NoInodes {
         let fill = r#"mkdir "$1" && cd "$1" && seq "$(stat -f -c %d /nix/.rw-store)" | xargs touch 2>/dev/null; true"#;
         succeed(WORKER2, &["sh", "-c", fill, "sh", NO_INODES]);
         let guard = NoInodes;
-        let out = fail(WORKER2, &["touch", "/nix/.rw-store/probe"]);
-        assert!(out.contains("No space left on device"), "{out}");
+        for probe in ["/nix/.rw-store/probe", "/nix/var/nix/temproots/probe"] {
+            let out = fail(WORKER2, &["touch", probe]);
+            assert!(out.contains("No space left on device"), "{out}");
+        }
         guard
     }
 }
