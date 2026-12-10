@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -124,49 +126,35 @@ public:
         }
         auto const name = nameOf(session);
         std::shared_ptr<nix::Store> const store = open_().get_ptr();
-        std::vector<std::filesystem::path> links;
+        auto const stamp = WallClock::now();
         {
             absl::MutexLock const lock(mutex_);
             auto found = held_.find(name);
             if (found == held_.end()) {
                 // Handing over, the successor evicts (takeover.hh).
                 if (held_.size() >= cap_ && !handingOver_) {
-                    evictOldest();
+                    evictOldest(now);
                 }
                 found = held_.emplace(name, Held{.last = now}).first;
             }
             found->second.last = now;
-            auto const dir = dir_ / name;
-            std::filesystem::create_directory(dir);
-            if (why == Hold::kept && !found->second.keeps) {
-                auto const marker = dir / keepsMarker;
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
-                nix::AutoCloseFD const file(::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR));
-                if (!file) {
-                    throw nix::SysError("creating '%s'", marker.string());
-                }
-                found->second.keeps = true;
-            }
-            for (const auto & path : paths) {
-                auto link = dir / path.to_string();
-                if (!std::filesystem::is_symlink(link)) {
-                    std::filesystem::create_symlink(store->printStorePath(path), link);
-                }
-                links.push_back(std::move(link));
-            }
-            std::filesystem::last_write_time(dir, WallClock::now());
+            found->second.seen = stamp;
+            found->second.keeps = found->second.keeps || why == Hold::kept;
         }
-        // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
-        auto * const roots = dynamic_cast<nix::IndirectRootStore *>(store.get());
-        if (roots == nullptr) {
-            return;
+        // Not under mutex_: a removal waits for this lock under it.
+        auto const dir = dir_ / name;
+        WallClock::time_point seen;
+        {
+            auto const locked = lockForHold(dir);
+            auto const links = link(dir, paths, why, *store);
+            std::filesystem::last_write_time(dir, stamp);
+            seen = std::filesystem::last_write_time(dir); // as the filesystem keeps it
+            registerLinks(links, paths, *store);
         }
-        // On every hold, so a link whose registration failed gets it later.
-        // The nix-daemon's GC drops the registration once the link is gone.
-        for (const auto & link : links) {
-            roots->addIndirectRoot(link);
+        absl::MutexLock const lock(mutex_);
+        if (auto const found = held_.find(name); found != held_.end() && found->second.seen == stamp) {
+            found->second.seen = seen;
         }
-        tellRunningGc(paths, *store);
     }
 
     // A running GC read the indirect roots when it started (nix 7dc6d7f2
@@ -219,7 +207,7 @@ public:
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
         absl::MutexLock const lock(mutex_);
-        return handingOver_ ? 0 : expireLocked(now, WallClock::now());
+        return handingOver_ ? 0 : expireLocked(now);
     }
 
     // takeover.hh. A successor serves from `dir` too: from now on it alone
@@ -232,15 +220,6 @@ public:
         if (!handing) {
             adoptLocked(now, wallNow);
         }
-    }
-
-    // takeover.hh. An older generation may still hold into `dir`: until
-    // adopt(), expiry reads a session's age from its directory again before
-    // removing it, and keeps it if younger than `ttl`.
-    void shareWithOlder()
-    {
-        absl::MutexLock const lock(mutex_);
-        olderHolds_ = true;
     }
 
     // The older generations exited: take over the sessions they left, as at
@@ -268,78 +247,190 @@ private:
     struct Held
     {
         Clock::time_point last;
+        // The directory's mtime as we last wrote or read it: another one
+        // means another generation held the session since (takeover.hh).
+        WallClock::time_point seen;
         bool keeps = false; // held an upload or a build, not only what queries answered
     };
 
     // Not a store path's name, which starts with its hash and a dash.
     static constexpr std::string_view keepsMarker = "keeps";
 
-    // How long ago `name` was last held, by its directory's mtime, at most
-    // `ttl`: a directory that is gone or unreadable counts as expired.
-    [[nodiscard]] auto ageOf(const std::string & name, WallClock::time_point wallNow) const -> WallClock::duration
+    // `fd`'s flock, waiting for it; signals do not end the wait.
+    static void flockWaiting(int fd, int operation, const std::filesystem::path & dir)
     {
-        std::error_code error;
-        auto const mtime = std::filesystem::last_write_time(dir_ / name, error);
-        if (error) {
-            return ttl_;
+        while (::flock(fd, operation) != 0) {
+            if (errno != EINTR) {
+                throw nix::SysError("locking '%s'", dir.string());
+            }
         }
+    }
+
+    // A session's directory, created if need be and locked shared, so that no
+    // removal (exclusive) runs while a hold links and registers in it. The
+    // lock is on the directory that is there once we have it: one a removal
+    // took meanwhile is made again.
+    static auto lockForHold(const std::filesystem::path & dir) -> nix::AutoCloseFD
+    {
+        for (;;) {
+            std::filesystem::create_directory(dir);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
+            nix::AutoCloseFD locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (!locked) {
+                if (errno == ENOENT) {
+                    continue;
+                }
+                throw nix::SysError("opening '%s'", dir.string());
+            }
+            flockWaiting(locked.get(), LOCK_SH, dir);
+            struct stat opened{};
+            struct stat named{};
+            if (::fstat(locked.get(), &opened) == 0 && ::stat(dir.c_str(), &named) == 0
+                && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino) {
+                return locked;
+            }
+        }
+    }
+
+    // The links of `paths` in `dir`, and the marker of a hold that keeps.
+    static auto link(
+        const std::filesystem::path & dir, const std::vector<nix::StorePath> & paths, Hold why, const nix::Store & store)
+        -> std::vector<std::filesystem::path>
+    {
+        if (why == Hold::kept) {
+            auto const marker = dir / keepsMarker;
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
+            nix::AutoCloseFD const file(::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR));
+            if (!file) {
+                throw nix::SysError("creating '%s'", marker.string());
+            }
+        }
+        std::vector<std::filesystem::path> links;
+        for (const auto & path : paths) {
+            auto link = dir / path.to_string();
+            std::error_code error;
+            std::filesystem::create_symlink(store.printStorePath(path), link, error);
+            if (error && error != std::errc::file_exists) {
+                throw std::filesystem::filesystem_error("linking a session root", link, error);
+            }
+            links.push_back(std::move(link));
+        }
+        return links;
+    }
+
+    void registerLinks(
+        const std::vector<std::filesystem::path> & links, const std::vector<nix::StorePath> & paths, nix::Store & store)
+        const
+    {
+        // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
+        auto * const roots = dynamic_cast<nix::IndirectRootStore *>(&store);
+        if (roots == nullptr) {
+            return;
+        }
+        // On every hold, so a link whose registration failed gets it later.
+        // The nix-daemon's GC drops the registration once the link is gone.
+        for (const auto & link : links) {
+            roots->addIndirectRoot(link);
+        }
+        tellRunningGc(paths, store);
+    }
+
+    // How long ago `mtime` was, at most `ttl`.
+    [[nodiscard]] auto ageAt(WallClock::time_point mtime, WallClock::time_point wallNow) const -> WallClock::duration
+    {
         return std::clamp<WallClock::duration>(wallNow - mtime, {}, ttl_);
+    }
+
+    // Another generation held the session at `mtime`.
+    void refresh(Held & held, WallClock::time_point mtime, Clock::time_point now) const
+    {
+        held.last =
+            std::max(held.last, now - std::chrono::duration_cast<Clock::duration>(ageAt(mtime, WallClock::now())));
+        held.seen = mtime;
     }
 
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void adoptLocked(Clock::time_point now, WallClock::time_point wallNow)
     {
         for (const auto & entry : std::filesystem::directory_iterator(dir_)) {
-            auto const name = entry.path().filename().string();
-            auto const last = now - std::chrono::duration_cast<Clock::duration>(ageOf(name, wallNow));
-            auto const [found, added] = held_.try_emplace(name, Held{.last = last});
+            std::error_code error;
+            auto const mtime = std::filesystem::last_write_time(entry.path(), error);
+            // Gone or unreadable: expired.
+            auto const age = error ? WallClock::duration(ttl_) : ageAt(mtime, wallNow);
+            auto const last = now - std::chrono::duration_cast<Clock::duration>(age);
+            auto const [found, added] =
+                held_.try_emplace(entry.path().filename().string(), Held{.last = last, .seen = mtime});
             if (!added) {
                 found->second.last = std::max(found->second.last, last);
+                found->second.seen = mtime;
             }
             found->second.keeps = found->second.keeps || std::filesystem::exists(entry.path() / keepsMarker);
         }
-        olderHolds_ = false;
         if (handingOver_) {
             return;
         }
-        expireLocked(now, wallNow);
+        expireLocked(now);
         while (held_.size() > cap_) {
-            evictOldest();
+            evictOldest(now);
         }
     }
 
     // The least recently used, of those that only queried if there are any.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void evictOldest()
+    // One that another generation held meanwhile is looked at again.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void evictOldest(Clock::time_point now)
     {
-        auto oldest = held_.begin();
-        for (auto it = held_.begin(); it != held_.end(); ++it) {
-            if (std::pair(it->second.keeps, it->second.last) < std::pair(oldest->second.keeps, oldest->second.last)) {
-                oldest = it;
+        for (;;) {
+            auto oldest = held_.begin();
+            for (auto it = held_.begin(); it != held_.end(); ++it) {
+                if (std::pair(it->second.keeps, it->second.last) < std::pair(oldest->second.keeps, oldest->second.last)) {
+                    oldest = it;
+                }
             }
+            if (auto const touched = remove(oldest->first, oldest->second.seen)) {
+                refresh(oldest->second, *touched, now);
+                continue;
+            }
+            if (oldest->second.keeps) {
+                ++holdersEvicted_;
+                // Its uploads and outputs are no longer held: as many sessions
+                // as the cap all held some within the expiry.
+                logLine(
+                    LogLevel::info,
+                    {{"event", "session_evicted"}, {"session", oldest->first}, {"held", "uploads_or_outputs"}});
+            }
+            held_.erase(oldest);
+            return;
         }
-        if (oldest->second.keeps) {
-            ++holdersEvicted_;
-            // Its uploads and outputs are no longer held: as many sessions
-            // as the cap all held some within the expiry.
-            logLine(
-                LogLevel::info, {{"event", "session_evicted"}, {"session", oldest->first}, {"held", "uploads_or_outputs"}});
-        }
-        remove(oldest->first);
-        held_.erase(oldest);
     }
 
+    // Removes `name`'s directory under its exclusive lock, which waits for any
+    // hold in it (lockForHold), unless its mtime, read under the lock, is not
+    // `seen`: another generation held it since, and that mtime is returned.
     // A directory we cannot remove keeps its roots, but must not stop expiry.
     // It is forgotten here and tried again at the next start.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void remove(const std::string & name)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto remove(const std::string & name, WallClock::time_point seen)
+        -> std::optional<WallClock::time_point>
     {
-        std::error_code error;
-        std::filesystem::remove_all(dir_ / name, error);
-        if (error) {
-            nix::warn("cannot remove session roots '%s': %s", (dir_ / name).string(), error.message());
+        auto const dir = dir_ / name;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
+        nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!locked && errno == ENOENT) {
+            return std::nullopt;
         }
+        if (locked) {
+            flockWaiting(locked.get(), LOCK_EX, dir);
+        }
+        std::error_code error;
+        if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
+            return mtime;
+        }
+        std::filesystem::remove_all(dir, error);
+        if (error) {
+            nix::warn("cannot remove session roots '%s': %s", dir.string(), error.message());
+        }
+        return std::nullopt;
     }
 
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now, WallClock::time_point wallNow)
-        -> size_t
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now) -> size_t
     {
         size_t ended = 0;
         for (auto it = held_.begin(); it != held_.end();) {
@@ -347,15 +438,12 @@ private:
                 ++it;
                 continue;
             }
-            // An older generation may have held it since we looked.
-            if (olderHolds_) {
-                if (auto const age = ageOf(it->first, wallNow); age < ttl_) {
-                    it->second.last = now - std::chrono::duration_cast<Clock::duration>(age);
-                    ++it;
-                    continue;
-                }
+            // Kept: it is looked at again at the next expiry.
+            if (auto const touched = remove(it->first, it->second.seen)) {
+                refresh(it->second, *touched, now);
+                ++it;
+                continue;
             }
-            remove(it->first);
             it = held_.erase(it);
             ++ended;
         }
@@ -371,7 +459,6 @@ private:
     std::map<std::string, Held, std::less<>> held_ ABSL_GUARDED_BY(mutex_);
     size_t holdersEvicted_ ABSL_GUARDED_BY(mutex_) = 0;
     bool handingOver_ ABSL_GUARDED_BY(mutex_) = false;
-    bool olderHolds_ ABSL_GUARDED_BY(mutex_) = false;
 };
 
 } // namespace nixgrpc

@@ -1931,19 +1931,9 @@ auto idledOut(
     return false;
 }
 
-// Older generations hold into the sessions directory until they exit
-// (SessionRoots::shareWithOlder). Whether we take over from one.
-auto shareSessions(Generation & gen, NixRemoteService & service) -> bool
-{
-    if (!gen.predecessor) {
-        return false;
-    }
-    service.sessionRoots().shareWithOlder();
-    return true;
-}
-
-// Whether an older generation still holds into the sessions directory; once
-// none does, we adopt what they left.
+// Whether an older generation still holds into the sessions directory (its
+// holds and our removals take the directory's lock); once none does, we
+// adopt the sessions it made since we started.
 auto stillShared(bool sharing, Generation & gen, NixRemoteService & service) -> bool
 {
     if (!sharing || gen.olderAlive()) {
@@ -1972,7 +1962,7 @@ void serve(
                               : std::chrono::seconds(1));
     bool draining = false;
     std::sig_atomic_t reloaded = 0;
-    bool sharing = shareSessions(gen, service);
+    bool sharing = gen.predecessor.has_value();
     for (;;) {
         bool const older = gen.mustOutliveOlder();
         sharing = stillShared(sharing, gen, service);

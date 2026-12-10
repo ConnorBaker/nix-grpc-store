@@ -4,6 +4,7 @@
 // order (Hold), against a store without a GC.
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -264,6 +268,69 @@ void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
     assert(ended == 1);
     fixture.collect();
     assert(!fixture.kept(path));
+}
+
+// Whether a flock on the inode `ino` is waited for (Linux's /proc/locks marks
+// a waiter with "->").
+auto flockWaited(ino_t ino) -> bool
+{
+    std::ifstream locks("/proc/locks");
+    auto const inode = ":" + std::to_string(ino) + " ";
+    for (std::string line; std::getline(locks, line);) {
+        if (line.contains("->") && line.contains("FLOCK") && line.contains(inode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Two generations share the directory (takeover.hh). The older one's hold is
+// under way, holding the session directory's lock shared, when the
+// successor's expiry comes to the session: the removal waits for the hold,
+// then finds the mtime the hold wrote, and the session and its roots stay.
+void aRemovalWaitsForAnOlderGenerationsHold(const Fixture & fixture)
+{
+#ifdef __linux__
+    auto const path = fixture.add("older-hold");
+    auto const dir = fixture.dir / "older";
+    auto const now = SessionRoots::Clock::now();
+    {
+        SessionRoots older(fixture.open(), fixture.gcSocket(), dir);
+        older.hold("session", {path}, Hold::queried);
+    }
+    SessionRoots successor(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now);
+    auto const session = dir / SessionRoots::nameOf("session");
+    // The older generation's hold, under way.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
+    nix::AutoCloseFD const held(::open(session.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    assert(held);
+    int const locked = ::flock(held.get(), LOCK_SH);
+    assert(locked == 0);
+    struct stat info{};
+    int const statted = ::fstat(held.get(), &info);
+    assert(statted == 0);
+    std::atomic<bool> done = false;
+    size_t ended = 0;
+    std::thread expiry([&] -> void {
+        ended = successor.expire(now + ttl);
+        done = true;
+    });
+    // Until the removal waits for the lock, or ran past it.
+    while (!done && !flockWaited(info.st_ino)) {
+        std::this_thread::yield();
+    }
+    // The hold ends: its mtime, then the lock. Without the lock the removal
+    // came first, and the directory is gone.
+    std::error_code gone;
+    std::filesystem::last_write_time(session, SessionRoots::WallClock::now(), gone);
+    static_cast<void>(::flock(held.get(), LOCK_UN));
+    expiry.join();
+    fixture.collect();
+    assert(fixture.kept(path));
+    assert(ended == 0);
+#else
+    static_cast<void>(fixture);
+#endif
 }
 
 // A store without a garbage collector: its roots are no-ops.
@@ -513,6 +580,7 @@ auto run() -> int
     aRestartEvictsDownToTheCap(fixture);
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
+    aRemovalWaitsForAnOlderGenerationsHold(fixture);
     aHoldWithoutPathsOpensNoSession(fixture);
     askersLeaveAKeeper(fixture);
     askersEvictOnlyAskersOldestFirst(fixture);
