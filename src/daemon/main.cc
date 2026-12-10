@@ -1178,7 +1178,13 @@ public:
             return grpc::Status::OK;
         }
         try {
-            nixcompat::ensurePath(localStore, drvPath);
+            try {
+                nixcompat::ensurePath(localStore, drvPath);
+            } catch (nix::Error &) {
+                // As for an input: a long-lived nix-daemon connection may
+                // hold a stale narinfo or a narinfo cache it failed to open.
+                backends.ensureUncached(localStore, drvPath);
+            }
         } catch (nix::Error & err) {
             if (!noRoomFor(localStore, drvPath, err)) {
                 return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};

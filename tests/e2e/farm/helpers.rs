@@ -242,7 +242,9 @@ pub fn farm_ready() {
 /// The tests share one farm. nix disables a binary cache for 60 s after an
 /// error, which fails the tests that follow for a reason not theirs: the
 /// test before this one that left a worker's cache disabled (a disable in
-/// the last 60 s, since that test began) is named.
+/// the last 60 s, since that test began and since the worker's daemon last
+/// started: a restart's fresh nix-daemon connections have it enabled) is
+/// named.
 fn no_cache_disabled() {
     static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -252,7 +254,7 @@ fn no_cache_disabled() {
     let Some((test, began)) = before else { return };
     for w in WORKERS {
         let cmd = format!(
-            "s=$(( $(date +%s) - 60 )); [ \"$s\" -lt {began} ] && s={began}; journalctl -o cat --since \"@$s\" -u nix-grpc-daemon.service -u nix-daemon.service | grep -E 'disabling binary cache' || true"
+            "s=$(( $(date +%s) - 60 )); [ \"$s\" -lt {began} ] && s={began}; r=$(date -d \"$(systemctl show -P ActiveEnterTimestamp nix-grpc-daemon.service)\" +%s 2>/dev/null || echo 0); [ \"$s\" -lt \"$r\" ] && s=$r; journalctl -o cat --since \"@$s\" -u nix-grpc-daemon.service -u nix-daemon.service | grep -E 'disabling binary cache' || true"
         );
         let hits = run(w, &["sh", "-c", &cmd]).stdout;
         assert!(hits.trim().is_empty(), "{test} left {}'s binary cache disabled:\n{hits}", w.0);
