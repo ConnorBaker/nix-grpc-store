@@ -2840,7 +2840,7 @@ fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
     let user = format!(
         r#"(import {dep} {{ tag = "{tag}"; features = [ "vip" ]; jobFeatures = [ "w2" ]; }}).job"#
     );
-    let (o, dropped_at) = std::thread::scope(|s| {
+    let o = std::thread::scope(|s| {
         let client = s.spawn(|| {
             run(
                 CLIENT,
@@ -2864,18 +2864,20 @@ fn a_user_that_misses_a_rebuilt_input_again_is_placed_again() {
             client.is_finished() || missed() >= missed0 + 2
         });
         drop(refused);
-        let dropped_at = Instant::now();
-        (client.join().expect("the client"), dropped_at)
+        client.join().expect("the client")
     });
-    // nix shuns the cache 60 s on worker2's reset connections: leave the farm as later tests expect.
-    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(dropped_at.elapsed()));
+    // Counted before the restart, which starts the counters again.
+    let misses = missed() - missed0;
+    // nix shuns the cache 60 s on worker2's reset nix-daemon connections:
+    // a fresh daemon opens fresh ones, as later tests expect.
+    succeed(WORKER2, &["systemctl", "restart", "nix-grpc-daemon.service"]);
     assert_eq!(o.code, 0, "{}", o.combined());
     assert!(
         o.stderr.contains(&format!("farm lacks '{input}'")),
         "{}",
         o.stderr
     );
-    assert!(missed() >= missed0 + 2, "worker2 did not miss the input twice");
+    assert!(misses >= 2, "worker2 did not miss the input twice");
     assert!(!o.stderr.contains("is still missing on the farm"), "{}", o.stderr);
 }
 

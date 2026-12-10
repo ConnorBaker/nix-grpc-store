@@ -241,21 +241,22 @@ pub fn farm_ready() {
 
 /// The tests share one farm. nix disables a binary cache for 60 s after an
 /// error, which fails the tests that follow for a reason not theirs: the
-/// test before this one that made a worker disable the cache is named.
+/// test before this one that left a worker's cache disabled (a disable in
+/// the last 60 s, since that test began) is named.
 fn no_cache_disabled() {
     static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((test, since)) = last.as_ref() {
-        for w in WORKERS {
-            let cmd = format!(
-                "journalctl -o cat --since @{since} -u nix-grpc-daemon.service -u nix-daemon.service | grep -E 'disabling binary cache|temporarily disabled' || true"
-            );
-            let hits = run(w, &["sh", "-c", &cmd]).stdout;
-            assert!(hits.trim().is_empty(), "{test} left {}'s binary cache disabled:\n{hits}", w.0);
-        }
-    }
     let now = run(WORKER1, &["date", "+%s"]).stdout.trim().to_string();
-    *last = Some((thread::current().name().unwrap_or("?").to_string(), now));
+    let before = last.replace((thread::current().name().unwrap_or("?").to_string(), now));
+    drop(last);
+    let Some((test, began)) = before else { return };
+    for w in WORKERS {
+        let cmd = format!(
+            "s=$(( $(date +%s) - 60 )); [ \"$s\" -lt {began} ] && s={began}; journalctl -o cat --since \"@$s\" -u nix-grpc-daemon.service -u nix-daemon.service | grep -E 'disabling binary cache' || true"
+        );
+        let hits = run(w, &["sh", "-c", &cmd]).stdout;
+        assert!(hits.trim().is_empty(), "{test} left {}'s binary cache disabled:\n{hits}", w.0);
+    }
 }
 
 /// Starts `w`'s daemon again unless it runs, then waits for the farm to settle.
