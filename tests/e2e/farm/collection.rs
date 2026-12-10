@@ -46,9 +46,13 @@ fn an_input_the_cache_collected_and_got_again_with_other_bytes_reaches_its_user(
     assert_eq!(o.code, 0, "{}", o.combined());
     assert!(fetched() > fetched0, "worker2 did not fetch {input}");
     let first = nar();
-    // A worker holds a session's paths for an hour: a restart lets them go.
+    // A worker holds a session's paths for an hour, also across a restart:
+    // their links go, as at the session's expiry, and a restart ends the
+    // connections that held them.
     let held = holders(&input);
     for &w in &held {
+        let unlink = "{ nix-store -q --roots \"$1\" | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*' || true; } | xargs -r rm";
+        succeed(w, &["sh", "-c", unlink, "sh", &input]);
         succeed(w, &["systemctl", "restart", "nix-grpc-daemon.service"]);
     }
     retry(&[], "scheduler settled", settled);

@@ -26,6 +26,10 @@ fn a_port_nothing_listens_on_is_not_open() {
 fn idle_exit_and_socket_activation() {
     succeed(&["systemctl", "stop", "nix-grpc-daemon.service"]);
     assert_eq!(unit_state("nix-grpc-daemon.service"), "inactive");
+    // A live session keeps the daemon up (idle.hh idleExit), and the next
+    // daemon adopts the sessions earlier tests left on disk: they end here,
+    // as at their expiry, while no daemon runs to adopt them.
+    succeed(&["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*"]);
     let idle0 = journal_count(MACHINE, "nix-grpc-daemon", "event=idle_exit");
     let out = succeed(&["nix", "store", "info", "--json", "--store", STORE]);
     assert!(out.contains(r#""url":"grpc://127.0.0.1:50051"#), "{out}");
