@@ -1184,6 +1184,7 @@ public:
                 // As for an input: a long-lived nix-daemon connection may
                 // hold a stale narinfo or a narinfo cache it failed to open.
                 backends.ensureUncached(localStore, drvPath);
+                metrics.event("drv_fetched_afresh");
             }
         } catch (nix::Error & err) {
             if (!noRoomFor(localStore, drvPath, err)) {
