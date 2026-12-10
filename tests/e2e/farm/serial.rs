@@ -1809,9 +1809,10 @@ fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     let full = NoInodes::new();
     let nocache = NoCache::new();
     spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
-    // Until the client hears worker2 is out of space; the build ending
-    // first fails the test.
-    wait_journal_above(CLIENT, &unit, "out of space", 0, &[&unit]);
+    // Until the client hears worker2 is out of space or worker2 names the
+    // input, whichever comes first; the build ending first fails the test.
+    let answered = || journal(CLIENT, &unit).contains("out of space") || lost() > lost0;
+    retry(&[(CLIENT, unit.as_str())], "worker2 out of space, or the input named", answered);
     let named = lost() > lost0;
     let out = journal(CLIENT, &unit);
     run(CLIENT, &["systemctl", "stop", &unit]);
