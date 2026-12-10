@@ -1760,7 +1760,10 @@ fn a_full_worker_names_an_input_the_cache_lost() {
     assert!(named, "the full worker2 gave {inp} back unnamed\n{}", journal(CLIENT, &unit));
 }
 
-/// Until this is dropped, worker2 reaches no cache (port 5751).
+/// Until this is dropped, niks3 does not answer worker2 what it holds, so
+/// worker2 cannot tell what the cache lost. Narinfos and NARs still come:
+/// nix disables a substituter that fails for 60 s, which would fail the
+/// tests after this one.
 struct NoCache;
 
 impl NoCache {
@@ -1772,7 +1775,10 @@ impl NoCache {
     }
 
     fn rule<'a>(tables: &'a str, op: &'a str) -> Vec<&'a str> {
-        vec![tables, op, "OUTPUT", "-p", "tcp", "--dport", "5751", "-j", "REJECT", "--reject-with", "tcp-reset"]
+        vec![
+            tables, op, "OUTPUT", "-p", "tcp", "--dport", "5751", "-m", "string", "--algo", "bm", "--string",
+            "/api/objects/exists", "-j", "REJECT", "--reject-with", "tcp-reset",
+        ]
     }
 }
 
