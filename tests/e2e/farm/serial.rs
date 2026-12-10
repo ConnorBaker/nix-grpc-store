@@ -1012,6 +1012,14 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
         ],
     );
     let slow = "dropped-slow";
+    // Frees worker1 on a failure too.
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            release_slow();
+        }
+    }
+    let release = Release;
     succeed(
         CLIENT,
         &[
@@ -1024,14 +1032,13 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
             &envoy(),
             "--eval-store",
             "auto",
-            "-f",
-            &expr("SLOW"),
-            "--argstr",
-            "tag",
-            slow,
-            "--arg",
-            "features",
-            r#"["vip"]"#,
+            "--impure",
+            "--expr",
+            // A slow build without a timer: the inner sh, named slow-hold,
+            // reads a pipe it holds open itself until release_slow() ends
+            // it. No `$` or `%`: systemd-run expands both in the command
+            // line.
+            r#"derivation { name = "slow-dropped-slow"; system = builtins.currentSystem; requiredSystemFeatures = [ "vip" ]; builder = "/bin/sh"; args = [ "-c" ("/bin/sh -c ': | { exec 3<>/proc/self/fd/0; read x <&3; }' slow-hold; echo dropped-slow > " + builtins.placeholder "out") ]; }"#,
         ],
     );
     retry(60, "worker1 runs the slow build", || {
@@ -1103,7 +1110,7 @@ fn a_root_niks3_dropped_after_planning_is_given_back_not_rebuilt() {
     let count = |kind| events(WORKER1, kind);
     let (lost0, missed0) = (count("input_lost"), count("input_not_substitutable"));
     assert!(building().contains(&WORKER1), "the slow build ended before the input was gone");
-    release_slow();
+    drop(release);
     wait_unit_done(&format!("{slow} {job}"), 240);
     let out = query(CLIENT, &["journalctl", "-u", job, "-o", "cat", "--no-pager"]);
     assert_ne!(unit_result(CLIENT, job), "success", "{out}");
