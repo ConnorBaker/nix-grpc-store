@@ -283,7 +283,7 @@ struct Worker
     static constexpr size_t cap = 2;
     SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, dir / "gc", dir, ttl, cap, now};
 
-    auto open() -> nix::ref<nix::Store>
+    [[nodiscard]] auto open() const -> nix::ref<nix::Store>
     {
         if (opening) {
             opening();

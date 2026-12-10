@@ -1931,6 +1931,28 @@ auto idledOut(
     return false;
 }
 
+// Older generations hold into the sessions directory until they exit
+// (SessionRoots::shareWithOlder). Whether we take over from one.
+auto shareSessions(Generation & gen, NixRemoteService & service) -> bool
+{
+    if (!gen.predecessor) {
+        return false;
+    }
+    service.sessionRoots().shareWithOlder();
+    return true;
+}
+
+// Whether an older generation still holds into the sessions directory; once
+// none does, we adopt what they left.
+auto stillShared(bool sharing, Generation & gen, NixRemoteService & service) -> bool
+{
+    if (!sharing || gen.olderAlive()) {
+        return sharing;
+    }
+    service.sessionRoots().adopt();
+    return false;
+}
+
 // Returns on idle timeout or SIGTERM, or after a takeover. A builder's first
 // SIGTERM, or a successor taking over, only stops it taking builds, and this
 // returns once those in flight have reported. The supervisor's stop timeout or
@@ -1950,18 +1972,10 @@ void serve(
                               : std::chrono::seconds(1));
     bool draining = false;
     std::sig_atomic_t reloaded = 0;
-    // Older generations hold into the sessions directory until they exit;
-    // then we adopt what they left.
-    bool sharing = gen.predecessor.has_value();
-    if (sharing) {
-        service.sessionRoots().shareWithOlder();
-    }
+    bool sharing = shareSessions(gen, service);
     for (;;) {
         bool const older = gen.mustOutliveOlder();
-        if (sharing && !gen.olderAlive()) {
-            sharing = false;
-            service.sessionRoots().adopt();
-        }
+        sharing = stillShared(sharing, gen, service);
         // gen.handedOver and nodeHandedOver are set together (takeOverStep).
         if (!stopping()) {
             if (!older && !gen.paused() && idledOut(options, idle, service.sessionCount(), gen, tick)) {

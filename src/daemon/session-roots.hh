@@ -141,8 +141,8 @@ public:
             if (why == Hold::kept && !found->second.keeps) {
                 auto const marker = dir / keepsMarker;
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
-                nix::AutoCloseFD const fd(::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR));
-                if (!fd) {
+                nix::AutoCloseFD const file(::open(marker.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR));
+                if (!file) {
                     throw nix::SysError("creating '%s'", marker.string());
                 }
                 found->second.keeps = true;
@@ -225,11 +225,11 @@ public:
     // takeover.hh. A successor serves from `dir` too: from now on it alone
     // expires and evicts. Undone if the takeover failed, adopting what the
     // successor held meanwhile.
-    void handOver(bool on, Clock::time_point now = Clock::now(), WallClock::time_point wallNow = WallClock::now())
+    void handOver(bool handing, Clock::time_point now = Clock::now(), WallClock::time_point wallNow = WallClock::now())
     {
         absl::MutexLock const lock(mutex_);
-        handingOver_ = on;
-        if (!on) {
+        handingOver_ = handing;
+        if (!handing) {
             adoptLocked(now, wallNow);
         }
     }
