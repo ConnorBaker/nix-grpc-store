@@ -774,6 +774,11 @@ fn idle_exit_after_a_takeover_waits_for_the_predecessor() {
     let (old, new) = hand_over_to("specialisation/idle");
     release("idle-long");
     finished_once("idle-long");
+    // A live session keeps the daemon up (idleExit). Removing the session
+    // directories ends them: the new generation drops a session whose
+    // directory is gone at its next expiry.
+    within(STEP_SECS, "the old generation exited", || !alive(&old));
+    succeed(&["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*"]);
     // 20 s idle timeout, counted from the last call (28.5 s at most in
     // earlier runs).
     within(STEP_SECS, "the daemon idled out", || ended(UNIT));
