@@ -3385,14 +3385,32 @@ fn sessions_hold_paths_without_a_nix_daemon_connection_each() {
         -H 'content-type: application/grpc' -H 'te: trailers' -H "$2" \
         --data-binary @/tmp/query https://worker1:50051/nix.remote.NixRemote/QueryValidPaths"#;
     // Ends the sessions, their roots and any connections they hold, also when
-    // an assertion fails: a restart alone would keep the roots.
+    // an assertion fails: a restart alone would keep the roots. The next test
+    // may read the leader's slot count: done once the leader has worker1's
+    // hello from after the restart (settled() counts the old session too).
     struct Restart;
     impl Drop for Restart {
         fn drop(&mut self) {
+            let hello = format!("event=worker_hello addr={}:50051", env("NGS_WORKER1_IP"));
+            let before: Vec<u64> = WORKERS.into_iter().map(|w| journal_count(w, UNIT, &hello)).collect();
             succeed(
                 WORKER1,
                 &["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*; systemctl restart nix-grpc-daemon"],
             );
+            let counted = || {
+                settled() && {
+                    let ldr = leader();
+                    let i = WORKERS.into_iter().position(|w| w == ldr).unwrap();
+                    journal_count(ldr, UNIT, &hello) > before[i]
+                }
+            };
+            // No assertion in a drop: a test that already failed would abort.
+            for _ in 0..STEP_SECS * 2 {
+                if counted() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     }
     let _restart = Restart;
