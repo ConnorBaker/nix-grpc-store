@@ -2041,7 +2041,6 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
         let _refused = NarRefused::new(&nar_of(&inp));
         build_dep_job(&store, tag, r#"["vip"]"#, false)
     };
-    let failed_at = Instant::now();
     assert!(
         failed.code != 0 && failed.stderr.contains("gave up after 3 reschedules"),
         "{}",
@@ -2078,9 +2077,9 @@ fn an_input_fetch_that_fails_is_given_back_not_rebuilt() {
     assert!(!last.contains("farm lacks"), "{last}");
     assert_eq!(holders(&inp), [WORKER1]);
     // nix shuns a cache for 60 s on a connection a download from it failed
-    // on, and worker1's daemon keeps those connections: their queries fail
-    // until then. Leave the farm as the next tests expect it.
-    std::thread::sleep(std::time::Duration::from_secs(65).saturating_sub(failed_at.elapsed()));
+    // on, and worker1's daemon keeps those connections: a fresh daemon opens
+    // fresh ones, as the next tests expect.
+    succeed(WORKER1, &["systemctl", "restart", "nix-grpc-daemon.service"]);
 }
 
 #[test]
