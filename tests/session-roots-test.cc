@@ -565,6 +565,20 @@ void aSessionOpenedMeanwhileEvictsNone(const Fixture & fixture)
     assert(worker.stillHolds("a") && worker.stillHolds("s"));
 }
 
+// A live session whose directory went behind the daemon's back ends at the
+// next expiry, and no longer keeps the daemon up.
+void aRemovedSessionEndsAtTheNextExpiry(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const dir = fixture.dir / "removed";
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now);
+    roots.hold("removed", {fixture.add("removed")}, Hold::queried, now);
+    roots.hold("live", {fixture.add("removed-live")}, Hold::queried, now);
+    std::filesystem::remove_all(dir / SessionRoots::nameOf("removed"));
+    assert(roots.expire(now) == 1);
+    assert(roots.size() == 1);
+}
+
 auto run() -> int
 {
     nix::initLibStore();
@@ -594,6 +608,7 @@ auto run() -> int
     // hold would wait on that lock forever.
     aSessionThatCannotOpenEvictsNone(fixture);
     aSessionOpenedMeanwhileEvictsNone(fixture);
+    aRemovedSessionEndsAtTheNextExpiry(fixture);
     return EXIT_SUCCESS;
 }
 

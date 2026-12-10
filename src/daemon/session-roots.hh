@@ -140,21 +140,31 @@ public:
             found->second.last = now;
             found->second.seen = stamp;
             found->second.keeps = found->second.keeps || why == Hold::kept;
+            ++found->second.holding;
         }
         // Not under mutex_: a removal waits for this lock under it.
         auto const dir = dir_ / name;
-        WallClock::time_point seen;
-        {
+        std::optional<WallClock::time_point> seen;
+        auto const done = [&] -> void {
+            absl::MutexLock const lock(mutex_);
+            if (auto const found = held_.find(name); found != held_.end()) {
+                found->second.holding -= found->second.holding > 0 ? 1 : 0;
+                if (seen && found->second.seen == stamp) {
+                    found->second.seen = *seen;
+                }
+            }
+        };
+        try {
             auto const locked = lockForHold(dir);
             auto const links = link(dir, paths, why, *store);
             std::filesystem::last_write_time(dir, stamp);
             seen = std::filesystem::last_write_time(dir); // as the filesystem keeps it
             registerLinks(links, paths, *store);
+        } catch (...) {
+            done();
+            throw;
         }
-        absl::MutexLock const lock(mutex_);
-        if (auto const found = held_.find(name); found != held_.end() && found->second.seen == stamp) {
-            found->second.seen = seen;
-        }
+        done();
     }
 
     // A running GC read the indirect roots when it started (nix 7dc6d7f2
@@ -251,6 +261,7 @@ private:
         // means another generation held the session since (takeover.hh).
         WallClock::time_point seen;
         bool keeps = false; // held an upload or a build, not only what queries answered
+        unsigned holding = 0; // holds under way, whose directory may not be made yet
     };
 
     // Not a store path's name, which starts with its hash and a dash.
@@ -435,6 +446,14 @@ private:
         size_t ended = 0;
         for (auto it = held_.begin(); it != held_.end();) {
             if (now - it->second.last < ttl_) {
+                // Its directory removed behind our back, with no hold making
+                // it: the session ended there, and holds nothing.
+                struct stat named{};
+                if (it->second.holding == 0 && ::stat((dir_ / it->first).c_str(), &named) != 0 && errno == ENOENT) {
+                    it = held_.erase(it);
+                    ++ended;
+                    continue;
+                }
                 ++it;
                 continue;
             }
