@@ -4,7 +4,7 @@ appends every byte the clients send to OUT.
 With a store path's name in pause, next to OUT, an AddIndirectRoot of a
 session's link to that path (src/daemon/session-roots.hh) goes on for the
 first session that asks; another session's waits until the file is gone, and
-paused says one waits."""
+paused says one waits. With "all" after the name, every session's waits."""
 
 import os
 import socket
@@ -23,7 +23,7 @@ def hold(data):
     pause = os.path.join(control, "pause")
     try:
         with open(pause) as f:
-            name = f.read().strip()
+            name, _, every = f.read().strip().partition(" ")
     except FileNotFoundError:
         return
     at = data.find(ADD_INDIRECT_ROOT)
@@ -34,13 +34,14 @@ def hold(data):
     session = data[:end].rsplit(b"/", 1)[-1]
     passed = os.path.join(control, "passed")
     with lock:
-        if not os.path.exists(passed):
-            with open(passed, "wb") as f:
-                f.write(session)
-            return
-        with open(passed, "rb") as f:
-            if f.read() == session:
+        if every != "all":
+            if not os.path.exists(passed):
+                with open(passed, "wb") as f:
+                    f.write(session)
                 return
+            with open(passed, "rb") as f:
+                if f.read() == session:
+                    return
     open(os.path.join(control, "paused"), "w").close()
     while os.path.exists(pause):
         time.sleep(0.1)

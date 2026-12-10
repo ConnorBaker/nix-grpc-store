@@ -149,30 +149,6 @@ done | sort -n"#,
     .collect()
 }
 
-/// The nix-daemon processes that serve the node's connections, its shared
-/// pool among them, other than the one that runs `tag`'s slow build.
-fn served(tag: &str) -> Vec<String> {
-    succeed(&[
-        "bash",
-        "-c",
-        r#"set -o pipefail
-d=$(systemctl show -P MainPID nix-grpc-daemon-mtls.service)
-b=$(pgrep -f "$1" | head -n1); anc=" $d "; p=${b:-1}
-while [ "$p" -gt 1 ]; do anc="$anc$p "; p=$(awk '/^PPid:/{print $2}' /proc/$p/status); done
-ss -xpn | awk -v ours="pid=$d," '
-  match($0, /pid=[0-9]+/) { pid = substr($0, RSTART + 4, RLENGTH - 4)
-    if (index($0, "\"nix-daemon\"")) { line[NR] = pid; local[NR] = $6 }
-    if (index($0, ours)) theirs[$8] = 1 }
-  END { for (i = 1; i <= NR; i++) if ((i in line) && (local[i] in theirs)) print line[i] }' | sort -un |
-while read -r pid; do case "$anc" in *" $pid "*) ;; *) echo "$pid" ;; esac; done"#,
-        "sh",
-        &slow(tag),
-    ])
-    .split_whitespace()
-    .map(String::from)
-    .collect()
-}
-
 /// Ends the sessions whose links root `path`, as their expiry would.
 fn unlink_sessions(path: &str) {
     succeed(&[
@@ -257,27 +233,40 @@ fn a_floating_output_the_gc_took_before_it_was_rooted_is_given_back() {
 
 /// The builder holds a floating output for the client's session, through
 /// its shared pool, while the build RPC's root connection still roots it:
-/// with every other nix-daemon connection stopped, the hold waits, and the GC
-/// still cannot take the output.
+/// with the hold's indirect root held back at the relay, the GC still cannot
+/// take the output.
 #[test]
 fn a_floating_output_is_rooted_until_it_is_held() {
-    wait_for_unit(UNIT);
+    wait_for_unit(PAUSED_UNIT);
     write_expr();
     let out = ca_path("floating-slow-gap", "slow-gap");
-    let dep = succeed(&["nix", "eval", "--raw", "-f", EXPR, "dep.outPath", "--argstr", "tag", "gap"]);
-    spawn_slow("floating-gap", CLIENT_STORE, "gap");
+    let _ends = Ends("floating-gap", "gap");
+    spawn_paused("floating-gap", CLIENT_STORE, "gap");
+    retry(&[(MACHINE, "floating-gap")], "the slow build runs", || {
+        run(&["pgrep", "-f", &slow("gap")]).code == 0
+    });
     {
-        // The root connection roots the build's input and names no derivation.
-        let root = connections("gap", &dep);
-        assert!(!root.is_empty(), "no root connection");
-        let stopped = Stopped::new(served("gap").into_iter().filter(|p| !root.contains(p)).collect());
+        let _paused = Paused::every(&out);
         succeed(&["pkill", "-f", &slow("gap")]);
-        stopped.wait_request();
+        retry(&[(MACHINE, "floating-gap")], "the hold waits", || {
+            run(&["test", "-e", &format!("{PAUSE}/paused")]).code == 0
+        });
         let gc = run(&["nix", "store", "delete", &out]);
         assert_ne!(gc.code, 0, "the GC took {out}: {}", gc.combined());
         assert!(gc.combined().contains("still alive"), "{}", gc.combined());
     }
     finish_slow("floating-gap", CLIENT_STORE, "gap", &out);
+}
+
+/// `tag`'s slow build and its unit end when this is dropped, also when the
+/// test failed: a build left running would hold the node's slot for the next.
+struct Ends(&'static str, &'static str);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        run(&["pkill", "-f", &slow(self.1)]);
+        run(&["systemctl", "stop", self.0]);
+    }
 }
 
 /// Two clients build the same floating derivation at once: the second
@@ -330,6 +319,11 @@ impl Paused {
         let name = out.trim_start_matches("/nix/store/");
         succeed(&["sh", "-c", r#"rm -f "$1/passed" "$1/paused" && printf %s "$2" > "$1/pause""#, "sh", PAUSE, name]);
         Paused
+    }
+
+    /// Holds back every session's indirect root for `out`.
+    fn every(out: &str) -> Self {
+        Self::new(&format!("{out} all"))
     }
 }
 
