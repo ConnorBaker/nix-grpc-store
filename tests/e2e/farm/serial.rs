@@ -1113,16 +1113,17 @@ impl Drop for NoLogDir {
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
 /// free space that `minFree` looks at does not show it.
-struct NoInodes(String);
+struct NoInodes;
+
+const NO_INODES: &str = "/nix/.rw-store/noinodes";
 
 impl NoInodes {
+    // Empty files use up the free inodes of the disk under the store; the
+    // last ones fail once none are left.
     fn new() -> Self {
-        let df = succeed(WORKER2, &["df", "--output=itotal,iused", "/nix/.rw-store"]);
-        let mut cols = df.lines().last().unwrap().split_whitespace().map(String::from);
-        let (total, used) = (cols.next().unwrap(), cols.next().unwrap());
-        let opts = format!("remount,nr_inodes={used}");
-        succeed(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
-        let guard = NoInodes(total);
+        let fill = r#"mkdir "$1" && cd "$1" && seq "$(stat -f -c %d /nix/.rw-store)" | xargs touch 2>/dev/null; true"#;
+        succeed(WORKER2, &["sh", "-c", fill, "sh", NO_INODES]);
+        let guard = NoInodes;
         let out = fail(WORKER2, &["touch", "/nix/.rw-store/probe"]);
         assert!(out.contains("No space left on device"), "{out}");
         guard
@@ -1131,8 +1132,7 @@ impl NoInodes {
 
 impl Drop for NoInodes {
     fn drop(&mut self) {
-        let opts = format!("remount,nr_inodes={}", self.0);
-        run(WORKER2, &["mount", "-o", &opts, "/nix/.rw-store"]);
+        run(WORKER2, &["rm", "-rf", NO_INODES]);
     }
 }
 
