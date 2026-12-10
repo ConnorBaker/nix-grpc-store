@@ -2266,9 +2266,26 @@ fn sighup_rereads_nix_max_jobs_and_the_scheduler_counts_it() {
     let (pid0, own0, total0, lines0) = (pid(), own(), total(), lines());
     write_file(WORKER1, conf, &format!("max-jobs = {}", own0 + 3));
     hup("event=max_jobs from=");
-    within(STEP_SECS, "the scheduler counts worker1's new slots", || {
-        own() == own0 + 3 && total() == total0 + 3
-    });
+    // As within(), saying what was counted if not.
+    let counted = || own() == own0 + 3 && total() == total0 + 3;
+    for _ in 0..STEP_SECS * 2 {
+        if counted() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !counted() {
+        let slots: Vec<String> = worker_metrics(leader())
+            .into_iter()
+            .filter(|l| l.starts_with("nix_grpc_sched_system") && l.contains(r#"kind="slots""#))
+            .collect();
+        panic!(
+            "not within {STEP_SECS}s: the scheduler counts worker1's new slots: own {} (was {own0}), total {} (was {total0}); the leader's:\n{}",
+            own(),
+            total(),
+            slots.join("\n")
+        );
+    }
     // A value nix refuses changes nothing worker1 offers. Its nix-daemon
     // reads the file too and refuses every connection: the local-daemon
     // probe marks worker1 unavailable, and the scheduler counts none of its
