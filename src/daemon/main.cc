@@ -1207,7 +1207,10 @@ public:
             }
         } catch (nix::Error & err) {
             if (!noRoomFor(localStore, drvPath, err)) {
-                return {grpc::StatusCode::NOT_FOUND, "missing: " + localStore.printStorePath(drvPath)};
+                return {
+                    grpc::StatusCode::NOT_FOUND,
+                    "missing: " + localStore.printStorePath(drvPath) + ": " +
+                        nix::filterANSIEscapes(err.info().msg.str(), true)};
             }
             if (expected) {
                 builder.finished(
