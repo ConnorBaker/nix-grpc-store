@@ -172,6 +172,15 @@ void testCache(Suite & tst, const std::string & base, const std::string & mock)
     tst.check(have == std::unordered_set<std::string>{"aaaa.narinfo", "bbbb.narinfo"}, "published paths are held");
     tst.check(cache.holds({}).empty(), "empty query, no request");
 
+    cache.publish({"/nix/store/lostnar-foo"});
+    auto const withCacheUrl = [&](const std::string & cacheUrl) -> nixgrpc::Cache {
+        return nixgrpc::Cache({.url = base + "/", .cacheUrl = cacheUrl, .tokenFile = tokenFile});
+    };
+    auto plain = withCacheUrl(base);
+    tst.check(!plain.lost("aaaa") && plain.lost("lostnar") && !plain.lost("cccc"), "only a held path without its NAR is lost");
+    tst.check(!withCacheUrl(base + "?priority=10").lost("aaaa"), "substituter parameters are not part of the object URL");
+    tst.check(withCacheUrl(base + "/redirect").lost("lostnar"), "a redirecting cache is followed");
+
     // What a builder tells the scheduler of its publishes.
     std::string said;
     cache.onPublished([&](bool works) -> void { said += works ? "worked " : "failed "; });

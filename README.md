@@ -479,11 +479,10 @@ the report and the scheduler's log show only its first 8 characters.
   * `--niks3 URL [--niks3-cache-url URL] [--niks3-token-file FILE] [--niks3-client-cert FILE --niks3-client-key FILE] [--niks3-push CMD]`
     publishes build outputs and uploads to a niks3 cache. The daemon
     authenticates with a bearer token, a client certificate (defaults to
-    `--tls-cert/--tls-key`), or both. `--niks3-cache-url` is the cache as
-    nodes substitute from it. With it, a builder names an input it cannot
-    get only if the cache lost it (niks3 says it holds it, but the
-    bucket has no narinfo for it or its NAR answers 404), so the client
-    builds it; see [docs/farm.md](docs/farm.md).
+    `--tls-cert/--tls-key`), or both. `--niks3-cache-url` is the URL
+    nodes substitute from. With it, a failed input fetch is retried on
+    another builder, and the input is rebuilt only if the cache has lost
+    it. See [docs/farm.md](docs/farm.md).
   * `--session-ttl SECS` is how long a client's session keeps the paths
     it was told are present, uploaded or built from the garbage collector
     after its last call, at least 1, 3600 by default.

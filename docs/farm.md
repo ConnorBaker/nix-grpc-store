@@ -60,13 +60,11 @@ input too, without the scheduler's cache lookup, before it asks for the
 build again. The builder that makes it publishes it with niks3 checking
 the bucket, not its database (`--verify-s3-integrity`). Any client that
 may build can ask for that check (header `x-nix-cache-lost`); it costs
-an S3 lookup per object of the outputs' closure. A builder with niks3 and
-`--niks3-cache-url` names an input only if the cache lost it: niks3 says
-it holds the input, but the bucket has no narinfo for it or its NAR
-answers 404. Any other failure to get an input, such as a cache that did
-not answer or an input niks3 does not list, sends the client to the
-scheduler again, up to its `reschedule-retries`, without a build of the
-input. A builder whose own disk is full gives the build back unnamed,
+an S3 lookup per object of the outputs' closure. With niks3 and
+`--niks3-cache-url` a builder names an input only if the cache has lost
+it: niks3 lists it, but its narinfo or NAR returns 404. After any other
+fetch failure the client asks the scheduler for another builder, up to
+`reschedule-retries` times, without a build of the input. A builder whose own disk is full gives the build back unnamed,
 as another builder may have room; it still names an input the cache
 lost, which no builder can get.
 
@@ -529,10 +527,9 @@ systemd stops the unit and the old one's builds go with it. `stop` and
 first reload after an upgrade from a daemon without takeovers: its main
 process offers none, so the reload sends it SIGTERM as it did before.
 
-**Upgrade the module or the chart.** Both pass the daemon
-`--niks3-cache-url` (from `niks3.cacheUrl`, the chart's `niks3.cacheURL`). A
-`nix-grpc-daemon` older than that flag exits on it, so deploy the
-package with the module or chart it came with, not behind it.
+**Upgrade the module or the chart.** Both now pass `--niks3-cache-url`
+to the daemon. An older `nix-grpc-daemon` does not know the flag and
+exits, so upgrade the package together with the module or chart.
 
 After a takeover, a client that does not send `Want.running_on` Wants
 again the builds it runs through the old process, and leaves alone the

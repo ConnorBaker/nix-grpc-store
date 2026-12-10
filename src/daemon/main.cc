@@ -869,11 +869,8 @@ public:
         return targets;
     }
 
-    // nix found no substitute for `path` (its error `err` says so), and the
-    // cache lost it (Cache::lost). nix's error reads the same whether no
-    // substituter had the path, its NAR was gone or the NAR download failed,
-    // so the cache is asked. An error from a cache that did not answer, or
-    // from our nix-daemon, is not this, nor is a path niks3 does not list.
+    // nix reports a missing substitute the same way whether the NAR is gone
+    // or its download failed, so ask the cache which it was.
     [[nodiscard]] auto cacheLost(const nix::StorePath & path, const nix::Error & err) -> bool
     {
         auto const what = std::string_view(err.what());
@@ -922,8 +919,7 @@ public:
     }
 
     // Inputs may have been uploaded to, or built on, another worker. On
-    // failure, `missing` names the input if the cache lost it, or if this
-    // node has no cache that can tell (Cache::tellsLost).
+    // failure, `missing` is the input the client should rebuild, if any.
     auto gatherInputs(
         nix::Store & localStore,
         const nix::BasicDerivation & drv,
@@ -971,12 +967,10 @@ public:
                 return noSpace(err.what());
             }
             metrics.event("input_not_substitutable");
-            // No worker can get an input the cache lost: named, the client
-            // builds it. Past a cache or nix-daemon that failed, another
-            // worker may: unnamed, the client asks the scheduler for one, up
-            // to its reschedule-retries. Without a cache that can tell, any
-            // input not got is named: else one the GC took after the client
-            // planned is never built.
+            // Only ask for a rebuild if the cache lost the input; another
+            // worker may still fetch it after a transient failure. Without
+            // a cache to ask, always rebuild, or an input the GC took after
+            // planning would never come back.
             if (lost) {
                 metrics.event("input_lost");
             }

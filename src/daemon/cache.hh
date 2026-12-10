@@ -50,7 +50,8 @@ class Cache
             : client(cfg)
             , push(cfg.pushArgv)
             , verifyingPush(withVerify(cfg.pushArgv))
-            , cacheUrl(cfg.cacheUrl)
+            // A substituter URL may carry ?parameters.
+            , cacheUrl(cfg.cacheUrl.substr(0, cfg.cacheUrl.find('?')))
         {
             while (cacheUrl.ends_with('/')) {
                 cacheUrl.pop_back();
@@ -140,24 +141,20 @@ public:
         published = std::move(went);
     }
 
-    // The cache URL lost() asks, if niks3 and its cache URL are configured.
     [[nodiscard]] auto lostUrl() const -> const std::string *
     {
         return remote && !remote->cacheUrl.empty() ? &remote->cacheUrl : nullptr;
     }
 
-    // Whether lost() can tell.
+    // Whether lost() can give an answer.
     [[nodiscard]] auto tellsLost() const -> bool
     {
         return lostUrl() != nullptr;
     }
 
-    // Whether the cache lost the path whose hash part is `hashPart`: niks3
-    // says it can serve it (holds), and the bucket has no narinfo for it, or
-    // the narinfo's NAR answers 404. False for a path niks3 does not list,
-    // such as one only another substituter offers, when the cache did not
-    // answer either way, and without --niks3-cache-url. Throws on transport
-    // errors.
+    // True if niks3 lists the path but its narinfo or NAR returns 404.
+    // False if niks3 does not list it or the cache gave no clear answer.
+    // Throws on transport errors.
     [[nodiscard]] auto lost(std::string_view hashPart) -> bool
     {
         constexpr long notFound = 404;
@@ -171,6 +168,7 @@ public:
             return false;
         }
         http::Call narinfo(cacheUrl + "/" + key, "", std::nullopt);
+        narinfo.opt(CURLOPT_FOLLOWLOCATION, 1L);
         auto const status = narinfo.perform();
         if (status == notFound) {
             return true;
@@ -184,6 +182,7 @@ public:
             if (field.starts_with(urlField)) {
                 http::Call nar(cacheUrl + "/" + std::string(field.substr(urlField.size())), "", std::nullopt);
                 nar.opt(CURLOPT_NOBODY, 1L);
+                nar.opt(CURLOPT_FOLLOWLOCATION, 1L);
                 return nar.perform() == notFound;
             }
         }
