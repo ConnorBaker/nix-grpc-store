@@ -256,10 +256,10 @@ private:
     // Not a store path's name, which starts with its hash and a dash.
     static constexpr std::string_view keepsMarker = "keeps";
 
-    // `fd`'s flock, waiting for it; signals do not end the wait.
-    static void flockWaiting(int fd, int operation, const std::filesystem::path & dir)
+    // `opened`'s flock, waiting for it; signals do not end the wait.
+    static void flockWaiting(int opened, int operation, const std::filesystem::path & dir)
     {
-        while (::flock(fd, operation) != 0) {
+        while (::flock(opened, operation) != 0) {
             if (errno != EINTR) {
                 throw nix::SysError("locking '%s'", dir.string());
             }

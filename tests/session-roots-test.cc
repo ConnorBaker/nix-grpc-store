@@ -321,7 +321,7 @@ void aRemovalWaitsForAnOlderGenerationsHold(const Fixture & fixture)
     }
     // The hold ends: its mtime, then the lock. Without the lock the removal
     // came first, and the directory is gone.
-    std::error_code gone;
+    std::error_code gone; // NOLINT(misc-include-cleaner): <filesystem> declares the overload that takes it.
     std::filesystem::last_write_time(session, SessionRoots::WallClock::now(), gone);
     static_cast<void>(::flock(held.get(), LOCK_UN));
     expiry.join();
