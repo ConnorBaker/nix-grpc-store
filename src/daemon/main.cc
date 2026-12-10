@@ -896,7 +896,13 @@ public:
             return false;
         }
         const auto & inputs = nixcompat::drvInputs(drv);
-        auto const local = localStore.queryValidPaths(inputs);
+        nix::StorePathSet local;
+        try {
+            local = localStore.queryValidPaths(inputs);
+        } catch (nix::Error &) {
+            // The full disk can fail this query too; the drv is still given back.
+            return false;
+        }
         for (const auto & input : inputs) {
             if (local.contains(input)) {
                 continue;
