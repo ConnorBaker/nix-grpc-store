@@ -971,6 +971,10 @@ kill -CONT $worker
 wait $gc || true
 copied=0; wait $copy || copied=$?
 lost=$(xargs nix-store --check-validity --print-invalid < $dir/paths | wc -l)
+# The session ends, as at its expiry: its links, a file per path, would
+# hold the node's disk for the tests after this one.
+sessions=$({ nix-store -q --roots "$(head -n 1 $dir/paths)" | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^/]*' || true; } | sort -u)
+[ -z "$sessions" ] || rm -rf $sessions
 echo "polls=$polls tries=$tries clear=$clear held=$held waits=$waits copy=$copied lost=$lost deleted=$(awk '/store paths deleted/ { n += $1 } END { print n + 0 }' $dir/delete.out)"
 "#;
     let store = store();

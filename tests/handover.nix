@@ -73,6 +73,12 @@ pkgs.testers.runNixOSTest {
       imports = [ module ];
 
       virtualisation.memorySize = 2048;
+      # A session holds each path with two files on this disk, its link and
+      # the link's gcroots/auto registration: tests/e2e/handover.rs's gc race
+      # holds PATHS = 40000, so 80000 inodes. mkfs.ext4's default ratio, one
+      # inode per 16 KiB, gives 64 per MiB: the default 1024 MiB has 65536.
+      # 3072 MiB has 196608, the 80000 plus more than the default's count.
+      virtualisation.diskSize = 3072;
       virtualisation.cores = 2;
 
       nix.package = nixPkgs.nix-everything;
