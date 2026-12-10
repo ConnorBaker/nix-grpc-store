@@ -1797,6 +1797,8 @@ impl Drop for NoCache {
 /// of space, as when the cache cannot tell. A hold needs new inodes, so the
 /// disk fills only once the client's plan has queried (and held) with room:
 /// a slow build takes worker2's one slot, and the job waits in the queue.
+/// Then worker2 gets a second slot (its nix.conf includes the file written
+/// here), and the slow build keeps running: ending it would free inodes.
 #[test]
 fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     farm_ready();
@@ -1815,7 +1817,19 @@ fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
         "systemd-run", "--unit", slot.as_str(), "nix", "build", "--store", envoy.as_str(), "--eval-store", "auto", "-f",
         slow.as_str(), "--argstr", "tag", slot.as_str(), "--arg", "features", r#"["w2"]"#,
     ];
+    // Ends the slow build and takes worker2's second slot away, also when
+    // the test fails.
+    struct Slot(String);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            run(WORKER2, &["rm", "-f", "/run/nix-max-jobs.conf"]);
+            run(WORKER2, &["systemctl", "kill", "--kill-whom=main", "--signal=SIGHUP", UNIT]);
+            run(CLIENT, &["systemctl", "stop", &self.0]);
+            release_slow();
+        }
+    }
     succeed(CLIENT, &cmd);
+    let _slot = Slot(slot.clone());
     retry(&[(CLIENT, slot.as_str())], "worker2 runs the slow build", || building().contains(&WORKER2));
     spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
     retry(&[(CLIENT, unit.as_str())], "the job waits for worker2", || {
@@ -1825,8 +1839,11 @@ fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     let nocache = NoCache::new();
     let builds = || journal_count(WORKER2, UNIT, "event=rpc_start method=BuildDerivation");
     let builds0 = builds();
-    run(CLIENT, &["systemctl", "stop", &slot]);
-    release_slow();
+    let slots = gauge(WORKER2, "nix_grpc_build_slots");
+    write_file(WORKER2, "/run/nix-max-jobs.conf", &format!("max-jobs = {}", slots + 1));
+    let reloads = journal_count(WORKER2, UNIT, "event=max_jobs from=");
+    succeed(WORKER2, &["systemctl", "kill", "--kill-whom=main", "--signal=SIGHUP", UNIT]);
+    wait_journal_above(WORKER2, UNIT, "event=max_jobs from=", reloads, &[UNIT]);
     // Until the client hears worker2 is out of space or worker2 names the
     // input, whichever comes first; the build ending first fails the test.
     let answered = || journal(CLIENT, &unit).contains("out of space") || lost() > lost0;

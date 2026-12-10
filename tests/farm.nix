@@ -256,6 +256,8 @@ pkgs.testers.runNixOSTest {
       testCerts.certs.worker2 = cert "worker-2" "DNS:worker2,DNS:lb,IP:${ip.worker2},URI:spiffe://farm.test/worker/2";
       # Pins a build to worker2, like vip does for worker1.
       nix.settings.system-features = [ "w2" ];
+      # Rewritten under the running daemon by the full-worker e2e test.
+      nix.extraOptions = "!include /run/nix-max-jobs.conf";
       services.nix-grpc-daemon.extraSystems = [ "riscv64-linux" ];
       # Absent at first, then written by the machines subtest.
       services.nix-grpc-daemon.machinesFile = "/run/nix-grpc-machines.json";
