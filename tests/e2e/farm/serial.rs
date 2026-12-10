@@ -1794,7 +1794,9 @@ impl Drop for NoCache {
 }
 
 /// A full worker that cannot ask the cache names no input: it answers out
-/// of space, as when the cache cannot tell.
+/// of space, as when the cache cannot tell. A hold needs new inodes, so the
+/// disk fills only once the client's plan has queried (and held) with room:
+/// a slow build takes worker2's one slot, and the job waits in the queue.
 #[test]
 fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     farm_ready();
@@ -1806,18 +1808,36 @@ fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     let unit = format!("build-{tag}");
     let drv = instantiate("job", tag, &["--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", r#"["w2"]"#]);
     succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER2), &drv]);
+    let slot = format!("{tag}-slot");
+    let slow = expr("SLOW");
+    let envoy = envoy();
+    let cmd = [
+        "systemd-run", "--unit", slot.as_str(), "nix", "build", "--store", envoy.as_str(), "--eval-store", "auto", "-f",
+        slow.as_str(), "--argstr", "tag", slot.as_str(), "--arg", "features", r#"["w2"]"#,
+    ];
+    succeed(CLIENT, &cmd);
+    retry(&[(CLIENT, slot.as_str())], "worker2 runs the slow build", || building().contains(&WORKER2));
+    spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
+    retry(&[(CLIENT, unit.as_str())], "the job waits for worker2", || {
+        gauge_sum(leader(), r#"kind="queued""#) >= 1
+    });
     let full = NoInodes::new();
     let nocache = NoCache::new();
-    spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
+    let builds = || journal_count(WORKER2, UNIT, "event=rpc_start method=BuildDerivation");
+    let builds0 = builds();
+    run(CLIENT, &["systemctl", "stop", &slot]);
+    release_slow();
     // Until the client hears worker2 is out of space or worker2 names the
     // input, whichever comes first; the build ending first fails the test.
     let answered = || journal(CLIENT, &unit).contains("out of space") || lost() > lost0;
     retry(&[(CLIENT, unit.as_str())], "worker2 out of space, or the input named", answered);
     let named = lost() > lost0;
+    let reached = builds() > builds0;
     let out = journal(CLIENT, &unit);
     run(CLIENT, &["systemctl", "stop", &unit]);
     drop(nocache);
     drop(full);
+    assert!(reached, "worker2 never got the build on its full disk, so this proves nothing\n{out}");
     assert!(!named, "worker2 named {inp} without a cache to ask\n{out}");
     assert!(out.contains("out of space"), "{out}");
 }
