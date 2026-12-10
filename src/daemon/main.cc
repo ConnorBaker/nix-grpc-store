@@ -889,6 +889,38 @@ public:
         }
     }
 
+    // A full disk may fail before any fetch, but no worker can get an input
+    // the cache lost: asked directly, the first one not here is named in
+    // `missing`, as a failed fetch of it would be. Only inputs not here are
+    // asked about; a cache that does not answer names none.
+    auto namesLost(nix::Store & localStore, const nix::BasicDerivation & drv, std::string & missing) -> bool
+    {
+        if (!coord.cache.tellsLost()) {
+            return false;
+        }
+        const auto & inputs = nixcompat::drvInputs(drv);
+        auto const local = localStore.queryValidPaths(inputs);
+        for (const auto & input : inputs) {
+            if (local.contains(input)) {
+                continue;
+            }
+            try {
+                if (!coord.cache.lost(input.hashPart())) {
+                    continue;
+                }
+            } catch (std::exception & lookup) {
+                nixgrpc::logLine(
+                    nixgrpc::LogLevel::info, {{"event", "cache_lookup_failed"}, {"error", lookup.what()}});
+                return false;
+            }
+            metrics.event("input_not_substitutable");
+            metrics.event("input_lost");
+            missing = localStore.printStorePath(input);
+            return true;
+        }
+        return false;
+    }
+
     // Inputs may have been uploaded to, or built on, another worker. On
     // failure, `missing` names the input if the cache lost it, or if this
     // node has no cache that can tell (Cache::tellsLost).
@@ -933,6 +965,9 @@ public:
             // (or a free inode) it is this node's disk, not the input:
             // another worker may have room.
             if (!lost && (fetching ? noRoomFor(localStore, *fetching, err) : full(err))) {
+                if (namesLost(localStore, drv, missing)) {
+                    return {grpc::StatusCode::FAILED_PRECONDITION, workerName + ": input not substitutable: " + err.what()};
+                }
                 return noSpace(err.what());
             }
             metrics.event("input_not_substitutable");
@@ -1160,7 +1195,7 @@ public:
 
     // This node's disk failed before build() took the drv: give it back, so
     // another builder may take it. A drv already running here is its owner's.
-    void giveBackForDisk(const nix::StorePath & drvPath, uint64_t assignId) const
+    void giveBackForDisk(const nix::StorePath & drvPath, uint64_t assignId, nix::remote::Done::Reason reason) const
     {
         auto const drvName = std::string(drvPath.to_string());
         if (!coord.builder) {
@@ -1171,7 +1206,7 @@ public:
             return;
         }
         if (auto const adm = coord.builder->admit(drvName); adm && !adm->attach) {
-            coord.builder->finished(drvName, nix::remote::Done::GIVEN_BACK, {}, {}, nix::remote::Done::TRANSIENT_FAILURE);
+            coord.builder->finished(drvName, nix::remote::Done::GIVEN_BACK, {}, {}, reason);
         }
     }
 
@@ -1425,9 +1460,16 @@ public:
             try {
                 holdForSession(rpc, held, nixgrpc::SessionRoots::Hold::kept);
             } catch (nix::Error & err) {
-                if (full(err)) {
-                    giveBackForDisk(drvPath, request->assign_id());
+                if (!full(err)) {
+                    throw;
                 }
+                std::string missing;
+                if (namesLost(*localStore, drv, missing)) {
+                    giveBackForDisk(drvPath, request->assign_id(), nix::remote::Done::INPUT_UNAVAILABLE);
+                    context->AddTrailingMetadata("x-nix-missing-input", missing);
+                    return {grpc::StatusCode::FAILED_PRECONDITION, workerName + ": input not substitutable: " + err.what()};
+                }
+                giveBackForDisk(drvPath, request->assign_id(), nix::remote::Done::TRANSIENT_FAILURE);
                 throw;
             }
 

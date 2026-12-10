@@ -1760,6 +1760,64 @@ fn a_full_worker_names_an_input_the_cache_lost() {
     assert!(named, "the full worker2 gave {inp} back unnamed\n{}", journal(CLIENT, &unit));
 }
 
+/// Until this is dropped, worker2 reaches no cache (port 5751).
+struct NoCache;
+
+impl NoCache {
+    fn new() -> Self {
+        for tables in ["iptables", "ip6tables"] {
+            succeed(WORKER2, &Self::rule(tables, "-I"));
+        }
+        NoCache
+    }
+
+    fn rule<'a>(tables: &'a str, op: &'a str) -> Vec<&'a str> {
+        vec![tables, op, "OUTPUT", "-p", "tcp", "--dport", "5751", "-j", "REJECT", "--reject-with", "tcp-reset"]
+    }
+}
+
+impl Drop for NoCache {
+    fn drop(&mut self) {
+        for tables in ["iptables", "ip6tables"] {
+            run(WORKER2, &Self::rule(tables, "-D"));
+        }
+    }
+}
+
+/// A full worker that cannot ask the cache names no input: it answers out
+/// of space, as when the cache cannot tell.
+#[test]
+fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
+    farm_ready();
+    let tag = "lostnocache";
+    let inp = input_only_in_the_cache(tag, false, false);
+    lose(&format!("{}.narinfo", &inp["/nix/store/".len()..][..32]));
+    let lost = || events(WORKER2, "input_lost");
+    let lost0 = lost();
+    let unit = format!("build-{tag}");
+    let drv = instantiate("job", tag, &["--arg", "features", r#"["vip"]"#, "--arg", "jobFeatures", r#"["w2"]"#]);
+    succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER2), &drv]);
+    let full = NoInodes::new();
+    let nocache = NoCache::new();
+    spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
+    // Until the client hears worker2 is out of space, the build ends, or
+    // three minutes: the assertions below say which.
+    let deadline = Instant::now() + std::time::Duration::from_secs(180);
+    while !journal(CLIENT, &unit).contains("out of space")
+        && unit_state(CLIENT, &unit) == "active"
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let named = lost() > lost0;
+    let out = journal(CLIENT, &unit);
+    run(CLIENT, &["systemctl", "stop", &unit]);
+    drop(nocache);
+    drop(full);
+    assert!(!named, "worker2 named {inp} without a cache to ask\n{out}");
+    assert!(out.contains("out of space"), "{out}");
+}
+
 /// An input whose narinfo the bucket lost, while niks3 still holds it, is
 /// named and built anew.
 #[test]
