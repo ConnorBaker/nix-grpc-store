@@ -1805,15 +1805,9 @@ fn a_full_worker_that_cannot_ask_the_cache_names_no_input() {
     let full = NoInodes::new();
     let nocache = NoCache::new();
     spawn_nix_build(&unit, &["-L", "--no-link", &format!("{drv}^*")]);
-    // Until the client hears worker2 is out of space, the build ends, or
-    // three minutes: the assertions below say which.
-    let deadline = Instant::now() + std::time::Duration::from_secs(180);
-    while !journal(CLIENT, &unit).contains("out of space")
-        && unit_state(CLIENT, &unit) == "active"
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
+    // Until the client hears worker2 is out of space; the build ending
+    // first fails the test.
+    wait_journal_above(CLIENT, &unit, "out of space", 0, &[&unit]);
     let named = lost() > lost0;
     let out = journal(CLIENT, &unit);
     run(CLIENT, &["systemctl", "stop", &unit]);
