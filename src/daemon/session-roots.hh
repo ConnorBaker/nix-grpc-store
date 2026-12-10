@@ -338,12 +338,29 @@ private:
         if (roots == nullptr) {
             return;
         }
-        // On every hold, so a link whose registration failed gets it later.
+        // Unless registered already: each registration makes a new symlink
+        // and renames it over the old (nix indirect-root-store.cc makeSymlink),
+        // so it needs a free inode even then. A link whose registration
+        // failed, or whose entry names another link, is registered again.
         // The nix-daemon's GC drops the registration once the link is gone.
         for (const auto & link : links) {
-            roots->addIndirectRoot(link);
+            if (!registered(link)) {
+                roots->addIndirectRoot(link);
+            }
         }
         tellRunningGc(paths, store);
+    }
+
+    // Whether the nix-daemon's gcroots/auto entry for `link` names it (nix
+    // gc.cc addIndirectRoot). The state directory is the GC socket's.
+    [[nodiscard]] auto registered(const std::filesystem::path & link) const -> bool
+    {
+        auto const hash = nix::hashString(nix::HashAlgorithm::SHA1, link.string());
+        auto const entry =
+            gcSocket_.parent_path().parent_path() / "gcroots" / "auto" / hash.to_string(nix::HashFormat::Nix32, false);
+        std::error_code error;
+        auto const target = std::filesystem::read_symlink(entry, error);
+        return !error && target == link;
     }
 
     // How long ago `mtime` was, at most `ttl`.

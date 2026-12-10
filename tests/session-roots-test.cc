@@ -3,6 +3,7 @@
 // directory, collected by Nix's own GC. At the cap, sessions go in eviction
 // order (Hold), against a store without a GC.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -579,6 +580,36 @@ void aRemovedSessionEndsAtTheNextExpiry(const Fixture & fixture)
     assert(roots.size() == 1);
 }
 
+// Holding what a session holds already makes no file: on a disk without
+// free inodes, it still succeeds. Nix registers an indirect root by a new
+// symlink renamed over the old, so a registration made again shows as a new
+// inode of its gcroots/auto entry.
+void aRepeatedHoldMakesNoNewFile(const Fixture & fixture)
+{
+    auto const path = fixture.add("repeated");
+    auto const dir = fixture.dir / "repeated";
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), dir);
+    roots.hold("repeated", {path}, Hold::kept);
+    auto const autoDir = fixture.dir / "root" / "nix" / "var" / "nix" / "gcroots" / "auto";
+    auto const session = dir / SessionRoots::nameOf("repeated");
+    auto const files = [&] -> std::vector<std::pair<std::string, ino_t>> {
+        std::vector<std::pair<std::string, ino_t>> found;
+        for (const auto & where : {autoDir, session}) {
+            for (const auto & entry : std::filesystem::directory_iterator(where)) {
+                struct stat info{};
+                int const status = ::lstat(entry.path().c_str(), &info);
+                assert(status == 0);
+                found.emplace_back(entry.path().string(), info.st_ino);
+            }
+        }
+        std::ranges::sort(found);
+        return found;
+    };
+    auto const before = files();
+    roots.hold("repeated", {path}, Hold::kept);
+    assert(files() == before);
+}
+
 auto run() -> int
 {
     nix::initLibStore();
@@ -609,6 +640,7 @@ auto run() -> int
     aSessionThatCannotOpenEvictsNone(fixture);
     aSessionOpenedMeanwhileEvictsNone(fixture);
     aRemovedSessionEndsAtTheNextExpiry(fixture);
+    aRepeatedHoldMakesNoNewFile(fixture);
     return EXIT_SUCCESS;
 }
 
