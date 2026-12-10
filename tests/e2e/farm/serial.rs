@@ -3294,8 +3294,8 @@ impl NoNarinfoCache {
 impl Drop for NoNarinfoCache {
     // Later tests get a pool that can substitute, also after a panic.
     fn drop(&mut self) {
-        run_t(WORKER2, &["umount", "-l", NARINFO_CACHE], 60);
-        run_t(WORKER2, &["systemctl", "restart", "nix-grpc-daemon.service"], 60);
+        run(WORKER2, &["umount", "-l", NARINFO_CACHE]);
+        run(WORKER2, &["systemctl", "restart", "nix-grpc-daemon.service"]);
     }
 }
 
@@ -3330,7 +3330,7 @@ fn a_drv_the_pooled_nix_daemon_cannot_substitute_is_fetched_afresh() {
         ];
         cmd.extend_from_slice(&args);
         cmd.push(attr);
-        run_t(CLIENT, &cmd, 300)
+        run(CLIENT, &cmd)
     };
     let drv = |attr: &str| {
         let mut inst = vec!["nix-instantiate", "-A", attr];

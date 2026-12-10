@@ -103,7 +103,7 @@ pkgs.testers.runNixOSTest {
         # A build's session still roots what it built: drop its link and end
         # the nix-daemon connections, as its expiry would.
         machine.succeed(
-            f"nix-store -q --roots {path} | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*' | xargs -r rm; "
+            f"nix-store -q --roots {path} | {{ grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*' || true; }} | xargs -r rm; "
             f"pids=$(nix-store -q --roots {path} | "
             r"sed -n 's/^{temp:\([0-9]*\)} -> .*/\1/p'); "
             '[ -z "$pids" ] || kill -9 $pids; for p in $pids; do tail --pid=$p -f /dev/null; done'
