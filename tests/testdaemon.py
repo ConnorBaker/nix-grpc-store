@@ -81,14 +81,15 @@ def start(daemon, tmp, *args, wrap=(), greet=False, **popen):
     """The daemon, and the file its log goes to, in a directory of its own
     under `tmp`, which the test removes. Its nix-daemon socket is a path there
     where nothing listens, so a builder in it takes no builds, unless `greet`
-    puts a greeter there."""
+    puts a greeter there. Its session roots go there too (STATE_DIRECTORY)."""
     own = tempfile.mkdtemp(dir=tmp)
     log = os.path.join(own, "daemon.log")
     if greet:
         greeter(os.path.join(own, "nix-daemon"))
     argv = [*wrap, daemon, "--proxy-socket", os.path.join(own, "nix-daemon"), *args]
+    env = {**popen.pop("env", os.environ), "STATE_DIRECTORY": own}
     with open(log, "w") as out:
-        return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, **popen), log
+        return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=env, **popen), log
 
 
 def asleep(pid):

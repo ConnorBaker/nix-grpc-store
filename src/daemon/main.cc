@@ -71,6 +71,7 @@
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
 #include <nix/util/hash.hh>
+#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/repair-flag.hh>
 #include <nix/util/users.hh>
@@ -364,6 +365,17 @@ public:
         sessions.expire();
     }
 
+    [[nodiscard]] auto sessionCount() -> size_t
+    {
+        return sessions.size();
+    }
+
+    // For a takeover, which the sessions directory outlives (takeover.hh).
+    [[nodiscard]] auto sessionRoots() -> nixgrpc::SessionRoots &
+    {
+        return sessions;
+    }
+
     NixRemoteService(
         std::string socketPath,
         std::string storeUri,
@@ -373,7 +385,8 @@ public:
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
         nixgrpc::Coordinator & coord,
-        std::chrono::seconds sessionTtl)
+        std::chrono::seconds sessionTtl,
+        std::filesystem::path sessionsDir)
         : workerName(std::move(workerName))
         , metrics(metrics)
         , idle(idle)
@@ -382,7 +395,11 @@ public:
         , backends{.socketPath = std::move(socketPath)}
         , coord(coord)
         , local(std::move(storeUri))
-        , sessions([this] -> nix::ref<nix::Store> { return local.scoped(); }, sessionTtl)
+        , sessions(
+              [this] -> nix::ref<nix::Store> { return local.shared(); },
+              nixgrpc::SessionRoots::nixGcSocket(),
+              std::move(sessionsDir),
+              sessionTtl)
     {
     }
 
@@ -1466,7 +1483,7 @@ public:
             }
             try {
                 holdForSession(rpc, held, nixgrpc::SessionRoots::Hold::kept);
-            } catch (nix::Error & err) {
+            } catch (std::exception & err) { // also a session link the full disk refused
                 if (!full(err)) {
                     throw;
                 }
@@ -1616,14 +1633,17 @@ namespace takeover = nixgrpc::takeover;
 // only builder: a successor may take the node over, see takeover.hh.
 struct Succession
 {
-    Succession(nixgrpc::Acceptor & accepting, nixgrpc::Builder & building)
+    Succession(nixgrpc::Acceptor & accepting, nixgrpc::Builder & building, nixgrpc::SessionRoots & roots)
         : acceptor(&accepting)
         , builder(&building)
+        , sessions(&roots)
     {
     }
 
     nixgrpc::Acceptor * acceptor;
     nixgrpc::Builder * builder;
+    // In a directory the successor serves from too.
+    nixgrpc::SessionRoots * sessions;
     // Lives as long as this process: the successor waits for it to close.
     takeover::Offer offer;
     // A successor starts: no builds are assigned, nothing is accepted.
@@ -1710,13 +1730,14 @@ auto inherit(Generation & gen, const nixgrpc::Options & options) -> std::optiona
 }
 
 // From now on a successor may take over, on a node that hands over.
-void offerTakeover(Generation & gen, nixgrpc::Coordinator & coord, const nixgrpc::Options & options)
+void offerTakeover(
+    Generation & gen, nixgrpc::Coordinator & coord, nixgrpc::SessionRoots & sessions, const nixgrpc::Options & options)
 {
     if (!gen.acceptor || !coord.builder || !options.handsOver()) {
         return;
     }
     try {
-        gen.succession.emplace(*gen.acceptor, *coord.builder);
+        gen.succession.emplace(*gen.acceptor, *coord.builder, sessions);
     } catch (std::exception & err) {
         logLine(LogLevel::info, {{"event", "takeover_unavailable"}, {"error", err.what()}});
     }
@@ -1758,6 +1779,7 @@ void announceReady(std::optional<takeover::Detached> & detached, Generation & ge
 void resume(Succession & next, nixgrpc::Metrics & metrics)
 {
     next.offer.reject();
+    next.sessions->handOver(false);
     try {
         metrics.serve(true);
     } catch (std::exception & err) {
@@ -1806,6 +1828,8 @@ void takeOverStep(
             // in the backlog for the successor, whose scheduler assigns them.
             next.paused = true;
             next.builder->setUnavailable(nixgrpc::Builder::Unavailable::stopping, true);
+            // The successor expires and evicts sessions from here on.
+            next.sessions->handOver(true);
             if (!next.acceptor->stop(acceptorGrace)) {
                 logLine(LogLevel::info, {{"event", "acceptor_stuck"}});
             }
@@ -1893,10 +1917,11 @@ void startDraining(grpc::Server & server, nixgrpc::Coordinator & coord)
 auto idledOut(
     const nixgrpc::Options & options,
     nixgrpc::IdleTracker const & idle,
+    size_t sessions,
     Generation & gen,
     std::chrono::milliseconds grace) -> bool
 {
-    if (!options.idleTimeout || !gen.acceptor || idle.idleFor() < *options.idleTimeout) {
+    if (!options.idleTimeout || !gen.acceptor || !nixgrpc::idleExit(idle, sessions, *options.idleTimeout)) {
         return false;
     }
     if (gen.acceptor->stop(grace) && idle.idleFor() >= *options.idleTimeout) {
@@ -1925,11 +1950,21 @@ void serve(
                               : std::chrono::seconds(1));
     bool draining = false;
     std::sig_atomic_t reloaded = 0;
+    // Older generations hold into the sessions directory until they exit;
+    // then we adopt what they left.
+    bool sharing = gen.predecessor.has_value();
+    if (sharing) {
+        service.sessionRoots().shareWithOlder();
+    }
     for (;;) {
         bool const older = gen.mustOutliveOlder();
+        if (sharing && !gen.olderAlive()) {
+            sharing = false;
+            service.sessionRoots().adopt();
+        }
         // gen.handedOver and nodeHandedOver are set together (takeOverStep).
         if (!stopping()) {
-            if (!older && !gen.paused() && idledOut(options, idle, gen, tick)) {
+            if (!older && !gen.paused() && idledOut(options, idle, service.sessionCount(), gen, tick)) {
                 return;
             }
             if (reloadSignal != reloaded) {
@@ -1992,14 +2027,45 @@ auto lookupCache() -> std::unique_ptr<nix::AutoDelete>
     return temporary;
 }
 
+// Session roots, where the next start finds and expires them: systemd's state
+// directory, else our XDG state directory (a manual run), else the fixed
+// /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
+// be per run (PrivateTmp). We do not start without a writable one.
+auto sessionsDir() -> std::filesystem::path
+{
+    std::vector<std::filesystem::path> bases;
+    if (auto const kept = nix::getEnv("STATE_DIRECTORY")) {
+        bases.emplace_back(kept->substr(0, kept->find(':')));
+    } else {
+        try {
+            bases.push_back(nix::getStateDir() / "nix-grpc-daemon");
+        } catch (nix::Error & err) {
+            nix::warn("no XDG state directory: %s", err.what());
+        }
+        bases.emplace_back("/var/lib/nix-grpc-daemon");
+    }
+    for (auto const & base : bases) {
+        auto dir = base / "sessions";
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        if (!error && ::access(dir.c_str(), W_OK) == 0) {
+            return dir;
+        }
+    }
+    throw nix::Error(
+        "cannot write session roots under '%s'; set STATE_DIRECTORY to a writable directory", bases.back().string());
+}
+
 // What the daemon may write, execute, connect to and listen on after startup.
-auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nixgrpc::sandbox::Policy
+auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const std::filesystem::path & sessions)
+    -> nixgrpc::sandbox::Policy
 {
     using nixgrpc::sandbox::CanonicalPath;
     namespace fs = std::filesystem;
     nixgrpc::sandbox::Policy policy;
     policy.execPaths.push_back(CanonicalPath::from(options.storeDir));
     policy.writePaths.push_back(CanonicalPath::from(fs::temp_directory_path()));
+    policy.writePaths.push_back(CanonicalPath::from(sessions));
     if (auto const lookups = nix::getCacheDir(); fs::exists(lookups)) {
         policy.writePaths.push_back(CanonicalPath::from(lookups));
     }
@@ -2007,6 +2073,8 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty) -> nix
         policy.writePaths.push_back(CanonicalPath::from(path));
     }
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
+    // A running GC is told of new session roots.
+    policy.connectSockets.push_back(CanonicalPath::from(nixgrpc::SessionRoots::nixGcSocket()));
 
     // Only what the daemon binds itself: systemd hands over the main listener.
     // An address we cannot read a TCP port from leaves binding unrestricted.
@@ -2153,8 +2221,9 @@ try {
     Generation gen;
     auto detached = inherit(gen, options);
     auto const & listenFds = gen.listenFds;
+    auto sessions = sessionsDir();
     if (options.sandbox) {
-        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty()));
+        nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty(), sessions));
     }
     // How long Shutdown() waits for handlers stuck in nix.
     static constexpr std::chrono::seconds shutdownGrace{5};
@@ -2200,7 +2269,8 @@ try {
         options.logLevel,
         auth,
         coord,
-        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl));
+        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl),
+        std::move(sessions));
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;
@@ -2251,7 +2321,7 @@ try {
     if (acceptor) {
         gen.acceptor.emplace(listenFds, acceptor, idle).start();
     }
-    offerTakeover(gen, coord, options);
+    offerTakeover(gen, coord, service.sessionRoots(), options);
 
     // The ports as bound, also for port 0, so that whoever started the daemon
     // on port 0 can find where it listens. A unix socket has no port: gRPC

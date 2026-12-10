@@ -13,7 +13,7 @@
 #     plus one for the client's check that an output added after
 #     queryMissing is valid (what queryMissing asked must not answer it).
 #   built: BUILT derivations whose outputs the store has. One call, and the
-#     daemon holds those outputs for the client's session (temporary roots).
+#     daemon holds those outputs for the client's session (session links).
 #   opaque: BUILT store paths given as targets, half of them valid, as
 #     `nix path-info` gives its arguments. One call.
 #   deep: a target only the client's substituter has, over DEEP levels of
@@ -56,14 +56,14 @@ def calls(port, method="QueryValidPaths"):
     return sum(float(m.group(1)) for m in map(pattern.match, text.splitlines()) if m)
 
 
-def temp_roots(root, pattern):
-    """The distinct store paths among the temporary roots of the store at
-    `root` that match `pattern`, whichever file holds them."""
-    directory = os.path.join(root, "nix", "var", "nix", "temproots")
+def session_links(state, pattern):
+    """The distinct store path names among the session links under the
+    daemon's state directory `state` (src/daemon/session-roots.hh) that match
+    `pattern`, whichever session holds them."""
+    directory = os.path.join(state, "sessions")
     found = set()
-    for entry in os.listdir(directory) if os.path.isdir(directory) else ():
-        with open(os.path.join(directory, entry), "rb") as f:
-            found.update(re.findall(pattern, f.read()))
+    for session in os.listdir(directory) if os.path.isdir(directory) else ():
+        found.update(n for n in os.listdir(os.path.join(directory, session)) if re.fullmatch(pattern, n))
     return found
 
 
@@ -93,7 +93,7 @@ def main():
         ],
         stdout=log,
         stderr=subprocess.STDOUT,
-        env=nix_env(os.path.join(tmp, "daemon-home")),
+        env={**nix_env(os.path.join(tmp, "daemon-home")), "STATE_DIRECTORY": os.path.join(tmp, "daemon-state")},
     )
     try:
         fields = testdaemon.startup(proc, log.name) or {}
@@ -151,7 +151,7 @@ def main():
             print(f"{'PASS' if ok else 'FAIL'}: {name}, {made:.0f} QueryValidPaths{bound_text}")
             if name == "built":
                 # What the walk's batch found present is held for its session.
-                held = len(temp_roots(build, rb"([0-9a-z]{32}-built-\d+)\x00"))
+                held = len(session_links(os.path.join(tmp, "daemon-state"), r"[0-9a-z]{32}-built-\d+"))
                 ok = ok and held >= BUILT
                 print(f"{'PASS' if held >= BUILT else 'FAIL'}: built, {held} distinct outputs held for the session (at least {BUILT})")
             verdicts.append(ok)

@@ -8,7 +8,8 @@ void drainTick(Coord & coord, Service & service)
 {
     coord.tick(); // gives back unclaimed leases
     // A drain lasts as long as its builds: a session still ends an hour
-    // after its last call, and with it its temp roots.
+    // after its last call, and with it its session links, unless a successor
+    // serves (SessionRoots::handOver).
     service.tick();
 }
 

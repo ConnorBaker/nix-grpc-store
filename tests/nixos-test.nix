@@ -241,6 +241,7 @@ pkgs.testers.runNixOSTest {
         requires = [ "nix-grpc-certs.service" ];
         # Like the module's unit: active once every listener is bound.
         serviceConfig.Type = "notify";
+        serviceConfig.StateDirectory = "nix-grpc-daemon-mtls";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50052 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \
@@ -263,6 +264,7 @@ pkgs.testers.runNixOSTest {
         ];
         requires = [ "nix-grpc-certs.service" ];
         serviceConfig.Type = "notify";
+        serviceConfig.StateDirectory = "nix-grpc-daemon-strict";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50053 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \
@@ -325,6 +327,7 @@ pkgs.testers.runNixOSTest {
         ];
         requires = [ "nix-grpc-certs.service" ];
         serviceConfig.Type = "notify";
+        serviceConfig.StateDirectory = "nix-grpc-daemon-spiffe";
         serviceConfig.ExecStart = ''
           ${lib.getExe config.services.nix-grpc-daemon.package} --sandbox --listen 127.0.0.1:50054 \
             --proxy-socket /nix/var/nix/daemon-socket/socket \
@@ -358,8 +361,9 @@ pkgs.testers.runNixOSTest {
     with subtest("no more slots than nix-daemon has build users"):
         exe = "${pkgs.lib.getExe nodes.machine.services.nix-grpc-daemon.package}"
         flags = "--role builder --max-jobs 100 --scheduler http://127.0.0.1:1 --listen 127.0.0.1:0"
-        # nixbld is root's default, and the unit's user is not root.
-        user = "-p User=${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User}"
+        # nixbld is root's default, and the unit's user is not root, which
+        # needs a state directory of its own for its session roots.
+        user = "-p User=${nodes.machine.systemd.services.nix-grpc-daemon.serviceConfig.User} -p StateDirectory=build-users"
         builders = iter(range(1 << 62))
 
         # Started: it logs its bound (if any) before it says it serves.

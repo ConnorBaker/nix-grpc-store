@@ -169,9 +169,22 @@ fn holders(path: &str) -> Vec<String> {
     .collect()
 }
 
-// Whether the temp-roots file of nix-daemon process `pid` is there.
-fn temp_roots_file(pid: &str) -> bool {
-    run(&["test", "-e", &format!("/nix/var/nix/temproots/{pid}")]).code == 0
+// The session links (src/daemon/session-roots.hh) that root `path`.
+fn session_links(path: &str) -> Vec<String> {
+    query(
+        MACHINE,
+        &["sh", "-c", "nix-store -q --roots \"$1\" | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*'; true", "sh", path],
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect()
+}
+
+// Ends the sessions that hold `path`, as their expiry would.
+fn unlink_sessions(path: &str) {
+    for link in session_links(path) {
+        run(&["rm", "-f", &link]);
+    }
 }
 
 // The connections of process `pid` to the nix-daemon: its unix sockets whose
@@ -720,31 +733,33 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     quick_build("after-oldest");
 }
 
-// A generation that handed over and still builds lets its sessions go as one
-// that serves does, --session-ttl (tests/handover.nix's short-sessions) after
-// their last call, though it lives on for its build. It ends on the configuration the tests after it start from.
+// The sessions of a generation that handed over and still builds end
+// --session-ttl (tests/handover.nix's short-sessions) after their last call,
+// though it lives on for its build. Their links are the node's: the
+// successor ends them, as the generation that hands over no longer expires
+// (SessionRoots::handOver); either one ending them passes. It ends on the
+// configuration the tests after it start from.
 #[test]
 fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     quick_build("warm-sessions");
-    hand_over_to("specialisation/short-sessions");
     let held = quick_build("sessions-held");
     assert!(
-        !holders(&held).is_empty(),
+        !session_links(&held).is_empty(),
         "the session holds nothing, so its end proves nothing"
     );
     start_build("sessions-long");
-    let (old, _) = hand_over_to(".");
-    // The session's last call was quick_build's.
+    let (old, _) = hand_over_to("specialisation/short-sessions");
     // The session's last call was quick_build's; the bound is twice the
     // TTL, in steps.
     within(2 * SESSION_TTL, "the old generation's session ended", || {
-        holders(&held).is_empty()
+        session_links(&held).is_empty()
     });
     assert!(alive(&old), "the old generation exited, so this proves nothing");
     assert_eq!(unit_state("sessions-long"), "active");
     release("sessions-long");
     finished_once("sessions-long");
     within(STEP_SECS, "the old generation exited", || !alive(&old));
+    hand_over_to(".");
 }
 
 // tests/handover.nix's short-sessions: --session-ttl.
@@ -864,8 +879,13 @@ fn an_input_collected_after_the_plan_is_built_again() {
     let tag = "gc-lost";
     let input = input_built_here(tag);
     start_consumer(tag);
-    // The nix-grpc-daemon connections holding it end, as at the session's expiry.
-    collect(MACHINE, &input, || daemon_holders(&input), || format!("\nnix-grpc-daemon's: {:?}", unit_pids()));
+    // The session's link and the nix-grpc-daemon connections holding it end,
+    // as at the session's expiry.
+    let held = || {
+        unlink_sessions(&input);
+        daemon_holders(&input)
+    };
+    collect(MACHINE, &input, held, || format!("\nnix-grpc-daemon's: {:?}", unit_pids()));
     let gate = format!("{tag}-gate");
     within(STEP_SECS, "the slow build released", || try_release(&gate));
     within(STEP_SECS, &format!("{tag} ended"), || ended(tag));
@@ -886,7 +906,7 @@ fn an_input_the_plan_counted_present_stays_held() {
     let input = input_built_here(tag);
     assert!(holders(&input).is_empty(), "{:?} hold {input} before the plan", holders(&input));
     start_consumer(tag);
-    assert!(!daemon_holders(&input).is_empty(), "the plan left {input} unheld");
+    assert!(!session_links(&input).is_empty(), "the plan left {input} unheld");
     let deleted = run(&["nix-store", "--delete", &input]);
     assert_ne!(deleted.code, 0, "{input} deleted although held");
     assert!(deleted.combined().contains("still alive"), "{}", deleted.combined());
@@ -901,11 +921,11 @@ fn an_input_the_plan_counted_present_stays_held() {
 
 // What the garbage collector takes between the worker's query and its hold
 // is not answered present. A client copies PATHS paths the worker has, from a
-// store of its own. The worker holds them for its session one temp root at a
-// time, in store path order. Once it holds the first, the test stops its
-// nix-daemon connection and the collector deletes the last 2000; then the
-// connection goes on. (A connection stopped inside the collector's lock is
-// let go and stopped again.) A path answered present but held only after it
+// store of its own. The worker holds them for its session one indirect root
+// at a time, in store path order. Once it registered the first, the test
+// stops nix-grpc-daemon and the collector deletes the last 2000; then the
+// daemon goes on. (A collector still running after 5 s is let go, and the
+// daemon stopped again.) A path answered present but held only after it
 // was gone is neither copied nor there afterwards. A path answered absent is
 // copied, and is there.
 #[test]
@@ -918,27 +938,20 @@ nonce=$(cat /proc/sys/kernel/random/uuid)
 i=0; while [ $i -lt $n ]; do echo "gc-race $nonce $i" > $dir/files/$i; i=$((i + 1)); done
 find $dir/files -type f | xargs nix-store --add | sort > $dir/paths
 nix copy --no-check-sigs --to "local?root=$dir/src" --stdin < $dir/paths
-roots=/nix/var/nix/temproots
-before=" $(ls $roots | tr '\n' ' ') "
+roots=/nix/var/nix/gcroots/auto
+before=$(ls $roots | wc -l)
+worker=$(systemctl show -P MainPID nix-grpc-daemon.service)
 nix copy --no-check-sigs --from "local?root=$dir/src" --to "$2" --stdin < $dir/paths > $dir/copy.out 2>&1 &
 copy=$!
-# The worker's session opens its nix-daemon connection to hold the
-# first path; that connection's temp roots file is the one new here.
-# It stops at once, mid-hold, so the collector surely comes first for
-# the paths it holds last.
-polls=0; worker=
-while [ -z "$worker" ]; do
-  for f in $roots/*; do
-    [ -e "$f" ] || continue
-    case $before in *" ${f##*/} "*) ;; *) worker=${f##*/} ;; esac
-  done
+# The worker's session registers the first path's link as an indirect
+# root: the one new here. It stops at once, mid-hold, so the collector
+# surely comes first for the paths it holds last.
+polls=0
+while [ "$(ls $roots | wc -l)" -le "$before" ]; do
   polls=$((polls + 1))
   kill -0 $copy 2>/dev/null || { echo "the copy ended before any hold"; cat $dir/copy.out; exit 1; }
 done
 sort -r $dir/paths | head -n 2000 > $dir/last
-# Stopped while it holds the garbage collector's lock (nix takes it
-# shared around adding temp roots), the connection keeps the collector
-# waiting: then it goes on for a moment and is stopped again.
 tries=0; waits=0; clear=0; : > $dir/delete.out
 while :; do
   tries=$((tries + 1))
@@ -953,7 +966,7 @@ while :; do
   kill -CONT $worker
   [ $tries -lt 10 ] || break
 done
-held=$(tr '\0' '\n' < $roots/$worker | grep -c -F -f $dir/paths || true)
+held=$(( $(ls $roots | wc -l) - before ))
 kill -CONT $worker
 wait $gc || true
 copied=0; wait $copy || copied=$?
@@ -970,13 +983,12 @@ echo "polls=$polls tries=$tries clear=$clear held=$held waits=$waits copy=$copie
             .unwrap_or_else(|| panic!("no {name} in {out}"))
     };
     assert_eq!(field("copy"), 0, "{out}");
-    // Stopped inside the garbage collector's lock every time: the
-    // collector never ran beside the stopped hold.
-    assert_eq!(field("clear"), 1, "the connection held the collector's lock each time it stopped, so this proves nothing: {out}");
-    // The hold adds one temp root at a time, in path order, so a stop
-    // after its first leaves the last 2000 to the collector. A hold
-    // that added them all at once (addTempRoots) would leave none, and
-    // this test would prove nothing: it fails here instead.
+    // The collector never finished beside the stopped hold.
+    assert_eq!(field("clear"), 1, "the collector outlasted each stop, so this proves nothing: {out}");
+    // The hold registers one indirect root at a time, in path order, so a
+    // stop after its first leaves the last 2000 to the collector. A hold
+    // that registered them all at once would leave none, and this test
+    // would prove nothing: it fails here instead.
     assert!(field("deleted") > 0, "the collector took nothing, so this proves nothing: {out}");
     assert_eq!(field("lost"), 0, "answered present, then gone: {out}");
 }
@@ -986,27 +998,24 @@ echo "polls=$polls tries=$tries clear=$clear held=$held waits=$waits copy=$copie
 pub mod chain {
     use super::*;
 
-    // A generation that drained lets go of its nix-daemon connections, and
-    // with them their temp roots, while an older generation still builds.
+    // A generation that drained lets go of its nix-daemon connections while
+    // an older generation still builds. Its sessions' links are the node's:
+    // they stay, for the generation that serves.
     #[test]
     fn a_drained_generation_keeps_no_nix_daemon_connection_while_an_older_one_builds() {
         quick_build("warm-roots");
         start_build("roots");
         let (_, second) = hand_over_to(other());
         let held = quick_build("roots-second");
-        let workers = holders(&held);
         assert!(
-            !workers.is_empty() && daemon_connections(&second) > 0,
-            "the second generation holds nothing, so its letting go proves nothing: {workers:?}"
+            daemon_connections(&second) > 0,
+            "the second generation has no nix-daemon connection, so its letting go proves nothing"
         );
         hand_over_to(other());
         within(STEP_SECS, "the second generation's nix-daemon connections ended", || {
             daemon_connections(&second) == 0
         });
-        within(10, "its nix-daemon processes' temp roots are gone", || {
-            workers.iter().all(|w| !temp_roots_file(w))
-        });
-        assert_eq!(holders(&held), Vec::<String>::new());
+        assert!(!session_links(&held).is_empty(), "the session's link went with its generation");
         assert_eq!(
             unit_state("roots"),
             "active",

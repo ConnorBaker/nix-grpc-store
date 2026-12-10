@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Relays a nix daemon socket and runs a command just before one path's
-temp root request goes on, once.
+temp root, or a session link's indirect root, request goes on, once.
 
 usage: delete-before-hold.py LISTEN DAEMON PATH STATUS COMMAND...
 
@@ -23,6 +23,17 @@ request = (
     + len(path).to_bytes(8, "little")
     + path.encode()
 )
+# WorkerProto::Op::AddIndirectRoot of a session's link to that path, which
+# the link's name ends with (src/daemon/session-roots.hh).
+ADD_INDIRECT_ROOT = 12
+link = "/" + os.path.basename(path)
+
+
+def holds(data: bytes) -> bool:
+    if request in data:
+        return True
+    at = data.find(ADD_INDIRECT_ROOT.to_bytes(8, "little"))
+    return at >= 0 and link.encode() in data[at:]
 # WorkerProto::Op::QueryValidPaths of a set of that one path.
 QUERY_VALID_PATHS = 31
 query = (
@@ -38,7 +49,7 @@ def copy(source: socket.socket, sink: socket.socket, watch: bool) -> None:
         if watch:
             with open(status + ".queries", "a") as file:
                 file.write("query\n" * data.count(query))
-        if watch and request in data and not os.path.exists(status):
+        if watch and holds(data) and not os.path.exists(status):
             code = subprocess.run(command, check=False).returncode
             with open(status, "w") as file:
                 file.write(f"{code}\n")

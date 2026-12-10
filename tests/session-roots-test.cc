@@ -1,54 +1,297 @@
+// A session's paths are GC roots while it lives, also across a restart, and
+// stop being roots once it ended. Against a local store in a temporary
+// directory, collected by Nix's own GC. At the cap, sessions go in eviction
+// order (Hold), against a store without a GC.
+
 #include <array>
 #include <cassert>
 #include <chrono>
-#include <cstddef>
 #include <cstdio>
+#include <cstddef>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sys/stat.h> // NOLINT(misc-include-cleaner): which header has S_IRWXU differs per platform.
 
+#include <nix/store/content-address.hh>
+#include <nix/store/gc-store.hh>
 #include <nix/store/globals.hh>
 #include <nix/store/path.hh>
+#include <nix/store/pathlocks.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-cast.hh>
 #include <nix/store/store-open.hh>
 #include <nix/util/error.hh>
+#include <nix/util/file-content-address.hh>
+#include <nix/util/file-descriptor.hh>
+#include <nix/util/file-system.hh>
 #include <nix/util/ref.hh>
+#include <nix/util/serialise.hh>
+#include <nix/util/unix-domain-socket.hh>
 
+#include "idle.hh"
 #include "session-roots.hh"
-
-using nixgrpc::SessionRoots;
-using Hold = SessionRoots::Hold;
 
 namespace {
 
-// A worker that keeps two sessions. Each hold is a second after the one
-// before it.
+using nixgrpc::SessionRoots;
+using Hold = SessionRoots::Hold;
+constexpr auto ttl = SessionRoots::defaultTtl;
+
+struct Fixture
+{
+    std::filesystem::path dir;
+    std::string uri;
+    nix::ref<nix::Store> store;
+
+    [[nodiscard]] auto gcSocket() const -> std::filesystem::path
+    {
+        return dir / "root" / "nix" / "var" / "nix" / "gc-socket" / "socket";
+    }
+
+    // A store per call: the temp roots of `add` end with it.
+    [[nodiscard]] auto open() const -> SessionRoots::Open
+    {
+        return [uri = uri] -> nix::ref<nix::Store> { return nix::openStore(uri); };
+    }
+
+    [[nodiscard]] auto add(std::string_view name) const -> nix::StorePath
+    {
+        nix::StringSource text(name);
+        return open()()->addToStoreFromDump(
+            text, name, nix::FileSerialisationMethod::Flat, nix::ContentAddressMethod::Raw::Text);
+    }
+
+    void collect() const
+    {
+        nix::GCResults results;
+        nix::require<nix::GcStore>(*store).collectGarbage(nix::GCOptions{}, results);
+    }
+
+    [[nodiscard]] auto kept(const nix::StorePath & path) const -> bool { return store->isValidPath(path); }
+};
+
+void aHeldPathSurvivesTheGc(const Fixture & fixture)
+{
+    auto const held = fixture.add("held");
+    auto const unheld = fixture.add("unheld");
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "held");
+    roots.hold("session", {held}, Hold::queried);
+    fixture.collect();
+    assert(fixture.kept(held));
+    assert(!fixture.kept(unheld));
+}
+
+// Plays a GC that has already read its roots: it holds the GC lock and takes
+// new roots on its socket, as nix's collectGarbage does.
+void aRunningGcIsToldOfAHeldPath(const Fixture & fixture)
+{
+    auto const path = fixture.add("running");
+    auto const state = fixture.dir / "root" / "nix" / "var" / "nix";
+    auto const gcLock = nix::openLockFile(state / "gc.lock", true);
+    bool const running = nix::lockFile(gcLock.get(), nix::ltWrite, false);
+    assert(running);
+    auto const socket = state / "gc-socket" / "socket";
+    std::filesystem::create_directories(socket.parent_path());
+    std::filesystem::remove(socket);
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    auto server = nix::createUnixDomainSocket(socket, S_IRWXU);
+    std::string told;
+    std::thread collector([&told, listener = server.get()] -> void {
+        nix::AutoCloseFD const client(::accept(listener, nullptr, nullptr));
+        if (!client) {
+            return;
+        }
+        nix::FdSource source(client.get());
+        try {
+            told = source.readLine();
+            nix::writeFull(client.get(), "1");
+        } catch (const nix::Error &) {
+            return;
+        }
+    });
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "running");
+    roots.hold("session", {path}, Hold::queried);
+    // Linux wakes the accept on shutdown, macOS on close.
+    ::shutdown(server.get(), SHUT_RDWR);
+    server.close();
+    collector.join();
+    std::filesystem::remove(socket);
+    assert(told == fixture.store->printStorePath(path));
+}
+
+void anExpiredOrEvictedSessionsPathsAreCollected(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const expired = fixture.add("expired");
+    auto const evicted = fixture.add("evicted");
+    auto const live = fixture.add("live");
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "ended", ttl, 1, now);
+    roots.hold("expired", {expired}, Hold::queried, now);
+    auto const ended = roots.expire(now + ttl);
+    assert(ended == 1);
+    roots.hold("evicted", {evicted}, Hold::queried, now + ttl);
+    roots.hold("live", {live}, Hold::queried, now + ttl);
+    fixture.collect();
+    assert(!fixture.kept(expired));
+    assert(!fixture.kept(evicted));
+    assert(fixture.kept(live));
+}
+
+void aRestartKeepsLiveSessionsAndEndsExpiredOnes(const Fixture & fixture)
+{
+    auto const live = fixture.add("restart-live");
+    auto const expired = fixture.add("restart-expired");
+    auto const dir = fixture.dir / "restart";
+    {
+        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        first.hold("expired", {expired}, Hold::queried);
+    }
+    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+        std::filesystem::last_write_time(entry.path(), SessionRoots::WallClock::now() - ttl);
+    }
+    {
+        SessionRoots second(fixture.open(), fixture.gcSocket(), dir);
+        second.hold("live", {live}, Hold::queried);
+    }
+    SessionRoots third(fixture.open(), fixture.gcSocket(), dir);
+    fixture.collect();
+    assert(fixture.kept(live));
+    assert(!fixture.kept(expired));
+    assert(third.size() == 1);
+}
+
+// A session directory that cannot be removed keeps its roots, but neither
+// throws nor stops the others from expiring. Root could remove it anyway.
+void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
+{
+    if (::geteuid() == 0) {
+        return;
+    }
+    auto const now = SessionRoots::Clock::now();
+    auto const stuck = fixture.add("stuck");
+    auto const ended = fixture.add("ended");
+    auto const dir = fixture.dir / "stuck";
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now);
+    roots.hold("stuck", {stuck}, Hold::queried, now);
+    roots.hold("ended", {ended}, Hold::queried, now);
+    auto const locked = dir / SessionRoots::nameOf("stuck");
+    std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    bool threw = false;
+    size_t count = 0;
+    try {
+        count = roots.expire(now + ttl);
+    } catch (const std::filesystem::filesystem_error &) {
+        threw = true;
+    }
+    std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    assert(!threw);
+    assert(count == 2);
+    fixture.collect();
+    assert(fixture.kept(stuck));
+    assert(!fixture.kept(ended));
+}
+
+// A daemon with a live session does not idle out: only it expires the roots.
+void aLiveSessionKeepsTheDaemonUp(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const none = std::chrono::seconds(0);
+    nixgrpc::IdleTracker const idle;
+    SessionRoots roots(fixture.open(), fixture.gcSocket(), fixture.dir / "idle", ttl, SessionRoots::defaultCap, now);
+    assert(nixgrpc::idleExit(idle, roots.size(), none));
+    roots.hold("session", {fixture.add("idle")}, Hold::queried, now);
+    assert(!nixgrpc::idleExit(idle, roots.size(), none));
+    roots.expire(now + ttl);
+    assert(nixgrpc::idleExit(idle, roots.size(), none));
+}
+
+// The cap holds from the start: what an earlier run left beyond it goes,
+// least recently used first.
+void aRestartEvictsDownToTheCap(const Fixture & fixture)
+{
+    constexpr int sessions = 4; // the cap, 2, plus 2
+    auto const dir = fixture.dir / "cap";
+    std::vector<nix::StorePath> paths;
+    {
+        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        for (int i = 0; i < sessions; ++i) {
+            auto const session = "cap-" + std::to_string(i);
+            paths.push_back(fixture.add(session));
+            first.hold(session, {paths.back()}, Hold::queried);
+            std::filesystem::last_write_time(
+                dir / SessionRoots::nameOf(session), SessionRoots::WallClock::now() - std::chrono::minutes(sessions - i));
+        }
+    }
+    SessionRoots after(fixture.open(), fixture.gcSocket(), dir, ttl, 2);
+    assert(after.size() == 2);
+    fixture.collect();
+    assert(!fixture.kept(paths.at(0)));
+    assert(!fixture.kept(paths.at(1)));
+    assert(fixture.kept(paths.at(2)));
+    assert(fixture.kept(paths.at(3)));
+}
+
+// However often the daemon restarts, a session ends one ttl after its last hold.
+void aSessionsAgeSurvivesRestarts(const Fixture & fixture)
+{
+    auto const path = fixture.add("restarts");
+    auto const dir = fixture.dir / "restarts";
+    auto const wall = SessionRoots::WallClock::now();
+    {
+        SessionRoots first(fixture.open(), fixture.gcSocket(), dir);
+        first.hold("session", {path}, Hold::queried);
+    }
+    for (auto const later : {ttl / 3, 2 * ttl / 3}) {
+        SessionRoots const next(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, SessionRoots::Clock::now(), wall + later);
+        fixture.collect();
+        assert(fixture.kept(path));
+    }
+    auto const now = SessionRoots::Clock::now();
+    SessionRoots last(fixture.open(), fixture.gcSocket(), dir, ttl, SessionRoots::defaultCap, now, wall + (2 * ttl / 3));
+    auto const ended = last.expire(now + (ttl / 3) + std::chrono::seconds(1));
+    assert(ended == 1);
+    fixture.collect();
+    assert(!fixture.kept(path));
+}
+
+// A store without a garbage collector: its roots are no-ops.
+auto dummy() -> nix::ref<nix::Store>
+{
+    return nix::openStore("dummy://");
+}
+
+// A worker that keeps two sessions in `dir`. Each hold is a second after the
+// one before it.
 struct Worker
 {
-    size_t opened = 0;
-    bool gone = false;    // the next connection has no nix-daemon behind it
-    bool refused = false; // connections cannot be opened
-    std::function<void()> opening; // runs as a connection opens
+    std::filesystem::path dir;
+    bool refused = false;          // the store cannot be opened
+    std::function<void()> opening; // runs as the store opens
     SessionRoots::Clock::time_point now = SessionRoots::Clock::now();
     static constexpr size_t cap = 2;
-    SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, SessionRoots::defaultTtl, cap};
+    SessionRoots roots{[this] -> nix::ref<nix::Store> { return open(); }, dir / "gc", dir, ttl, cap, now};
 
     auto open() -> nix::ref<nix::Store>
     {
-        ++opened;
         if (opening) {
             opening();
         }
         if (refused) {
             throw nix::Error("cannot connect to socket at 'test'");
         }
-        // A store without a garbage collector: its temp roots are no-ops.
-        return nix::openStore(std::exchange(gone, false) ? "unix:///dev/null/gone" : "dummy://");
+        return dummy();
     }
 
     void hold(std::string_view session, Hold why)
@@ -57,12 +300,12 @@ struct Worker
         roots.hold(session, {nix::StorePath("00000000000000000000000000000000-x")}, why, now);
     }
 
-    // Holding a session that is still held opens no connection.
+    // Whether the session still has its directory. Held again either way.
     auto stillHolds(std::string_view session) -> bool
     {
-        auto const before = opened;
+        bool const held = std::filesystem::is_directory(dir / SessionRoots::nameOf(session));
         hold(session, Hold::queried);
-        return opened == before;
+        return held;
     }
 };
 
@@ -92,9 +335,10 @@ auto stderrOf(const std::function<void()> & body) -> std::string
     return out;
 }
 
-void aHoldWithoutPathsOpensNoSession()
+// A hold without paths neither opens nor refreshes a session.
+void aHoldWithoutPathsOpensNoSession(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "pathless"};
     // A query that found nothing present.
     worker.roots.hold("session", {}, Hold::queried);
     assert(worker.roots.size() == 0);
@@ -102,9 +346,9 @@ void aHoldWithoutPathsOpensNoSession()
     assert(worker.roots.size() == 1);
 }
 
-void askersLeaveAKeeper()
+void askersLeaveAKeeper(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "askers"};
     // A client's plan asks, then it uploads.
     worker.hold("build", Hold::queried);
     worker.hold("build", Hold::kept);
@@ -115,10 +359,10 @@ void askersLeaveAKeeper()
 
 // A hundred sessions that only query evict only sessions that only queried,
 // the oldest first, and the cap holds.
-void askersEvictOnlyAskersOldestFirst()
+void askersEvictOnlyAskersOldestFirst(const Fixture & fixture)
 {
     constexpr int queries = 100;
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "hundred"};
     worker.hold("build", Hold::queried);
     worker.hold("build", Hold::kept);
     for (int i = 0; i < queries; ++i) {
@@ -133,27 +377,27 @@ void askersEvictOnlyAskersOldestFirst()
 }
 
 // Only queried so far: as evictable as any other query-only session.
-void aSessionThatOnlyQueriedGoesByAge()
+void aSessionThatOnlyQueriedGoesByAge(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "planning"};
     worker.hold("planning", Hold::queried);
     worker.hold("q1", Hold::queried);
     worker.hold("q2", Hold::queried);
     assert(!worker.stillHolds("planning"));
 }
 
-void theLeastRecentlyUsedKeeperGoes()
+void theLeastRecentlyUsedKeeperGoes(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "keepers"};
     worker.hold("upload", Hold::kept);
     worker.hold("build", Hold::kept);
     worker.hold("other", Hold::kept);
     assert(worker.stillHolds("build"));
 }
 
-void aLaterQueryLeavesAKeeperOne()
+void aLaterQueryLeavesAKeeperOne(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "later"};
     worker.hold("build", Hold::kept);
     worker.hold("build", Hold::queried);
     worker.hold("ask-1", Hold::queried);
@@ -161,45 +405,62 @@ void aLaterQueryLeavesAKeeperOne()
     assert(worker.stillHolds("build"));
 }
 
-void aReopenedSessionIsWhatItsHoldSays()
+// What a session held for outlives a restart, for eviction on a hold and at
+// startup: a session that only queried goes before an older one that held a
+// build.
+void aRestartKeepsWhatASessionHeldFor(const Fixture & fixture)
 {
-    Worker worker;
-    worker.gone = true;
-    worker.hold("build", Hold::kept);
-    worker.gone = true;
-    worker.hold("ask-1", Hold::queried);
-    worker.hold("ask-2", Hold::queried);
-    assert(worker.stillHolds("build"));
+    auto const dir = fixture.dir / "restart-keeps";
+    // The build's session is the least recently used.
+    auto const age = [&dir](const std::string & older, const std::string & newer) -> void {
+        auto const wall = SessionRoots::WallClock::now();
+        std::filesystem::last_write_time(dir / SessionRoots::nameOf(older), wall - std::chrono::minutes(2));
+        std::filesystem::last_write_time(dir / SessionRoots::nameOf(newer), wall - std::chrono::minutes(1));
+    };
+    {
+        Worker worker{.dir = dir};
+        worker.hold("build", Hold::kept);
+        worker.hold("ask-1", Hold::queried);
+    }
+    age("build", "ask-1");
+    {
+        Worker worker{.dir = dir};
+        worker.hold("ask-2", Hold::queried);
+        assert(worker.stillHolds("build"));
+    }
+    age("build", "ask-2");
+    SessionRoots const after(dummy, dir / "gc", dir, ttl, 1);
+    assert(std::filesystem::is_directory(dir / SessionRoots::nameOf("build")));
 }
 
 // Among sessions that all keep paths, the least recently used goes, loudly.
-void anEvictedKeeperIsCountedAndLogged()
+void anEvictedKeeperIsCountedAndLogged(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "logged"};
     worker.hold("a", Hold::kept);
     worker.hold("b", Hold::kept);
     auto const logged = stderrOf([&] -> void { worker.hold("c", Hold::kept); });
-    assert(logged.contains("event=session_evicted session=a"));
+    assert(logged.contains("event=session_evicted session=" + SessionRoots::nameOf("a")));
     assert(worker.roots.holdersEvicted() == 1);
 }
 
 // Every session keeps paths: a new query-only one evicts the least
 // recently used of them, loudly.
-void aQueryEvictingAKeeperIsCountedAndLogged()
+void aQueryEvictingAKeeperIsCountedAndLogged(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "query-logged"};
     worker.hold("a", Hold::kept);
     worker.hold("b", Hold::kept);
     auto const logged = stderrOf([&] -> void { worker.hold("q", Hold::queried); });
     assert(worker.roots.holdersEvicted() == 1);
-    assert(logged.contains("event=session_evicted session=a"));
+    assert(logged.contains("event=session_evicted session=" + SessionRoots::nameOf("a")));
 }
 
-// All slots held by keepers, and the next session's connection cannot be
+// All slots held by keepers, and the next session's store cannot be
 // opened: the hold fails and no session is evicted for it.
-void aSessionThatCannotOpenEvictsNone()
+void aSessionThatCannotOpenEvictsNone(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "refused"};
     worker.hold("a", Hold::kept);
     worker.hold("b", Hold::kept);
     worker.refused = true;
@@ -217,12 +478,12 @@ void aSessionThatCannotOpenEvictsNone()
     assert(worker.roots.holdersEvicted() == 0 && !logged.contains("session_evicted"));
 }
 
-// Two first holds of one session at once: the one whose connection opened
+// Two first holds of one session at once: the one whose store opened
 // second finds the session the other just added and evicts nothing. The
 // other's hold is nested in the first's open here, so the order is fixed.
-void aSessionOpenedMeanwhileEvictsNone()
+void aSessionOpenedMeanwhileEvictsNone(const Fixture & fixture)
 {
-    Worker worker;
+    Worker worker{.dir = fixture.dir / "meanwhile"};
     worker.hold("a", Hold::kept);
     bool nested = false;
     worker.opening = [&] -> void {
@@ -237,25 +498,47 @@ void aSessionOpenedMeanwhileEvictsNone()
     assert(worker.stillHolds("a") && worker.stillHolds("s"));
 }
 
+auto run() -> int
+{
+    nix::initLibStore();
+    std::filesystem::path const dir = nix::createTempDir(std::filesystem::temp_directory_path(), "session-roots-test");
+    nix::AutoDelete const cleanup(dir);
+    auto const uri = "local?root=" + (dir / "root").string();
+    Fixture const fixture{.dir = dir, .uri = uri, .store = nix::openStore(uri)};
+    aHeldPathSurvivesTheGc(fixture);
+    aRunningGcIsToldOfAHeldPath(fixture);
+    anExpiredOrEvictedSessionsPathsAreCollected(fixture);
+    aSessionsAgeSurvivesRestarts(fixture);
+    aRestartKeepsLiveSessionsAndEndsExpiredOnes(fixture);
+    aRestartEvictsDownToTheCap(fixture);
+    anUnremovableSessionDoesNotStopExpiry(fixture);
+    aLiveSessionKeepsTheDaemonUp(fixture);
+    aHoldWithoutPathsOpensNoSession(fixture);
+    askersLeaveAKeeper(fixture);
+    askersEvictOnlyAskersOldestFirst(fixture);
+    aSessionThatOnlyQueriedGoesByAge(fixture);
+    theLeastRecentlyUsedKeeperGoes(fixture);
+    aLaterQueryLeavesAKeeperOne(fixture);
+    aRestartKeepsWhatASessionHeldFor(fixture);
+    anEvictedKeeperIsCountedAndLogged(fixture);
+    aQueryEvictingAKeeperIsCountedAndLogged(fixture);
+    // Before the next: with the store opened under the lock, its nested
+    // hold would wait on that lock forever.
+    aSessionThatCannotOpenEvictsNone(fixture);
+    aSessionOpenedMeanwhileEvictsNone(fixture);
+    return EXIT_SUCCESS;
+}
+
 } // namespace
 
 auto main() -> int
-try {
-    nix::initLibStore();
-    aHoldWithoutPathsOpensNoSession();
-    askersLeaveAKeeper();
-    askersEvictOnlyAskersOldestFirst();
-    aSessionThatOnlyQueriedGoesByAge();
-    theLeastRecentlyUsedKeeperGoes();
-    aLaterQueryLeavesAKeeperOne();
-    aReopenedSessionIsWhatItsHoldSays();
-    anEvictedKeeperIsCountedAndLogged();
-    aQueryEvictingAKeeperIsCountedAndLogged();
-    // Before the next: with the connection opened under the lock, its
-    // nested hold would wait on that lock forever.
-    aSessionThatCannotOpenEvictsNone();
-    aSessionOpenedMeanwhileEvictsNone();
-    return 0;
-} catch (...) {
-    return 1;
+{
+    try {
+        return run();
+    } catch (const std::exception & err) {
+        static_cast<void>(std::fputs(err.what(), stderr));
+        return EXIT_FAILURE;
+    } catch (...) {
+        return EXIT_FAILURE;
+    }
 }

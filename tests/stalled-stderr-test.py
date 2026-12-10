@@ -142,7 +142,7 @@ def main(daemon):
     proc = subprocess.Popen(
         [daemon, "--listen", f"unix:{listen}", "--proxy-socket", "nix-daemon", "--proxy-store", f"local?root={os.path.abspath('root')}"],
         stderr=err_write,
-        env={**os.environ, "NOTIFY_SOCKET": "./notify"},
+        env={**os.environ, "NOTIFY_SOCKET": "./notify", "STATE_DIRECTORY": os.path.abspath("state")},
     )
     ready = told(notify, b"READY=1")
     if not ready:
