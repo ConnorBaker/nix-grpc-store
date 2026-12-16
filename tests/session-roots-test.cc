@@ -24,6 +24,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -180,8 +181,11 @@ void aRestartKeepsLiveSessionsAndEndsExpiredOnes(const Fixture & fixture)
     assert(third.size() == 1);
 }
 
-// A session directory that cannot be removed keeps its roots, but neither
-// throws nor stops the others from expiring. Root could remove it anyway.
+// Session directories whose files cannot be removed, or that cannot even be
+// opened (EACCES: no hold can lock one either), neither throw nor stop the
+// others from expiring, and their roots end with them: each is moved out of
+// the way first, under mutex_, and its files are removed outside it; the
+// next start removes what is left. Root could remove them anyway.
 void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
 {
     if (::geteuid() == 0) {
@@ -189,13 +193,16 @@ void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
     }
     auto const now = SessionRoots::Clock::now();
     auto const stuck = fixture.add("stuck");
+    auto const closed = fixture.add("closed");
     auto const ended = fixture.add("ended");
     auto const dir = fixture.dir / "stuck";
     SessionRoots roots(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
     roots.hold("stuck", {stuck}, Hold::queried, now);
+    roots.hold("closed", {closed}, Hold::queried, now);
     roots.hold("ended", {ended}, Hold::queried, now);
-    auto const locked = dir / SessionRoots::nameOf("stuck");
-    std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    std::filesystem::permissions(
+        dir / SessionRoots::nameOf("stuck"), std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    std::filesystem::permissions(dir / SessionRoots::nameOf("closed"), std::filesystem::perms::none);
     bool threw = false;
     size_t count = 0;
     try {
@@ -203,12 +210,36 @@ void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
     } catch (const std::filesystem::filesystem_error &) {
         threw = true;
     }
-    std::filesystem::permissions(locked, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
     assert(!threw);
-    assert(count == 2);
+    assert(count == 3);
     fixture.collect();
-    assert(fixture.kept(stuck));
+    assert(!fixture.kept(stuck));
+    assert(!fixture.kept(closed));
     assert(!fixture.kept(ended));
+    // Their files stay, moved away; the next start removes them.
+    size_t left = 0;
+    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+        assert(entry.path().filename().string().starts_with('.'));
+        std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all);
+        ++left;
+    }
+    assert(left == 2);
+    SessionRoots const next(fixture.open(), dir);
+    assert(std::filesystem::is_empty(dir));
+}
+
+// A file where a session's directory would be: no hold can lock it, so it
+// goes, as an expired session does.
+void aSessionThatIsNoDirectoryGoes(const Fixture & fixture)
+{
+    auto const dir = fixture.dir / "not-a-directory";
+    std::filesystem::create_directories(dir);
+    auto const file = dir / SessionRoots::nameOf("file");
+    std::ofstream{file}.put('x');
+    std::filesystem::last_write_time(file, SessionRoots::WallClock::now() - 2 * ttl);
+    SessionRoots const roots(fixture.open(), dir);
+    assert(!std::filesystem::exists(file));
+    assert(std::filesystem::is_empty(dir));
 }
 
 // A daemon with a live session does not idle out: only it expires the roots.
@@ -290,9 +321,10 @@ auto flockWaited(ino_t ino) -> bool
 
 // Two generations share the directory (takeover.hh). The older one's hold is
 // under way, holding the session directory's lock shared, when the
-// successor's expiry comes to the session: the removal waits for the hold,
-// then finds the mtime the hold wrote, and the session and its roots stay.
-void aRemovalWaitsForAnOlderGenerationsHold(const Fixture & fixture)
+// successor's expiry comes to the session: the removal leaves the session and
+// its roots, and does not wait for the hold, which would stall every hold of
+// the successor's behind mutex_.
+void aRemovalSkipsAnOlderGenerationsHold(const Fixture & fixture)
 {
 #ifdef __linux__
     auto const path = fixture.add("older-hold");
@@ -323,12 +355,14 @@ void aRemovalWaitsForAnOlderGenerationsHold(const Fixture & fixture)
     while (!done && !flockWaited(info.st_ino)) {
         std::this_thread::yield();
     }
+    bool const waited = !done;
     // The hold ends: its mtime, then the lock. Without the lock the removal
     // came first, and the directory is gone.
     std::error_code gone; // NOLINT(misc-include-cleaner): <filesystem> declares the overload that takes it.
     std::filesystem::last_write_time(session, SessionRoots::WallClock::now(), gone);
     static_cast<void>(::flock(held.get(), LOCK_UN));
     expiry.join();
+    assert(!waited);
     fixture.collect();
     assert(fixture.kept(path));
     assert(ended == 0);
@@ -625,6 +659,43 @@ void aSessionThatCannotOpenEvictsNone(const Fixture & fixture)
     assert(worker.roots.holdersEvicted() == 0 && !logged.contains("session_evicted"));
 }
 
+// Out of file descriptors, a keeper's directory cannot be opened for its
+// lock: it is kept, said so, and neither counted nor logged as evicted, and
+// it goes once descriptors are back. The hold that needed the slot fails, as
+// it cannot open its own directory either.
+void aSessionThatCannotBeLockedIsKept(const Fixture & fixture)
+{
+    Worker worker{.dir = fixture.dir / "no-files"};
+    worker.hold("a", Hold::kept);
+    worker.hold("b", Hold::kept);
+    bool threw = false;
+    auto const logged = stderrOf([&] -> void {
+        rlimit files{};
+        int const got = ::getrlimit(RLIMIT_NOFILE, &files);
+        assert(got == 0);
+        // The lowest free descriptor: from it on, every open fails (EMFILE).
+        int const lowest = ::dup(STDERR_FILENO);
+        assert(lowest >= 0);
+        (void)::close(lowest);
+        rlimit squeezed = files;
+        squeezed.rlim_cur = static_cast<rlim_t>(lowest);
+        int const set = ::setrlimit(RLIMIT_NOFILE, &squeezed);
+        assert(set == 0);
+        try {
+            worker.hold("c", Hold::kept);
+        } catch (nix::Error &) {
+            threw = true;
+        }
+        int const restored = ::setrlimit(RLIMIT_NOFILE, &files);
+        assert(restored == 0);
+    });
+    assert(threw);
+    assert(logged.contains("event=session_kept session=" + SessionRoots::nameOf("a")));
+    assert(!logged.contains("session_evicted"));
+    assert(worker.roots.holdersEvicted() == 0);
+    assert(worker.stillHolds("a") && worker.stillHolds("b"));
+}
+
 // Two first holds of one session at once: the one whose store opened
 // second finds the session the other just added and evicts nothing. The
 // other's hold is nested in the first's open here, so the order is fixed.
@@ -728,8 +799,9 @@ auto run() -> int
     aRestartKeepsLiveSessionsAndEndsExpiredOnes(fixture);
     aRestartEvictsDownToTheCap(fixture);
     anUnremovableSessionDoesNotStopExpiry(fixture);
+    aSessionThatIsNoDirectoryGoes(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
-    aRemovalWaitsForAnOlderGenerationsHold(fixture);
+    aRemovalSkipsAnOlderGenerationsHold(fixture);
     aLockedHoldKeepsItsSession(fixture);
     aHoldWithoutPathsOpensNoSession(fixture);
     askersLeaveAKeeper(fixture);
@@ -743,6 +815,7 @@ auto run() -> int
     // Before the next: with the store opened under the lock, its nested
     // hold would wait on that lock forever.
     aSessionThatCannotOpenEvictsNone(fixture);
+    aSessionThatCannotBeLockedIsKept(fixture);
     aSessionOpenedMeanwhileEvictsNone(fixture);
     aRemovedSessionEndsAtTheNextExpiry(fixture);
     aRepeatedHoldMakesNoNewFile(fixture);

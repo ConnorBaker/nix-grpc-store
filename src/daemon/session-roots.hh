@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
@@ -133,8 +134,11 @@ public:
             // It fails its first call too; that is where it matters.
             nix::warn("cannot open the store to check it: %s", err.what());
         }
-        absl::MutexLock const lock(mutex_);
-        adoptLocked(now, wallNow);
+        {
+            absl::MutexLock const lock(mutex_);
+            adoptLocked(now, wallNow);
+        }
+        removeDoomed();
     }
 
     // Returns once every path is a root, for a GC that starts later and for one
@@ -176,7 +180,8 @@ public:
             found->second.keeps = found->second.keeps || why == Hold::kept;
             ++found->second.holding;
         }
-        // Not under mutex_: a removal waits for this lock under it.
+        removeDoomed();
+        // Not under mutex_, which a removal holds as it takes this lock.
         auto const dir = dir_ / name;
         std::optional<WallClock::time_point> seen;
         auto const done = [&] -> void {
@@ -250,8 +255,13 @@ public:
     // None while handing over: the successor expires (takeover.hh).
     auto expire(Clock::time_point now = Clock::now()) -> size_t
     {
-        absl::MutexLock const lock(mutex_);
-        return handingOver_ ? 0 : expireLocked(now);
+        size_t ended = 0;
+        {
+            absl::MutexLock const lock(mutex_);
+            ended = handingOver_ ? 0 : expireLocked(now);
+        }
+        removeDoomed();
+        return ended;
     }
 
     // takeover.hh. A successor serves from `dir` too: from now on it alone
@@ -259,19 +269,25 @@ public:
     // successor held meanwhile.
     void handOver(bool handing, Clock::time_point now = Clock::now(), WallClock::time_point wallNow = WallClock::now())
     {
-        absl::MutexLock const lock(mutex_);
-        handingOver_ = handing;
-        if (!handing) {
-            adoptLocked(now, wallNow);
+        {
+            absl::MutexLock const lock(mutex_);
+            handingOver_ = handing;
+            if (!handing) {
+                adoptLocked(now, wallNow);
+            }
         }
+        removeDoomed();
     }
 
     // The older generations exited: take over the sessions they left, as at
     // startup.
     void adopt(Clock::time_point now = Clock::now(), WallClock::time_point wallNow = WallClock::now())
     {
-        absl::MutexLock const lock(mutex_);
-        adoptLocked(now, wallNow);
+        {
+            absl::MutexLock const lock(mutex_);
+            adoptLocked(now, wallNow);
+        }
+        removeDoomed();
     }
 
     // Sessions evicted although they held uploads or outputs.
@@ -314,7 +330,7 @@ private:
     // A session's directory, created if need be and locked shared, so that no
     // removal (exclusive) runs while a hold links and registers in it. The
     // lock is on the directory that is there once we have it: one a removal
-    // took meanwhile is made again.
+    // moved away meanwhile is made again.
     static auto lockForHold(const std::filesystem::path & dir) -> nix::AutoCloseFD
     {
         for (;;) {
@@ -451,6 +467,12 @@ private:
     {
         std::error_code missing;
         for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
+            // Moved away by a removal (remove()) whose run ended before it
+            // removed it.
+            if (entry.path().filename().string().starts_with('.')) {
+                doomed_.push_back(entry.path());
+                continue;
+            }
             std::error_code error;
             auto const mtime = std::filesystem::last_write_time(entry.path(), error);
             // Gone or unreadable: expired.
@@ -479,13 +501,14 @@ private:
     // The least recently used, of those that only queried if there are any.
     // One that another generation held meanwhile is looked at again. None
     // whose hold is under way: that hold is about to say its paths are
-    // roots. False if every session has one.
+    // roots; nor one that remove() keeps. False if every session is such.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto evictOldest(Clock::time_point now) -> bool
     {
+        std::vector<std::string> kept;
         for (;;) {
             auto oldest = held_.end();
             for (auto it = held_.begin(); it != held_.end(); ++it) {
-                if (it->second.holding == 0
+                if (it->second.holding == 0 && std::ranges::find(kept, it->first) == kept.end()
                     && (oldest == held_.end()
                         || std::pair(it->second.keeps, it->second.last)
                                < std::pair(oldest->second.keeps, oldest->second.last))) {
@@ -495,8 +518,13 @@ private:
             if (oldest == held_.end()) {
                 return false;
             }
-            if (auto const touched = remove(oldest->first, oldest->second.seen)) {
-                refresh(oldest->second, *touched, now);
+            auto const removal = remove(oldest->first, oldest->second.seen);
+            if (removal.what == Removal::touched) {
+                refresh(oldest->second, removal.mtime, now);
+                continue;
+            }
+            if (removal.what == Removal::kept) {
+                kept.push_back(oldest->first);
                 continue;
             }
             if (oldest->second.keeps) {
@@ -512,35 +540,85 @@ private:
         }
     }
 
-    // Removes `name`'s directory under its exclusive lock, which waits for any
-    // hold in it (lockForHold), unless its mtime, read under the lock, is not
-    // `seen`: another generation held it since, and that mtime is returned.
-    // A directory we cannot remove keeps its roots, but must not stop expiry.
-    // It is forgotten here and tried again at the next start.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto remove(const std::string & name, WallClock::time_point seen)
-        -> std::optional<WallClock::time_point>
+    struct Removal
+    {
+        enum What : uint8_t {
+            removed, // its links are roots no more
+            kept, // its links stay roots; looked at again later
+            touched, // another generation held it since, at `mtime`
+        } what;
+        WallClock::time_point mtime{};
+    };
+
+    // Moves `name`'s directory out of the way under its exclusive lock: its
+    // links stop being roots at once, and a hold of the session makes a new
+    // one (lockForHold). Its files go in removeDoomed(), outside mutex_. Not
+    // if another generation's hold has the lock (it is under way) or held it
+    // since `seen` (its mtime, read under the lock). A directory that cannot
+    // be locked for a while (EMFILE, ENFILE, ENOMEM) is kept; one that cannot
+    // be opened as a directory otherwise is no hold's and goes unlocked.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto remove(const std::string & name, WallClock::time_point seen) -> Removal
     {
         auto const dir = dir_ / name;
+        auto const kept = [&](const std::string & reason) -> Removal {
+            logLine(LogLevel::info, {{"event", "session_kept"}, {"session", name}, {"reason", reason}});
+            return {.what = Removal::kept};
+        };
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
         nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!locked) {
-            // Not removed without the lock, which a hold may have: kept, as
-            // one we cannot remove.
-            if (int const err = errno; err != ENOENT) {
-                nix::warn("cannot lock session roots '%s': %s", dir.string(), std::system_category().message(err));
+            int const err = errno;
+            if (err == ENOENT) {
+                return {.what = Removal::removed};
             }
-            return std::nullopt;
+            if (err == EMFILE || err == ENFILE || err == ENOMEM) {
+                return kept(std::system_category().message(err));
+            }
+        } else {
+            // NOLINTNEXTLINE(bugprone-signed-bitwise): C API takes int flags.
+            while (::flock(locked.get(), LOCK_EX | LOCK_NB) != 0) {
+                if (errno == EWOULDBLOCK) {
+                    return {.what = Removal::kept};
+                }
+                if (errno != EINTR) {
+                    return kept(std::system_category().message(errno));
+                }
+            }
+            std::error_code error;
+            if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
+                return {.what = Removal::touched, .mtime = mtime};
+            }
         }
-        flockWaiting(locked.get(), LOCK_EX, dir);
+        auto doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
         std::error_code error;
-        if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
-            return mtime;
+        std::filesystem::rename(dir, doomed, error);
+        if (error == std::errc::no_such_file_or_directory) {
+            return {.what = Removal::removed};
         }
-        std::filesystem::remove_all(dir, error);
         if (error) {
-            nix::warn("cannot remove session roots '%s': %s", dir.string(), error.message());
+            return kept(error.message());
         }
-        return std::nullopt;
+        doomed_.push_back(std::move(doomed));
+        return {.what = Removal::removed};
+    }
+
+    // What remove() moved away, and what an earlier run left so. One that
+    // cannot be removed holds no root; the next start tries again.
+    void removeDoomed() ABSL_LOCKS_EXCLUDED(mutex_)
+    {
+        std::vector<std::filesystem::path> doomed;
+        {
+            absl::MutexLock const lock(mutex_);
+            doomed.swap(doomed_);
+        }
+        for (const auto & path : doomed) {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            // Gone: another generation removed what it moved away.
+            if (error && error != std::errc::no_such_file_or_directory) {
+                nix::warn("cannot remove ended session roots '%s': %s", path.string(), error.message());
+            }
+        }
     }
 
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now) -> size_t
@@ -564,9 +642,12 @@ private:
                 ++it;
                 continue;
             }
-            // Kept: it is looked at again at the next expiry.
-            if (auto const touched = remove(it->first, it->second.seen)) {
-                refresh(it->second, *touched, now);
+            // Held since, or kept: looked at again at the next expiry.
+            auto const removal = remove(it->first, it->second.seen);
+            if (removal.what == Removal::touched) {
+                refresh(it->second, removal.mtime, now);
+            }
+            if (removal.what != Removal::removed) {
                 ++it;
                 continue;
             }
@@ -583,6 +664,8 @@ private:
     absl::Mutex mutex_;
     std::map<std::string, Held, std::less<>> held_ ABSL_GUARDED_BY(mutex_);
     size_t holdersEvicted_ ABSL_GUARDED_BY(mutex_) = 0;
+    std::vector<std::filesystem::path> doomed_ ABSL_GUARDED_BY(mutex_);
+    size_t doomedCount_ ABSL_GUARDED_BY(mutex_) = 0;
     bool handingOver_ ABSL_GUARDED_BY(mutex_) = false;
 };
 
