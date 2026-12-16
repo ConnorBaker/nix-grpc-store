@@ -3442,25 +3442,38 @@ fn sessions_hold_paths_without_a_nix_daemon_connection_each() {
     // an assertion fails: a restart alone would keep the roots. Done once the
     // leader counts both workers' slots again, for a next test that reads
     // them: after worker1's new hello, as the leader's slot gauges may still
-    // be those from before the restart (exported at most once a second).
+    // be those from before the restart (exported at most once a second). The
+    // leader is the one healthy scheduler of a single look, which may change
+    // between looks. A failure while the test's own unwinds is reported, not
+    // raised: a second panic would abort the whole binary.
     struct Restart;
     impl Drop for Restart {
         fn drop(&mut self) {
-            let hello = format!("event=worker_hello addr={}:50051", env("NGS_WORKER1_IP"));
-            let before: Vec<u64> = WORKERS.into_iter().map(|w| journal_count(w, UNIT, &hello)).collect();
-            succeed(
-                WORKER1,
-                &["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*; systemctl restart nix-grpc-daemon"],
-            );
-            retry(&[], "the leader counts worker1's slots again", || {
-                settled() && {
-                    let ldr = leader();
-                    let i = WORKERS.into_iter().position(|w| w == ldr).unwrap();
-                    journal_count(ldr, UNIT, &hello) > before[i]
+            let cleanup = std::panic::catch_unwind(|| {
+                let hello = format!("event=worker_hello addr={}:50051", env("NGS_WORKER1_IP"));
+                let before = [WORKER1, WORKER2].map(|w| journal_count(w, UNIT, &hello));
+                succeed(
+                    WORKER1,
+                    &["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*; systemctl restart nix-grpc-daemon"],
+                );
+                retry(&[], "the leader counts worker1's slots again", || {
+                    let (ldr, i) = match unhealthy("sched")[..] {
+                        [down] if down == WORKER1 => (WORKER2, 1),
+                        [down] if down == WORKER2 => (WORKER1, 0),
+                        _ => return false,
+                    };
+                    sched_workers(ldr) == 2
+                        && journal_count(ldr, UNIT, &hello) > before[i]
                         && gauge_sum(ldr, r#"kind="slots""#)
                             == gauge(WORKER1, "nix_grpc_build_slots") + gauge(WORKER2, "nix_grpc_build_slots")
-                }
+                });
             });
+            if let Err(panic) = cleanup {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+                eprintln!("the sessions test's cleanup failed as well (above)");
+            }
         }
     }
     let _restart = Restart;
