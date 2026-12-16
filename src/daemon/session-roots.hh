@@ -460,12 +460,15 @@ private:
         auto const dir = dir_ / name;
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
         nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (!locked && errno == ENOENT) {
+        if (!locked) {
+            // Not removed without the lock, which a hold may have: kept, as
+            // one we cannot remove.
+            if (int const err = errno; err != ENOENT) {
+                nix::warn("cannot lock session roots '%s': %s", dir.string(), std::system_category().message(err));
+            }
             return std::nullopt;
         }
-        if (locked) {
-            flockWaiting(locked.get(), LOCK_EX, dir);
-        }
+        flockWaiting(locked.get(), LOCK_EX, dir);
         std::error_code error;
         if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
             return mtime;
