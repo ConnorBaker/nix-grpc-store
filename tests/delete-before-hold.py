@@ -25,15 +25,22 @@ request = (
 )
 # WorkerProto::Op::AddIndirectRoot of a session's link to that path, which
 # the link's name ends with (src/daemon/session-roots.hh).
-ADD_INDIRECT_ROOT = 12
-link = "/" + os.path.basename(path)
+ADD_INDIRECT_ROOT = (12).to_bytes(8, "little")
+link = ("/" + os.path.basename(path)).encode()
 
 
 def holds(data: bytes) -> bool:
     if request in data:
         return True
-    at = data.find(ADD_INDIRECT_ROOT.to_bytes(8, "little"))
-    return at >= 0 and link.encode() in data[at:]
+    # The op, then the link as a string: its length, then its bytes.
+    at = data.find(ADD_INDIRECT_ROOT)
+    while at >= 0:
+        size = int.from_bytes(data[at + 8 : at + 16], "little")
+        named = data[at + 16 : at + 16 + size]
+        if len(named) == size and named.endswith(link):
+            return True
+        at = data.find(ADD_INDIRECT_ROOT, at + 1)
+    return False
 # WorkerProto::Op::QueryValidPaths of a set of that one path.
 QUERY_VALID_PATHS = 31
 query = (

@@ -19,6 +19,18 @@ control = os.path.dirname(out)
 ADD_INDIRECT_ROOT = (12).to_bytes(8, "little")
 
 
+def links(data):
+    """The paths of the AddIndirectRoot requests in data: the op, then the
+    path as a string (its length, then its bytes)."""
+    at = data.find(ADD_INDIRECT_ROOT)
+    while at >= 0:
+        size = int.from_bytes(data[at + 8 : at + 16], "little")
+        link = data[at + 16 : at + 16 + size]
+        if len(link) == size:
+            yield link
+        at = data.find(ADD_INDIRECT_ROOT, at + 1)
+
+
 def hold(data):
     pause = os.path.join(control, "pause")
     try:
@@ -26,12 +38,12 @@ def hold(data):
             name, _, every = f.read().strip().partition(" ")
     except FileNotFoundError:
         return
-    at = data.find(ADD_INDIRECT_ROOT)
-    end = data.find(("/" + name).encode(), at) if at >= 0 and name else -1
-    if end < 0:
+    suffix = ("/" + name).encode()
+    link = next((found for found in links(data) if name and found.endswith(suffix)), None)
+    if link is None:
         return
     # The link is <state>/sessions/<session>/<name>.
-    session = data[:end].rsplit(b"/", 1)[-1]
+    session = link.rsplit(b"/", 2)[-2]
     passed = os.path.join(control, "passed")
     with lock:
         if every != "all":
