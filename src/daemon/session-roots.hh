@@ -542,12 +542,14 @@ private:
 
     struct Removal
     {
-        enum What : uint8_t {
+        enum class What : uint8_t {
             removed, // its links are roots no more
             kept, // its links stay roots; looked at again later
             touched, // another generation held it since, at `mtime`
-        } what;
-        WallClock::time_point mtime{};
+        };
+        using enum What;
+        What what = removed;
+        WallClock::time_point mtime;
     };
 
     // Moves `name`'s directory out of the way under its exclusive lock: its

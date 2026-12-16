@@ -2083,8 +2083,8 @@ auto sandboxPolicy(const nixgrpc::Options & options, bool listenFdsEmpty, const 
     policy.connectSockets.push_back(CanonicalPath::from(options.socketPath));
     // A running GC is told of new session roots: the store's, in its state
     // directory (a chroot store's own).
-    if (auto const gc = nixgrpc::SessionRoots::gcSocketOf(options.storeUri)) {
-        policy.connectSockets.push_back(CanonicalPath::from(*gc));
+    if (auto const gcSocket = nixgrpc::SessionRoots::gcSocketOf(options.storeUri)) {
+        policy.connectSockets.push_back(CanonicalPath::from(*gcSocket));
     }
 
     // Only what the daemon binds itself: systemd hands over the main listener.
