@@ -118,7 +118,13 @@ public:
         , ttl_(ttl)
         , cap_(cap)
     {
-        std::filesystem::create_directories(dir_);
+        // A daemon that holds nothing (a scheduler, a read-only proxy) needs
+        // no writable `dir`: a hold makes it, and fails while it cannot.
+        std::error_code made;
+        std::filesystem::create_directories(dir_, made);
+        if (made) {
+            nix::warn("cannot make '%s' (%s): holding session roots fails until it can", dir_.string(), made.message());
+        }
         try {
             if (dynamic_cast<nix::IndirectRootStore *>(open_().get_ptr().get()) == nullptr) {
                 nix::warn("the store takes no indirect roots (not on this machine?): sessions will hold no paths");
@@ -312,7 +318,7 @@ private:
     static auto lockForHold(const std::filesystem::path & dir) -> nix::AutoCloseFD
     {
         for (;;) {
-            std::filesystem::create_directory(dir);
+            std::filesystem::create_directories(dir);
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
             nix::AutoCloseFD locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
             if (!locked) {
@@ -443,7 +449,8 @@ private:
 
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void adoptLocked(Clock::time_point now, WallClock::time_point wallNow)
     {
-        for (const auto & entry : std::filesystem::directory_iterator(dir_)) {
+        std::error_code missing;
+        for (const auto & entry : std::filesystem::directory_iterator(dir_, missing)) {
             std::error_code error;
             auto const mtime = std::filesystem::last_write_time(entry.path(), error);
             // Gone or unreadable: expired.

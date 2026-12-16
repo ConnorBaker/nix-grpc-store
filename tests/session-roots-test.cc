@@ -689,6 +689,31 @@ void aRepeatedHoldMakesNoNewFile(const Fixture & fixture)
     assert(files() == before);
 }
 
+// Without a writable state directory the daemon still starts: a hold fails
+// until the directory can be made, then holds. Root could write anyway.
+void aMissingStateDirectoryFailsOnlyHolds(const Fixture & fixture)
+{
+    if (::geteuid() == 0) {
+        return;
+    }
+    auto const path = fixture.add("unwritable");
+    auto const parent = fixture.dir / "unwritable";
+    std::filesystem::create_directory(parent);
+    std::filesystem::permissions(parent, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+    SessionRoots roots(fixture.open(), parent / "sessions");
+    bool threw = false;
+    try {
+        roots.hold("session", {path}, Hold::queried);
+    } catch (const std::filesystem::filesystem_error &) {
+        threw = true;
+    }
+    std::filesystem::permissions(parent, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    assert(threw);
+    roots.hold("session", {path}, Hold::queried);
+    fixture.collect();
+    assert(fixture.kept(path));
+}
+
 auto run() -> int
 {
     nix::initLibStore();
@@ -721,6 +746,7 @@ auto run() -> int
     aSessionOpenedMeanwhileEvictsNone(fixture);
     aRemovedSessionEndsAtTheNextExpiry(fixture);
     aRepeatedHoldMakesNoNewFile(fixture);
+    aMissingStateDirectoryFailsOnlyHolds(fixture);
     return EXIT_SUCCESS;
 }
 
