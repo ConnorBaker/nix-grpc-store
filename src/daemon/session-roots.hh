@@ -131,9 +131,17 @@ public:
             absl::MutexLock const lock(mutex_);
             auto found = held_.find(name);
             if (found == held_.end()) {
-                // Handing over, the successor evicts (takeover.hh).
-                if (held_.size() >= cap_ && !handingOver_) {
-                    evictOldest(now);
+                // Handing over, the successor evicts (takeover.hh). A session
+                // whose hold is under way is not evicted (evictOldest): with
+                // only such sessions left, this one comes in over the cap,
+                // and the next new session evicts back down to it.
+                while (held_.size() >= cap_ && !handingOver_) {
+                    if (!evictOldest(now)) {
+                        logLine(
+                            LogLevel::info,
+                            {{"event", "sessions_over_cap"}, {"sessions", std::to_string(held_.size() + 1)}});
+                        break;
+                    }
                 }
                 found = held_.emplace(name, Held{.last = now}).first;
             }
@@ -261,7 +269,7 @@ private:
         // means another generation held the session since (takeover.hh).
         WallClock::time_point seen;
         bool keeps = false; // held an upload or a build, not only what queries answered
-        unsigned holding = 0; // holds under way, whose directory may not be made yet
+        unsigned holding = 0; // holds under way: while any is, neither evicted nor expired
     };
 
     // Not a store path's name, which starts with its hash and a dash.
@@ -397,21 +405,32 @@ private:
             return;
         }
         expireLocked(now);
+        // Over the cap while holds are under way: the next new session evicts.
         while (held_.size() > cap_) {
-            evictOldest(now);
+            if (!evictOldest(now)) {
+                break;
+            }
         }
     }
 
     // The least recently used, of those that only queried if there are any.
-    // One that another generation held meanwhile is looked at again.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void evictOldest(Clock::time_point now)
+    // One that another generation held meanwhile is looked at again. None
+    // whose hold is under way: that hold is about to say its paths are
+    // roots. False if every session has one.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto evictOldest(Clock::time_point now) -> bool
     {
         for (;;) {
-            auto oldest = held_.begin();
+            auto oldest = held_.end();
             for (auto it = held_.begin(); it != held_.end(); ++it) {
-                if (std::pair(it->second.keeps, it->second.last) < std::pair(oldest->second.keeps, oldest->second.last)) {
+                if (it->second.holding == 0
+                    && (oldest == held_.end()
+                        || std::pair(it->second.keeps, it->second.last)
+                               < std::pair(oldest->second.keeps, oldest->second.last))) {
                     oldest = it;
                 }
+            }
+            if (oldest == held_.end()) {
+                return false;
             }
             if (auto const touched = remove(oldest->first, oldest->second.seen)) {
                 refresh(oldest->second, *touched, now);
@@ -426,7 +445,7 @@ private:
                     {{"event", "session_evicted"}, {"session", oldest->first}, {"held", "uploads_or_outputs"}});
             }
             held_.erase(oldest);
-            return;
+            return true;
         }
     }
 
@@ -462,11 +481,16 @@ private:
     {
         size_t ended = 0;
         for (auto it = held_.begin(); it != held_.end();) {
+            // A hold under way is about to say its paths are roots.
+            if (it->second.holding > 0) {
+                ++it;
+                continue;
+            }
             if (now - it->second.last < ttl_) {
                 // Its directory removed behind our back, with no hold making
                 // it: the session ended there, and holds nothing.
                 struct stat named{};
-                if (it->second.holding == 0 && ::stat((dir_ / it->first).c_str(), &named) != 0 && errno == ENOENT) {
+                if (::stat((dir_ / it->first).c_str(), &named) != 0 && errno == ENOENT) {
                     it = held_.erase(it);
                     ++ended;
                     continue;

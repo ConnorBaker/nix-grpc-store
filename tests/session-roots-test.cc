@@ -334,6 +334,82 @@ void aRemovalWaitsForAnOlderGenerationsHold(const Fixture & fixture)
 #endif
 }
 
+// A session whose hold is under way is neither evicted nor expired: the hold
+// is about to say its paths are roots. Here the hold waits for a running GC's
+// answer, its link made and registered and its directory locked, while a new
+// session comes in at the cap (1) and expiry runs past the TTL. The new
+// session comes in over the cap, and the next new one evicts back down to it.
+// The hold's lock keeps the session here as much as its count does: the count
+// alone covers the moment between hold() adding the session and that lock,
+// which no test stops in without a seam.
+void aLockedHoldKeepsItsSession(const Fixture & fixture)
+{
+#ifdef __linux__
+    auto const path = fixture.add("under-way");
+    auto const dir = fixture.dir / "under-way";
+    auto const now = SessionRoots::Clock::now();
+    auto const socket = fixture.gcSocket();
+    std::filesystem::create_directories(socket.parent_path());
+    std::filesystem::remove(socket);
+    // NOLINTNEXTLINE(misc-include-cleaner)
+    auto server = nix::createUnixDomainSocket(socket, S_IRWXU);
+    SessionRoots roots(fixture.open(), socket, dir, ttl, 1, now);
+    std::thread holder([&] -> void { roots.hold("under-way", {path}, Hold::queried, now); });
+    nix::AutoCloseFD const told(::accept(server.get(), nullptr, nullptr));
+    assert(told);
+    nix::FdSource source(told.get());
+    static_cast<void>(source.readLine());
+    // Every later hold is answered at once.
+    std::thread collector([listener = server.get()] -> void {
+        for (;;) {
+            nix::AutoCloseFD const client(::accept(listener, nullptr, nullptr));
+            if (!client) {
+                return;
+            }
+            nix::FdSource lines(client.get());
+            try {
+                for (;;) {
+                    static_cast<void>(lines.readLine());
+                    nix::writeFull(client.get(), "1");
+                }
+            } catch (const nix::Error &) {
+                continue;
+            }
+        }
+    });
+    struct stat info{};
+    int const statted = ::stat((dir / SessionRoots::nameOf("under-way")).c_str(), &info);
+    assert(statted == 0);
+    std::atomic<bool> done = false;
+    size_t over = 0;
+    size_t ended = 0;
+    std::thread other([&] -> void {
+        roots.hold("other", {fixture.add("under-way-other")}, Hold::queried, now + (ttl / 2));
+        over = roots.size();
+        ended = roots.expire(now + ttl);
+        done = true;
+    });
+    // Until both are done, or a removal waits for the hold's lock.
+    while (!done && !flockWaited(info.st_ino)) {
+        std::this_thread::yield();
+    }
+    nix::writeFull(told.get(), "1");
+    holder.join();
+    other.join();
+    ::shutdown(server.get(), SHUT_RDWR);
+    server.close();
+    collector.join();
+    std::filesystem::remove(socket);
+    fixture.collect();
+    assert(fixture.kept(path));
+    assert(over == 2 && ended == 0);
+    roots.hold("next", {fixture.add("under-way-next")}, Hold::queried, now + ttl);
+    assert(roots.size() == 1);
+#else
+    static_cast<void>(fixture);
+#endif
+}
+
 // A store without a garbage collector: its roots are no-ops.
 auto dummy() -> nix::ref<nix::Store>
 {
@@ -626,6 +702,7 @@ auto run() -> int
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
     aRemovalWaitsForAnOlderGenerationsHold(fixture);
+    aLockedHoldKeepsItsSession(fixture);
     aHoldWithoutPathsOpensNoSession(fixture);
     askersLeaveAKeeper(fixture);
     askersEvictOnlyAskersOldestFirst(fixture);
