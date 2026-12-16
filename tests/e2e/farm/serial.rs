@@ -3439,14 +3439,28 @@ fn sessions_hold_paths_without_a_nix_daemon_connection_each() {
         -H 'content-type: application/grpc' -H 'te: trailers' -H "$2" \
         --data-binary @/tmp/query https://worker1:50051/nix.remote.NixRemote/QueryValidPaths"#;
     // Ends the sessions, their roots and any connections they hold, also when
-    // an assertion fails: a restart alone would keep the roots.
+    // an assertion fails: a restart alone would keep the roots. Done once the
+    // leader counts both workers' slots again, for a next test that reads
+    // them: after worker1's new hello, as the leader's slot gauges may still
+    // be those from before the restart (exported at most once a second).
     struct Restart;
     impl Drop for Restart {
         fn drop(&mut self) {
+            let hello = format!("event=worker_hello addr={}:50051", env("NGS_WORKER1_IP"));
+            let before: Vec<u64> = WORKERS.into_iter().map(|w| journal_count(w, UNIT, &hello)).collect();
             succeed(
                 WORKER1,
                 &["sh", "-c", "rm -rf /var/lib/nix-grpc-daemon/sessions/*; systemctl restart nix-grpc-daemon"],
             );
+            retry(&[], "the leader counts worker1's slots again", || {
+                settled() && {
+                    let ldr = leader();
+                    let i = WORKERS.into_iter().position(|w| w == ldr).unwrap();
+                    journal_count(ldr, UNIT, &hello) > before[i]
+                        && gauge_sum(ldr, r#"kind="slots""#)
+                            == gauge(WORKER1, "nix_grpc_build_slots") + gauge(WORKER2, "nix_grpc_build_slots")
+                }
+            });
         }
     }
     let _restart = Restart;
