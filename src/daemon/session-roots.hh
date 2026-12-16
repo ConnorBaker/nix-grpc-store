@@ -32,10 +32,12 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/synchronization/mutex.h>
 #include <nix/store/indirect-root-store.hh>
+#include <nix/store/local-fs-store.hh>
 #include <nix/store/path.hh>
 #include <nix/store/store-api.hh>
+#include <nix/store/store-open.hh>
+#include <nix/store/store-reference.hh>
 #include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
-#include <nix/util/environment-variables.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/hash.hh>
 #include <nix/util/logging.hh>
@@ -65,10 +67,21 @@ public:
     // across restarts: a marker file in its directory says so.
     enum class Hold : uint8_t { queried, kept };
 
-    // Where the nix-daemon's GC takes new roots while it runs.
-    static auto nixGcSocket() -> std::filesystem::path
+    // Where the GC of a store with this config takes new roots while it runs:
+    // in its state directory, which a chroot store (?root=) has of its own.
+    static auto gcSocketOf(const nix::LocalFSStoreConfig & config) -> std::filesystem::path
     {
-        return std::filesystem::path(nix::getEnv("NIX_STATE_DIR").value_or("/nix/var/nix")) / "gc-socket" / "socket";
+        return std::filesystem::path(config.stateDir.get()) / "gc-socket" / "socket";
+    }
+
+    // The same for the store `uri` names, unopened; none for a store elsewhere.
+    static auto gcSocketOf(const std::string & uri) -> std::optional<std::filesystem::path>
+    {
+        auto const config = nix::resolveStoreConfig(nix::StoreReference::parse(uri));
+        if (auto const * const local = dynamic_cast<const nix::LocalFSStoreConfig *>(&*config)) {
+            return gcSocketOf(*local);
+        }
+        return std::nullopt;
     }
 
     // The directory of `session`: client-chosen, so not a file name as it is.
@@ -77,24 +90,31 @@ public:
         return nix::hashString(nix::HashAlgorithm::SHA256, session).to_string(nix::HashFormat::Nix32, false);
     }
 
+    // `dir` as the nix-daemon spells a link in it: it registers the absPath
+    // of a link (nix daemon.cc AddIndirectRoot), without '//', '.' or '..',
+    // and the entry's name is that string's hash.
+    static auto normalOf(const std::filesystem::path & dir) -> std::filesystem::path
+    {
+        auto normal = std::filesystem::absolute(dir).lexically_normal();
+        return normal.has_filename() ? normal : normal.parent_path();
+    }
+
     // Takes over the sessions an earlier run left in `dir`, at the age their
     // directory's mtime gives, ends those past `ttl` and evicts down to `cap`,
     // in eviction order. A wall clock that went
     // back counts as no time passed; one that jumped ahead while we were down
-    // ends sessions early. `gcSocket` is where a running GC takes new roots.
+    // ends sessions early.
     // NOLINTBEGIN(bugprone-easily-swappable-parameters): named at every call.
     SessionRoots(
         Open open,
-        std::filesystem::path gcSocket,
-        std::filesystem::path dir,
+        const std::filesystem::path & dir,
         std::chrono::seconds ttl = defaultTtl,
         size_t cap = defaultCap,
         Clock::time_point now = Clock::now(),
         WallClock::time_point wallNow = WallClock::now())
         // NOLINTEND(bugprone-easily-swappable-parameters)
         : open_(std::move(open))
-        , dir_(std::move(dir))
-        , gcSocket_(std::move(gcSocket))
+        , dir_(normalOf(dir))
         , ttl_(ttl)
         , cap_(cap)
     {
@@ -189,11 +209,11 @@ public:
     // it before binding (unix-domain-socket.cc:186). A GC that hangs up is
     // done. A GC that starts and finishes before this hold can still collect
     // the path; that race is older than this code.
-    void tellRunningGc(const std::vector<nix::StorePath> & paths, const nix::Store & store) const
+    static void tellRunningGc(const std::vector<nix::StorePath> & paths, const nix::LocalFSStore & store)
     {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        auto const socket = gcSocket_.string();
+        auto const socket = gcSocketOf(store.config).string();
         if (socket.size() >= sizeof(addr.sun_path)) {
             throw nix::Error("GC socket path '%s' is too long", socket);
         }
@@ -337,9 +357,8 @@ private:
         return links;
     }
 
-    void registerLinks(
+    static void registerLinks(
         const std::vector<std::filesystem::path> & links, const std::vector<nix::StorePath> & paths, nix::Store & store)
-        const
     {
         // A store elsewhere (ssh-ng) cannot see our links: nothing is held there.
         auto * const roots = dynamic_cast<nix::IndirectRootStore *>(&store);
@@ -352,22 +371,59 @@ private:
         // failed, or whose entry names another link, is registered again.
         // The nix-daemon's GC drops the registration once the link is gone.
         for (const auto & link : links) {
-            if (!registered(link)) {
-                roots->addIndirectRoot(link);
+            if (!registered(link, *roots)) {
+                registerLink(link, *roots);
             }
         }
-        tellRunningGc(paths, store);
+        tellRunningGc(paths, *roots);
     }
 
-    // Whether the nix-daemon's gcroots/auto entry for `link` names it (nix
-    // gc.cc addIndirectRoot). The state directory is the GC socket's.
-    [[nodiscard]] auto registered(const std::filesystem::path & link) const -> bool
+    // The gcroots/auto entry for `link` in the state directory of `store`
+    // (nix gc.cc addIndirectRoot).
+    [[nodiscard]] static auto entryOf(const std::filesystem::path & link, const nix::LocalFSStore & store)
+        -> std::filesystem::path
     {
         auto const hash = nix::hashString(nix::HashAlgorithm::SHA1, link.string());
-        auto const entry =
-            gcSocket_.parent_path().parent_path() / "gcroots" / "auto" / hash.to_string(nix::HashFormat::Nix32, false);
+        return std::filesystem::path(store.config.stateDir.get()) / "gcroots" / "auto"
+               / hash.to_string(nix::HashFormat::Nix32, false);
+    }
+
+    // Registers `link` with the nix-daemon, which puts the entry in its own
+    // state directory. The GC socket and registered() take that directory
+    // from the store's config: an entry not there went to another, whose
+    // running GC is not told, so the hold fails. A findRoots (a GC,
+    // --print-roots) that found the link missing before we made it may
+    // unlink the new entry once: registering again finds it then.
+    static void registerLink(const std::filesystem::path & link, nix::IndirectRootStore & roots)
+    {
+        auto const entry = entryOf(link, roots);
+        auto const there = [&] -> bool {
+            std::error_code error;
+            return std::filesystem::symlink_status(entry, error).type() != std::filesystem::file_type::not_found;
+        };
+        roots.addIndirectRoot(link);
+        if (!there()) {
+            roots.addIndirectRoot(link);
+        }
+        if (!there()) {
+            throw nix::Error(
+                "the nix-daemon's registration of '%s' is not at '%s': the store's state directory (?state=) is "
+                "not the nix-daemon's, or this process does not see it (another mount namespace)",
+                link.string(),
+                entry.string());
+        }
+    }
+
+    // Whether that entry names `link`. Not safe against a findRoots that
+    // found the entry's link missing (the session's directory moved away)
+    // and unlinks the entry after this finds it naming the new link: that
+    // link is then no root until held again. Registering anyway has the same
+    // window, as nix renames a new entry over the old; only a link name of
+    // its own for each directory of a session would close it.
+    [[nodiscard]] static auto registered(const std::filesystem::path & link, const nix::LocalFSStore & store) -> bool
+    {
         std::error_code error;
-        auto const target = std::filesystem::read_symlink(entry, error);
+        auto const target = std::filesystem::read_symlink(entryOf(link, store), error);
         return !error && target == link;
     }
 
@@ -515,7 +571,6 @@ private:
 
     Open open_;
     std::filesystem::path dir_;
-    std::filesystem::path gcSocket_;
     std::chrono::seconds ttl_;
     size_t cap_;
     absl::Mutex mutex_;
