@@ -81,15 +81,20 @@ def main(daemon, tmp):
         testdaemon.stop(proc)
 
     # Without a writable state directory the daemon still starts: only its
-    # holds fail, until the directory is writable.
+    # holds fail, until the directory is writable. The warning names it as
+    # the daemon spells it.
     unwritable = os.path.join(tmp, "unwritable")
     os.mkdir(unwritable, 0o555)
     proc, log = testdaemon.start(
-        daemon, tmp, "--listen", "127.0.0.1:0", wrap=["env", f"STATE_DIRECTORY={unwritable}/state"]
+        daemon, tmp, "--listen", "127.0.0.1:0", wrap=["env", f"STATE_DIRECTORY={unwritable}//./state"]
     )
     try:
         if testdaemon.startup(proc, log) is None:
             return fail(f"no startup line without a writable state directory (exit {proc.poll()})", log)
+        with open(log) as f:
+            text = f.read()
+        if f"{unwritable}/state" not in text or "//./" in text:
+            return fail("the warning does not name the state directory as the daemon spells it", log)
     finally:
         testdaemon.stop(proc)
 
