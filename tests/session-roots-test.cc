@@ -693,7 +693,12 @@ void aSessionThatCannotBeLockedIsKept(const Fixture & fixture)
     assert(logged.contains("event=session_kept session=" + SessionRoots::nameOf("a")));
     assert(!logged.contains("session_evicted"));
     assert(worker.roots.holdersEvicted() == 0);
-    assert(worker.stillHolds("a") && worker.stillHolds("b"));
+    auto const a = worker.dir / SessionRoots::nameOf("a");
+    assert(std::filesystem::is_directory(a) && std::filesystem::is_directory(worker.dir / SessionRoots::nameOf("b")));
+    // Descriptors back, the next new session evicts it.
+    worker.hold("d", Hold::kept);
+    assert(!std::filesystem::exists(a));
+    assert(worker.roots.holdersEvicted() > 0);
 }
 
 // Two first holds of one session at once: the one whose store opened
