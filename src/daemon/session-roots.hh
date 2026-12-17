@@ -550,6 +550,7 @@ private:
         using enum What;
         What what = removed;
         WallClock::time_point mtime;
+        std::string error; // why it is kept, if an error keeps it: logged
     };
 
     // Moves `name`'s directory out of the way under its exclusive lock: its
@@ -561,11 +562,17 @@ private:
     // be opened as a directory otherwise is no hold's and goes unlocked.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto remove(const std::string & name, WallClock::time_point seen) -> Removal
     {
+        auto removal = tryRemove(name, seen);
+        if (!removal.error.empty()) {
+            logLine(LogLevel::info, {{"event", "session_kept"}, {"session", name}, {"reason", removal.error}});
+        }
+        return removal;
+    }
+
+    // remove(), but for the log line of a session an error keeps.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto tryRemove(const std::string & name, WallClock::time_point seen) -> Removal
+    {
         auto const dir = dir_ / name;
-        auto const kept = [&](const std::string & reason) -> Removal {
-            logLine(LogLevel::info, {{"event", "session_kept"}, {"session", name}, {"reason", reason}});
-            return {.what = Removal::kept};
-        };
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,bugprone-signed-bitwise): C API takes int flags.
         nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!locked) {
@@ -574,53 +581,71 @@ private:
                 return {.what = Removal::removed};
             }
             if (err == EMFILE || err == ENFILE || err == ENOMEM) {
-                return kept(std::system_category().message(err));
+                return {.what = Removal::kept, .error = std::system_category().message(err)};
             }
-        } else {
-            // NOLINTNEXTLINE(bugprone-signed-bitwise): C API takes int flags.
-            while (::flock(locked.get(), LOCK_EX | LOCK_NB) != 0) {
-                if (errno == EWOULDBLOCK) {
-                    return {.what = Removal::kept};
-                }
-                if (errno != EINTR) {
-                    return kept(std::system_category().message(errno));
-                }
+        } else if (auto stays = lockedToGo(locked.get(), dir, seen)) {
+            return std::move(*stays);
+        }
+        return moveAway(dir, name);
+    }
+
+    // Locks `locked`, the directory `dir` named when opened, for its removal:
+    // none if it may go. Not if a hold has the lock (it is under way), if
+    // another generation moved it away since and a hold may have made a new
+    // one, or if its mtime is not `seen` (held since); those are looked at
+    // again later.
+    static auto lockedToGo(int locked, const std::filesystem::path & dir, WallClock::time_point seen)
+        -> std::optional<Removal>
+    {
+        // NOLINTNEXTLINE(bugprone-signed-bitwise): C API takes int flags.
+        while (::flock(locked, LOCK_EX | LOCK_NB) != 0) {
+            if (errno == EWOULDBLOCK) {
+                return Removal{.what = Removal::kept};
             }
-            // Locked, the directory the path names stays it: unless another
-            // generation moved this one away since we opened it, and a hold
-            // may have made a new one, which is left for a later look.
-            struct stat named{};
-            if (::stat(dir.c_str(), &named) != 0) {
-                if (errno == ENOENT) {
-                    return {.what = Removal::removed};
-                }
-                return kept(std::system_category().message(errno));
-            }
-            struct stat opened{};
-            if (::fstat(locked.get(), &opened) != 0 || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
-                return {.what = Removal::kept};
-            }
-            std::error_code error;
-            if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
-                return {.what = Removal::touched, .mtime = mtime};
+            if (errno != EINTR) {
+                return Removal{.what = Removal::kept, .error = std::system_category().message(errno)};
             }
         }
-        std::filesystem::path doomed;
+        // Locked, the directory the path names stays it.
+        struct stat named{};
+        if (::stat(dir.c_str(), &named) != 0) {
+            if (errno == ENOENT) {
+                return Removal{.what = Removal::removed};
+            }
+            return Removal{.what = Removal::kept, .error = std::system_category().message(errno)};
+        }
+        struct stat opened{};
+        if (::fstat(locked, &opened) != 0 || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+            return Removal{.what = Removal::kept};
+        }
         std::error_code error;
-        // Past a name an earlier run with this pid left (a reused pid).
-        do {
-            doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+        if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
+            return Removal{.what = Removal::touched, .mtime = mtime};
+        }
+        return std::nullopt;
+    }
+
+    // Moves `dir` to a hidden name of this pid, past one an earlier run with
+    // the same (reused) pid left.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto moveAway(const std::filesystem::path & dir, const std::string & name)
+        -> Removal
+    {
+        for (;;) {
+            auto doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+            std::error_code error;
             std::filesystem::rename(dir, doomed, error);
-        } while (error == std::errc::directory_not_empty || error == std::errc::file_exists
-                 || error == std::errc::is_a_directory);
-        if (error == std::errc::no_such_file_or_directory) {
-            return {.what = Removal::removed};
+            if (!error) {
+                doomed_.push_back(std::move(doomed));
+                return {.what = Removal::removed};
+            }
+            if (error == std::errc::no_such_file_or_directory) {
+                return {.what = Removal::removed};
+            }
+            if (error != std::errc::directory_not_empty && error != std::errc::file_exists
+                && error != std::errc::is_a_directory) {
+                return {.what = Removal::kept, .error = error.message()};
+            }
         }
-        if (error) {
-            return kept(error.message());
-        }
-        doomed_.push_back(std::move(doomed));
-        return {.what = Removal::removed};
     }
 
     // What remove() moved away, and what an earlier run left so. One that

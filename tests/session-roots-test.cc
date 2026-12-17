@@ -693,11 +693,12 @@ void aSessionThatCannotBeLockedIsKept(const Fixture & fixture)
     assert(logged.contains("event=session_kept session=" + SessionRoots::nameOf("a")));
     assert(!logged.contains("session_evicted"));
     assert(worker.roots.holdersEvicted() == 0);
-    auto const a = worker.dir / SessionRoots::nameOf("a");
-    assert(std::filesystem::is_directory(a) && std::filesystem::is_directory(worker.dir / SessionRoots::nameOf("b")));
+    auto const oldest = worker.dir / SessionRoots::nameOf("a");
+    assert(std::filesystem::is_directory(oldest));
+    assert(std::filesystem::is_directory(worker.dir / SessionRoots::nameOf("b")));
     // Descriptors back, the next new session evicts it.
     worker.hold("d", Hold::kept);
-    assert(!std::filesystem::exists(a));
+    assert(!std::filesystem::exists(oldest));
     assert(worker.roots.holdersEvicted() > 0);
 }
 

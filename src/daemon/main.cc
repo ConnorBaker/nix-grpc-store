@@ -2052,6 +2052,7 @@ auto sessionsDir() -> std::filesystem::path
         auto dir = base / "sessions";
         std::error_code error;
         std::filesystem::create_directories(dir, error);
+        // NOLINTNEXTLINE(misc-include-cleaner): W_OK comes from <unistd.h>; darwin declares it in <sys/unistd.h>.
         if (!error && ::access(dir.c_str(), W_OK) == 0) {
             return dir;
         }
