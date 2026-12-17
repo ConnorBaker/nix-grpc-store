@@ -586,6 +586,20 @@ private:
                     return kept(std::system_category().message(errno));
                 }
             }
+            // Locked, the directory the path names stays it: unless another
+            // generation moved this one away since we opened it, and a hold
+            // may have made a new one, which is left for a later look.
+            struct stat named{};
+            if (::stat(dir.c_str(), &named) != 0) {
+                if (errno == ENOENT) {
+                    return {.what = Removal::removed};
+                }
+                return kept(std::system_category().message(errno));
+            }
+            struct stat opened{};
+            if (::fstat(locked.get(), &opened) != 0 || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+                return {.what = Removal::kept};
+            }
             std::error_code error;
             if (auto const mtime = std::filesystem::last_write_time(dir, error); !error && mtime != seen) {
                 return {.what = Removal::touched, .mtime = mtime};
