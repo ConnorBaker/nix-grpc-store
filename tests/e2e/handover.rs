@@ -234,6 +234,19 @@ fn hand_over_to(config: &str) -> (String, String) {
     (old, new)
 }
 
+// Whether `pid` holds a lock on the database of substituter lookups. SQLite
+// keeps one on its WAL index while a connection is open, and fork() does not
+// pass it on: a process that serves on a connection its parent opened holds
+// none.
+fn locks_lookups(pid: &str) -> bool {
+    let inode = query(MACHINE, &["sh", "-c", "stat -c %i /var/cache/nix-grpc-daemon/nix/*.sqlite-shm"]);
+    let inode = format!(":{}", inode.trim());
+    query(MACHINE, &["cat", "/proc/locks"]).lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.get(4) == Some(&pid) && fields.get(5).is_some_and(|dev| dev.ends_with(&inode))
+    })
+}
+
 // A configuration whose daemon is not the running configuration's.
 fn other() -> &'static str {
     let next = format!("{}/specialisation/next", env("NGS_BASE_SYSTEM"));
@@ -293,6 +306,7 @@ fn a_reload_hands_the_node_over_while_a_build_runs() {
         assert!(new_exe.contains("nix-grpc-daemon-next"), "{new_exe}");
     }
     assert_journal(UNIT, &format!("event=handed_over pid={new}$"));
+    assert!(locks_lookups(&new), "the new generation serves lookups on a connection opened before a fork");
     // The old generation drains, as builds arrived when this node refused
     // them.
     wait_journal_above(UNIT, "event=draining", draining, &[UNIT]);
