@@ -166,7 +166,7 @@ public:
                 // only such sessions left, this one comes in over the cap,
                 // and the next new session evicts back down to it.
                 while (held_.size() >= cap_ && !handingOver_) {
-                    if (!evictOldest(now)) {
+                    if (!evictOldest(now, stamp)) {
                         logLine(
                             LogLevel::info,
                             {{"event", "sessions_over_cap"}, {"sessions", std::to_string(held_.size() + 1)}});
@@ -251,12 +251,12 @@ public:
     }
 
     // None while handing over: the successor expires (takeover.hh).
-    auto expire(Clock::time_point now = Clock::now()) -> size_t
+    auto expire(Clock::time_point now = Clock::now(), WallClock::time_point wallNow = WallClock::now()) -> size_t
     {
         size_t ended = 0;
         {
             absl::MutexLock const lock(mutex_);
-            ended = handingOver_ ? 0 : expireLocked(now);
+            ended = handingOver_ ? 0 : expireLocked(now, wallNow);
         }
         removeDoomed();
         return ended;
@@ -330,11 +330,13 @@ private:
     // not keep the daemon up.
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void endHold(const std::string & name, bool failed)
     {
+        // Neither eviction nor expiry erases a session while a hold is under
+        // way, so this hold's count is there.
         auto const found = held_.find(name);
-        if (found == held_.end()) {
-            return;
+        if (found == held_.end() || found->second.holding == 0) {
+            nix::unreachable();
         }
-        found->second.holding -= found->second.holding > 0 ? 1 : 0;
+        --found->second.holding;
         std::error_code unknown;
         if (failed && found->second.holding == 0 && !std::filesystem::is_directory(dir_ / name, unknown) && !unknown) {
             held_.erase(found);
@@ -470,10 +472,9 @@ private:
     }
 
     // Another generation held the session at `mtime`.
-    void refresh(Held & held, WallClock::time_point mtime, Clock::time_point now) const
+    void refresh(Held & held, WallClock::time_point mtime, Clock::time_point now, WallClock::time_point wallNow) const
     {
-        held.last =
-            std::max(held.last, now - std::chrono::duration_cast<Clock::duration>(ageAt(mtime, WallClock::now())));
+        held.last = std::max(held.last, now - std::chrono::duration_cast<Clock::duration>(ageAt(mtime, wallNow)));
         held.seen = mtime;
     }
 
@@ -507,10 +508,10 @@ private:
         if (handingOver_) {
             return;
         }
-        expireLocked(now);
+        expireLocked(now, wallNow);
         // Over the cap while holds are under way: the next new session evicts.
         while (held_.size() > cap_) {
-            if (!evictOldest(now)) {
+            if (!evictOldest(now, wallNow)) {
                 break;
             }
         }
@@ -520,7 +521,7 @@ private:
     // One that another generation held meanwhile is looked at again. None
     // whose hold is under way: that hold is about to say its paths are
     // roots; nor one that remove() keeps. False if every session is such.
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto evictOldest(Clock::time_point now) -> bool
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto evictOldest(Clock::time_point now, WallClock::time_point wallNow) -> bool
     {
         std::vector<std::string> kept;
         for (;;) {
@@ -538,7 +539,7 @@ private:
             }
             auto const removal = remove(oldest->first, oldest->second.seen);
             if (removal.what == Removal::touched) {
-                refresh(oldest->second, removal.mtime, now);
+                refresh(oldest->second, removal.mtime, now, wallNow);
                 continue;
             }
             if (removal.what == Removal::kept) {
@@ -685,7 +686,7 @@ private:
         }
     }
 
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now) -> size_t
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) auto expireLocked(Clock::time_point now, WallClock::time_point wallNow) -> size_t
     {
         size_t ended = 0;
         for (auto it = held_.begin(); it != held_.end();) {
@@ -709,7 +710,7 @@ private:
             // Held since, or kept: looked at again at the next expiry.
             auto const removal = remove(it->first, it->second.seen);
             if (removal.what == Removal::touched) {
-                refresh(it->second, removal.mtime, now);
+                refresh(it->second, removal.mtime, now, wallNow);
             }
             if (removal.what != Removal::removed) {
                 ++it;

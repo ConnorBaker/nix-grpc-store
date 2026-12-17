@@ -817,6 +817,23 @@ void aMissingStateDirectoryFailsOnlyHolds(const Fixture & fixture)
     assert(fixture.kept(path));
 }
 
+// A session another generation held after this one adopted it is not ended
+// at what was its expiry here: its directory's mtime says it was held since.
+void aSessionHeldElsewhereSinceStays(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const path = fixture.add("held-elsewhere");
+    auto const dir = fixture.dir / "held-elsewhere";
+    SessionRoots older(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
+    older.hold("session", {path}, Hold::queried, now);
+    SessionRoots newer(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
+    older.hold("session", {path}, Hold::queried, now);
+    assert(newer.expire(now + ttl) == 0);
+    assert(newer.size() == 1);
+    fixture.collect();
+    assert(fixture.kept(path));
+}
+
 // A first hold that fails before its session has a directory (here a file is
 // in the way) opens no session.
 void aFailedFirstHoldOpensNoSession(const Fixture & fixture)
@@ -889,6 +906,7 @@ auto run() -> int
     aMissingStateDirectoryFailsOnlyHolds(fixture);
     aMovedAwayNameInUseIsPassedOver(fixture);
     aFailedFirstHoldOpensNoSession(fixture);
+    aSessionHeldElsewhereSinceStays(fixture);
     return EXIT_SUCCESS;
 }
 
