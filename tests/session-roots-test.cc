@@ -817,6 +817,23 @@ void aMissingStateDirectoryFailsOnlyHolds(const Fixture & fixture)
     assert(fixture.kept(path));
 }
 
+// A first hold that fails before its session has a directory (here a file is
+// in the way) opens no session.
+void aFailedFirstHoldOpensNoSession(const Fixture & fixture)
+{
+    auto const dir = fixture.dir / "failed-first";
+    SessionRoots roots(fixture.open(), dir);
+    std::ofstream{dir / SessionRoots::nameOf("session")}.put('x');
+    bool threw = false;
+    try {
+        roots.hold("session", {fixture.add("failed-first")}, Hold::kept);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    assert(threw);
+    assert(roots.size() == 0);
+}
+
 // An ended session's directory is moved to a name of this pid; one an earlier
 // run with the same pid left there is passed over, and the session still ends.
 void aMovedAwayNameInUseIsPassedOver(const Fixture & fixture)
@@ -871,6 +888,7 @@ auto run() -> int
     aRepeatedHoldMakesNoNewFile(fixture);
     aMissingStateDirectoryFailsOnlyHolds(fixture);
     aMovedAwayNameInUseIsPassedOver(fixture);
+    aFailedFirstHoldOpensNoSession(fixture);
     return EXIT_SUCCESS;
 }
 

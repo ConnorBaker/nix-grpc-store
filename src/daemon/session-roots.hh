@@ -184,14 +184,12 @@ public:
         // Not under mutex_, which a removal holds as it takes this lock.
         auto const dir = dir_ / name;
         std::optional<WallClock::time_point> seen;
-        auto const done = [&] -> void {
+        auto const done = [&](bool failed) -> void {
             absl::MutexLock const lock(mutex_);
-            if (auto const found = held_.find(name); found != held_.end()) {
-                found->second.holding -= found->second.holding > 0 ? 1 : 0;
-                if (seen && found->second.seen == stamp) {
-                    found->second.seen = *seen;
-                }
+            if (auto const found = held_.find(name); found != held_.end() && seen && found->second.seen == stamp) {
+                found->second.seen = *seen;
             }
+            endHold(name, failed);
         };
         try {
             auto const locked = lockForHold(dir);
@@ -200,10 +198,10 @@ public:
             seen = std::filesystem::last_write_time(dir); // as the filesystem keeps it
             registerLinks(links, paths, *store);
         } catch (...) {
-            done();
+            done(true);
             throw;
         }
-        done();
+        done(false);
     }
 
     // A running GC read the indirect roots when it started (nix 7dc6d7f2
@@ -324,6 +322,22 @@ private:
             if (errno != EINTR) {
                 throw nix::SysError("locking '%s'", dir.string());
             }
+        }
+    }
+
+    // A hold of `name` ended. A session whose holds all failed before making
+    // its directory holds nothing: it takes no place under the cap and does
+    // not keep the daemon up.
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) void endHold(const std::string & name, bool failed)
+    {
+        auto const found = held_.find(name);
+        if (found == held_.end()) {
+            return;
+        }
+        found->second.holding -= found->second.holding > 0 ? 1 : 0;
+        std::error_code unknown;
+        if (failed && found->second.holding == 0 && !std::filesystem::is_directory(dir_ / name, unknown) && !unknown) {
+            held_.erase(found);
         }
     }
 
