@@ -2,7 +2,8 @@
 """The daemon's startup line names the ports it bound: the gRPC port and the
 metrics port of a daemon started on port 0, "activated" for a listener handed
 over as systemd hands it, no port for a unix socket, and metrics port 0
-without --metrics-listen.
+without --metrics-listen. A daemon without a writable state directory starts,
+and under --sandbox says its holds fail until a restart.
 
 usage: startup-line-test.py <nix-grpc-daemon>
 """
@@ -77,7 +78,34 @@ def main(daemon, tmp):
             return fail(f"a daemon on a unix socket names a port, or bound none: {fields}", log)
     finally:
         testdaemon.stop(proc)
-    print(f"PASS: port={port} metrics_port={mport}; handed over: port=activated metrics_port=0; unix: no port")
+
+    # Without a writable state directory the daemon still starts: only its
+    # holds fail, until the directory is writable.
+    unwritable = os.path.join(tmp, "unwritable")
+    os.mkdir(unwritable, 0o555)
+    proc, log = testdaemon.start(
+        daemon, tmp, "--listen", "127.0.0.1:0", wrap=["env", f"STATE_DIRECTORY={unwritable}/state"]
+    )
+    try:
+        if testdaemon.startup(proc, log) is None:
+            return fail(f"no startup line without a writable state directory (exit {proc.poll()})", log)
+    finally:
+        testdaemon.stop(proc)
+
+    # Under --sandbox the daemon may write the sessions directory only, not the
+    # state directory it would go in, so one missing at startup stays missing.
+    proc, log = testdaemon.start(
+        daemon, tmp, "--listen", "127.0.0.1:0", "--sandbox", wrap=["env", f"STATE_DIRECTORY={unwritable}"]
+    )
+    try:
+        testdaemon.startup(proc, log)
+        with open(log) as f:
+            if "holds fail until a restart" not in f.read():
+                return fail("--sandbox without a sessions directory does not say holds fail until a restart", log)
+    finally:
+        testdaemon.stop(proc)
+    print(f"PASS: port={port} metrics_port={mport}; handed over: port=activated metrics_port=0; unix: no port; "
+          "starts without a writable state directory, and under --sandbox may not write it")
     return 0
 
 
