@@ -597,11 +597,16 @@ private:
         nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!locked) {
             int const err = errno;
-            // Unless a dangling symlink is there: it goes as one that is no
-            // directory does.
+            // Gone; or a dangling symlink, which goes as one that is no
+            // directory does; or a directory another generation's hold made
+            // since, which only a removal that locked it may move: that one
+            // is looked at again.
             struct stat named{};
             if (err == ENOENT && ::lstat(dir.c_str(), &named) != 0) {
                 return {.what = Removal::removed};
+            }
+            if (err == ENOENT && S_ISDIR(named.st_mode)) {
+                return {.what = Removal::kept};
             }
             if (err == EMFILE || err == ENFILE || err == ENOMEM) {
                 return {.what = Removal::kept, .error = std::system_category().message(err)};
