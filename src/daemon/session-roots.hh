@@ -180,7 +180,6 @@ public:
             found->second.keeps = found->second.keeps || why == Hold::kept;
             ++found->second.holding;
         }
-        removeDoomed();
         // Not under mutex_, which a removal holds as it takes this lock.
         auto const dir = dir_ / name;
         std::optional<WallClock::time_point> seen;
@@ -192,6 +191,8 @@ public:
             endHold(name, failed);
         };
         try {
+            // In the try: the count above is undone however this ends.
+            removeDoomed();
             auto const locked = lockForHold(dir);
             auto const links = link(dir, paths, why, *store);
             std::filesystem::last_write_time(dir, stamp);
