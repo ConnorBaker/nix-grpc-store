@@ -785,6 +785,23 @@ void aMissingStateDirectoryFailsOnlyHolds(const Fixture & fixture)
     assert(fixture.kept(path));
 }
 
+// An ended session's directory is moved to a name of this pid; one an earlier
+// run with the same pid left there is passed over, and the session still ends.
+void aMovedAwayNameInUseIsPassedOver(const Fixture & fixture)
+{
+    auto const now = SessionRoots::Clock::now();
+    auto const path = fixture.add("reused-pid");
+    auto const dir = fixture.dir / "reused-pid";
+    SessionRoots roots(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
+    roots.hold("session", {path}, Hold::queried, now);
+    auto const name = SessionRoots::nameOf("session");
+    std::filesystem::create_directories(dir / ("." + name + "." + std::to_string(::getpid()) + ".0") / "left");
+    assert(roots.expire(now + ttl) == 1);
+    assert(!std::filesystem::exists(dir / name));
+    fixture.collect();
+    assert(!fixture.kept(path));
+}
+
 auto run() -> int
 {
     nix::initLibStore();
@@ -820,6 +837,7 @@ auto run() -> int
     aRemovedSessionEndsAtTheNextExpiry(fixture);
     aRepeatedHoldMakesNoNewFile(fixture);
     aMissingStateDirectoryFailsOnlyHolds(fixture);
+    aMovedAwayNameInUseIsPassedOver(fixture);
     return EXIT_SUCCESS;
 }
 

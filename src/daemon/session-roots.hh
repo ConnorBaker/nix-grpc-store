@@ -591,9 +591,14 @@ private:
                 return {.what = Removal::touched, .mtime = mtime};
             }
         }
-        auto doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+        std::filesystem::path doomed;
         std::error_code error;
-        std::filesystem::rename(dir, doomed, error);
+        // Past a name an earlier run with this pid left (a reused pid).
+        do {
+            doomed = dir_ / ("." + name + "." + std::to_string(::getpid()) + "." + std::to_string(doomedCount_++));
+            std::filesystem::rename(dir, doomed, error);
+        } while (error == std::errc::directory_not_empty || error == std::errc::file_exists
+                 || error == std::errc::is_a_directory);
         if (error == std::errc::no_such_file_or_directory) {
             return {.what = Removal::removed};
         }
