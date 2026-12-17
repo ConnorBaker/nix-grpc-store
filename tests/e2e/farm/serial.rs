@@ -1117,7 +1117,8 @@ impl Drop for NoLogDir {
 
 /// Worker2's store takes no new file while it has bytes to spare, so the
 /// free space that `minFree` looks at does not show it. Nor do its temp
-/// roots, which share the store's disk.
+/// roots and the directory of its substituter lookups, which share the
+/// store's disk.
 struct NoInodes;
 
 const NO_INODES: &str = "/nix/.rw-store/noinodes";
@@ -1129,7 +1130,12 @@ impl NoInodes {
         let fill = r#"mkdir "$1" && cd "$1" && seq "$(stat -f -c %d /nix/.rw-store)" | xargs touch 2>/dev/null; true"#;
         succeed(WORKER2, &["sh", "-c", fill, "sh", NO_INODES]);
         let guard = NoInodes;
-        for probe in ["/nix/.rw-store/probe", "/nix/var/nix/temproots/probe"] {
+        let probes = [
+            "/nix/.rw-store/probe",
+            "/nix/var/nix/temproots/probe",
+            "/var/cache/nix-grpc-daemon/nix/probe",
+        ];
+        for probe in probes {
             let out = fail(WORKER2, &["touch", probe]);
             assert!(out.contains("No space left on device"), "{out}");
         }
@@ -1280,9 +1286,11 @@ fn an_upload_its_worker_has_no_disk_for_is_retried() {
 
 /// A full worker answers an upload that needs a path only the cache has as
 /// unavailable, which the client retries, not as an error. A fetch of that
-/// path it serves from the cache, which needs no disk.
+/// path it serves from the cache, which needs no disk, also when it has
+/// looked nothing up since it started.
 #[test]
 fn an_upload_a_full_worker_has_no_disk_for_is_retried_and_a_fetch_is_served() {
+    succeed(WORKER2, &["systemctl", "restart", UNIT]);
     farm_ready();
     let src = random_source("noroomref");
     succeed(CLIENT, &["nix", "copy", "--to", &direct(WORKER1), &src]);
