@@ -4,7 +4,7 @@ metrics port of a daemon started on port 0, "activated" for a listener handed
 over as systemd hands it, no port for a unix socket, and metrics port 0
 without --metrics-listen. A daemon without a writable state directory starts,
 and under --sandbox says its holds fail until a restart. A relative
-STATE_DIRECTORY is refused.
+STATE_DIRECTORY, or without one a relative XDG state directory, is refused.
 
 usage: startup-line-test.py <nix-grpc-daemon>
 """
@@ -114,6 +114,19 @@ def main(daemon, tmp):
         with open(log) as f:
             if "is not an absolute path" not in f.read():
                 return fail("a relative STATE_DIRECTORY is refused without saying why", log)
+    finally:
+        testdaemon.stop(proc)
+    # So would a relative XDG state directory, without STATE_DIRECTORY.
+    proc, log = testdaemon.start(
+        daemon, tmp, "--listen", "127.0.0.1:0",
+        wrap=["env", "-u", "STATE_DIRECTORY", "-u", "NIX_STATE_HOME", "XDG_STATE_HOME=state"],
+    )
+    try:
+        if testdaemon.startup(proc, log) is not None:
+            return fail("a relative XDG_STATE_HOME is not refused", log)
+        with open(log) as f:
+            if "is not an absolute path" not in f.read():
+                return fail("a relative XDG_STATE_HOME is refused without saying why", log)
     finally:
         testdaemon.stop(proc)
     print(f"PASS: port={port} metrics_port={mport}; handed over: port=activated metrics_port=0; unix: no port; "
