@@ -596,7 +596,10 @@ private:
         nix::AutoCloseFD const locked(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!locked) {
             int const err = errno;
-            if (err == ENOENT) {
+            // Unless a dangling symlink is there: it goes as one that is no
+            // directory does.
+            struct stat named{};
+            if (err == ENOENT && ::lstat(dir.c_str(), &named) != 0) {
                 return {.what = Removal::removed};
             }
             if (err == EMFILE || err == ENFILE || err == ENOMEM) {

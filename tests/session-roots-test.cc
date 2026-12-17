@@ -834,6 +834,22 @@ void aSessionHeldElsewhereSinceStays(const Fixture & fixture)
     assert(fixture.kept(path));
 }
 
+// A dangling symlink where a session's directory would be goes, as an
+// expired session does, and does not stop that session's holds.
+void aDanglingSessionLinkGoes(const Fixture & fixture)
+{
+    auto const dir = fixture.dir / "dangling";
+    std::filesystem::create_directories(dir);
+    auto const link = dir / SessionRoots::nameOf("session");
+    std::filesystem::create_symlink(dir / "nowhere", link);
+    SessionRoots roots(fixture.open(), dir);
+    assert(!std::filesystem::is_symlink(link));
+    auto const path = fixture.add("dangling");
+    roots.hold("session", {path}, Hold::queried);
+    fixture.collect();
+    assert(fixture.kept(path));
+}
+
 // A first hold that fails before its session has a directory (here a file is
 // in the way) opens no session.
 void aFailedFirstHoldOpensNoSession(const Fixture & fixture)
@@ -906,6 +922,7 @@ auto run() -> int
     aMissingStateDirectoryFailsOnlyHolds(fixture);
     aMovedAwayNameInUseIsPassedOver(fixture);
     aFailedFirstHoldOpensNoSession(fixture);
+    aDanglingSessionLinkGoes(fixture);
     aSessionHeldElsewhereSinceStays(fixture);
     return EXIT_SUCCESS;
 }
