@@ -228,6 +228,32 @@ void anUnremovableSessionDoesNotStopExpiry(const Fixture & fixture)
     assert(std::filesystem::is_empty(dir));
 }
 
+// A session's directory that cannot be searched (EACCES) is adopted at
+// startup, not a failed start, and goes at its expiry. Root could search it.
+void anUnsearchableSessionIsAdopted(const Fixture & fixture)
+{
+    if (::geteuid() == 0) {
+        return;
+    }
+    auto const now = SessionRoots::Clock::now();
+    auto const dir = fixture.dir / "unsearchable";
+    auto const closed = dir / SessionRoots::nameOf("closed");
+    std::filesystem::create_directories(closed);
+    std::filesystem::permissions(closed, std::filesystem::perms::none);
+    bool threw = false;
+    try {
+        SessionRoots roots(fixture.open(), dir, ttl, SessionRoots::defaultCap, now);
+        assert(roots.size() == 1);
+        assert(roots.expire(now + ttl) == 1);
+    } catch (const std::filesystem::filesystem_error &) {
+        threw = true;
+    }
+    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
+        std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all);
+    }
+    assert(!threw);
+}
+
 // A file where a session's directory would be: no hold can lock it, so it
 // goes, as an expired session does.
 void aSessionThatIsNoDirectoryGoes(const Fixture & fixture)
@@ -823,6 +849,7 @@ auto run() -> int
     aRestartEvictsDownToTheCap(fixture);
     anUnremovableSessionDoesNotStopExpiry(fixture);
     aSessionThatIsNoDirectoryGoes(fixture);
+    anUnsearchableSessionIsAdopted(fixture);
     aLiveSessionKeepsTheDaemonUp(fixture);
     aRemovalSkipsAnOlderGenerationsHold(fixture);
     aLockedHoldKeepsItsSession(fixture);

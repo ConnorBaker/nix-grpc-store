@@ -484,7 +484,11 @@ private:
                 found->second.last = std::max(found->second.last, last);
                 found->second.seen = mtime;
             }
-            found->second.keeps = found->second.keeps || std::filesystem::exists(entry.path() / keepsMarker);
+            // One we cannot search keeps nothing we know of; no hold can lock
+            // it either, so it goes as remove() finds it.
+            std::error_code unsearchable;
+            found->second.keeps =
+                found->second.keeps || std::filesystem::exists(entry.path() / keepsMarker, unsearchable);
         }
         if (handingOver_) {
             return;
