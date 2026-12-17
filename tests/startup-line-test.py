@@ -3,7 +3,8 @@
 metrics port of a daemon started on port 0, "activated" for a listener handed
 over as systemd hands it, no port for a unix socket, and metrics port 0
 without --metrics-listen. A daemon without a writable state directory starts,
-and under --sandbox says its holds fail until a restart.
+and under --sandbox says its holds fail until a restart. A relative
+STATE_DIRECTORY is refused.
 
 usage: startup-line-test.py <nix-grpc-daemon>
 """
@@ -104,8 +105,19 @@ def main(daemon, tmp):
                 return fail("--sandbox without a sessions directory does not say holds fail until a restart", log)
     finally:
         testdaemon.stop(proc)
+
+    # A relative state directory would make relative roots: refused.
+    proc, log = testdaemon.start(daemon, tmp, "--listen", "127.0.0.1:0", wrap=["env", "STATE_DIRECTORY=state"])
+    try:
+        if testdaemon.startup(proc, log) is not None:
+            return fail("a relative STATE_DIRECTORY is not refused", log)
+        with open(log) as f:
+            if "is not an absolute path" not in f.read():
+                return fail("a relative STATE_DIRECTORY is refused without saying why", log)
+    finally:
+        testdaemon.stop(proc)
     print(f"PASS: port={port} metrics_port={mport}; handed over: port=activated metrics_port=0; unix: no port; "
-          "starts without a writable state directory, and under --sandbox may not write it")
+          "starts without a writable state directory, and under --sandbox may not write it; refuses a relative one")
     return 0
 
 
