@@ -106,7 +106,7 @@ def main(daemon, tmp):
     finally:
         testdaemon.stop(proc)
 
-    # A relative state directory would make relative roots: refused.
+    # A relative state directory would depend on where the daemon was started: refused.
     proc, log = testdaemon.start(daemon, tmp, "--listen", "127.0.0.1:0", wrap=["env", "STATE_DIRECTORY=state"])
     try:
         if testdaemon.startup(proc, log) is not None:
