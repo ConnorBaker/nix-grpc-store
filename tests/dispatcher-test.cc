@@ -19,6 +19,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -398,7 +399,7 @@ void testOldSessionEndKeepsTheReconnectedWorker()
     std::vector<SchedMsg> toClient;
     Dispatcher::Worker oldSession{.send = recordInto(toOld), .abort = {}, .id = {}};
     disp.workerMsgs(oldSession, helloFrom("w1:50051", 3));
-    auto client = disp.connectClient(recordMsgsInto(toClient), [] -> void {});
+    auto client = disp.connectClient(recordMsgsInto(toClient), {});
     disp.clientMsgs(client, wantOf(drvA));
     assert(expectsIn(toOld) == 1);
     // One free slot elsewhere, fewer than w1's: drvA must not land there.
@@ -1240,7 +1241,7 @@ void testKeptQueuedExpiryExported()
         return metrics.schedSystemNow("x86_64-linux", "kvm", kind);
     };
     auto const follow = [&disp](const char * drv, uint32_t linger, const char * lease) -> Dispatcher::ClientPtr {
-        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, [] -> void {});
+        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, {});
         ClientMsgs want;
         auto * wnt = want.add_msgs()->mutable_want();
         wnt->set_drv_path(drv);
@@ -1311,9 +1312,9 @@ void aClientAfterTheKeptTimeIsToldUnplaceable()
 }
 
 // A message whose answer cannot be sent fails, and on a lookup thread that
-// ends its client. It has left the queue by then: the client's next message
-// is applied from where it is, and the failed one is not applied again.
-void aMessageThatFailsLeavesTheQueue()
+// refuses its client, with the reason. The refusal is final: the failed
+// message is not applied again, and what the client sends after it is dropped.
+void aMessageThatFailsRefusesItsClient()
 {
     constexpr size_t tooLong = 65; // a system this long is answered Unplaceable
     nixgrpc::Metrics metrics{""};
@@ -1325,7 +1326,7 @@ void aMessageThatFailsLeavesTheQueue()
             .nowMs = [] -> double { return 0; }},
         metrics};
     int answers = 0;
-    std::promise<void> ended;
+    std::promise<std::string> refused;
     auto const client = disp.connectClient(
         [&](const nix::remote::SchedMsg & msg) -> bool {
             answers += msg.has_unplaceable() ? 1 : 0;
@@ -1334,7 +1335,7 @@ void aMessageThatFailsLeavesTheQueue()
             }
             return true;
         },
-        [&] -> void { ended.set_value(); });
+        [&](std::string_view why) -> void { refused.set_value(std::string(why)); });
     auto const sends = [&](bool lookedUp) -> bool {
         nix::remote::ClientMsgs msgs;
         auto * want = msgs.add_msgs()->mutable_want();
@@ -1351,10 +1352,35 @@ void aMessageThatFailsLeavesTheQueue()
         return true;
     };
     assert(sends(true)); // fails on the lookup thread
-    assert(ended.get_future().wait_for(std::chrono::minutes(1)) == std::future_status::ready);
+    auto reason = refused.get_future();
+    assert(reason.wait_for(std::chrono::minutes(1)) == std::future_status::ready);
+    assert(reason.get() == "the stream is gone");
     assert(sends(false));
-    assert(answers == 2);
+    assert(answers == 1);
     disp.clientGone(client);
+}
+
+// A Cancel or a Release applied between a refusal and the stream's end
+// counts: held for a client's return, or kept for its lease, the build
+// would keep its slot for nobody. A Want does not.
+void aCancelAfterARefusalCounts()
+{
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1", 3); // one slot stays free
+    farm.wantKeptAndLeave("r.drv", askedS, "chain-1");
+    farm.want("a.drv");
+    assert(worker.expected.size() == 2);
+    farm.client->gone = true; // as the lookup thread that refuses it
+    farm.want("b.drv");
+    assert(worker.expected.size() == 2);
+    nix::remote::ClientMsgs msgs;
+    msgs.add_msgs()->mutable_cancel()->set_drv_path("a.drv");
+    msgs.add_msgs()->mutable_release()->set_lease_id("chain-1");
+    farm.disp.clientMsgs(farm.client, msgs);
+    assert((worker.revoked == std::vector<std::string>{"a.drv", "r.drv"}));
+    farm.disp.clientGone(farm.client);
+    farm.disp.workerGone(worker.conn);
 }
 
 // A scheduler with a cache to ask looks the Wants of a stream message up on
@@ -1418,8 +1444,8 @@ void aClientsMessagesAreAppliedInTheirOrder()
         disp.workerMsgs(worker, msgs);
     }
     auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
-    auto const client = disp.connectClient(quiet, [] -> void {});
-    auto const other = disp.connectClient(quiet, [] -> void {});
+    auto const client = disp.connectClient(quiet, {});
+    auto const other = disp.connectClient(quiet, {});
     // The cache key of a Want is its name.
     auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
         nix::remote::ClientMsgs msgs;
@@ -1495,7 +1521,7 @@ void aCancelIsNotPassedByALaterWant()
             }
             return true;
         },
-        [] -> void {});
+        {});
     auto const answers = [&] -> void {
         for (auto const & asg : std::exchange(inbox, {})) {
             for (JobId jid = 0; jid < names.size(); jid++) {
@@ -1880,8 +1906,8 @@ void aCancelBehindALookupCountsWhenTheStreamEnds()
         disp.workerMsgs(worker, msgs);
     }
     auto const quiet = [](const nix::remote::SchedMsg & /*msg*/) -> bool { return true; };
-    auto const client = disp.connectClient(quiet, [] -> void {});
-    auto const other = disp.connectClient(quiet, [] -> void {});
+    auto const client = disp.connectClient(quiet, {});
+    auto const other = disp.connectClient(quiet, {});
     // The cache key of a Want is its name.
     auto const wants = [&](const Dispatcher::ClientPtr & from, const std::string & drv) -> void {
         nix::remote::ClientMsgs msgs;
@@ -2170,7 +2196,7 @@ void testLingerCappedThenRevoked()
     disp.workerMsgs(worker, hello);
 
     auto const follow = [&disp](const char * drv, uint32_t lingerS) -> Dispatcher::ClientPtr {
-        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, [] -> void {});
+        auto client = disp.connectClient([](const SchedMsg &) -> bool { return true; }, {});
         ClientMsgs want;
         auto * wnt = want.add_msgs()->mutable_want();
         wnt->set_drv_path(drv);
@@ -2478,7 +2504,8 @@ try {
     testLateFirstHelloEndsInAReconnect();
     dropPlacesItsWorkElsewhere();
     aBuilderThatGreetsDrainingIsPlacedNothing();
-    aMessageThatFailsLeavesTheQueue();
+    aMessageThatFailsRefusesItsClient();
+    aCancelAfterARefusalCounts();
     aClientsMessagesAreAppliedInTheirOrder();
     aCancelIsNotPassedByALaterWant();
     aCancelBehindALookupCountsWhenTheStreamEnds();
