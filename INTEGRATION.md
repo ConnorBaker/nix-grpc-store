@@ -24,6 +24,7 @@ Behaviour that differs from `b892622e` on purpose (the tree diff is 152 files, t
 - A bounce is refunded only if it was not held or the worker took the build; `b892622e`'s refund could loop on a held cut.
 - The client forgets a cached absence once the daemon reports the path valid (#518).
 - Fatal errors and logfmt values carry no colour codes (#503); max-jobs 0 counts as 1 (#491).
+- A build answers with the outputs it was asked for, not with every output of the derivation (#563).
 - An idle exit stops accepting first; a connection that arrives then waits for the next activation (#511, #512).
 - No log flush before a reload's fork and no `stopLogWriter`: the log writer starts after both.
 - Some takeover failures (accept4, an offer off Linux, a signal in the offer's wait) differ in a log line or an earlier wake, not in outcome.
