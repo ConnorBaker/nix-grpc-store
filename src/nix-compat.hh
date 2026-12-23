@@ -45,15 +45,13 @@
 #define NIX_COMPAT_TEMPLATED_DRV 0
 #endif
 
-// Nix master (2026-11-23) moved derivation-options.hh under derivation/, and
-// derivationOptionsFromStructuredAttrs became
-// derivation::optionsFromStructuredAttrs.
+// 2.37 moved the options into namespace derivation.
 #if __has_include(<nix/store/derivation/options.hh>)
 #include <nix/store/derivation/options.hh>
-#define NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE 1
+#define NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS 1
 #else
 #include <nix/store/derivation-options.hh>
-#define NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE 0
+#define NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS 0
 #endif
 
 #if __has_include(<nix/store/substituter.hh>)
@@ -174,13 +172,18 @@ inline auto succeeded(nix::BuildResult &res) -> bool {
   return res.tryGetSuccess() != nullptr;
 }
 
+// 2.37 put the signatures into NamedSignatures.
 inline void addSignatures(nix::Store &store, const nix::StorePath &path,
                           const std::set<std::string> &sigs) {
+#if __has_include(<nix/store/named-key.hh>)
+  store.addSignatures(path, nix::NamedSignatures::parse(nix::StringSet(sigs.begin(), sigs.end())));
+#else
   std::set<nix::Signature> parsed;
   for (const auto &sig : sigs) {
     parsed.insert(nix::Signature::parse(sig));
   }
   store.addSignatures(path, parsed);
+#endif
 }
 
 using FailureStatus = nix::BuildResult::Failure::Status;
@@ -355,7 +358,7 @@ template <typename F> void forInputOutputs(const nix::Derivation &drv, const F &
 // drv: a BasicDerivation, or a Derivation.
 template <typename Drv> auto derivationOptions(const nix::StoreDirConfig &store, const Drv &drv) {
   const auto *attrs = drv.structuredAttrs ? &*drv.structuredAttrs : nullptr;
-#if NIX_COMPAT_DERIVATION_OPTIONS_NAMESPACE
+#if NIX_COMPAT_HAS_DERIVATION_OPTIONS_NS
   return nix::derivation::optionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);
 #else
   return nix::derivationOptionsFromStructuredAttrs(store, drv.env, attrs, /*shouldWarn=*/false);

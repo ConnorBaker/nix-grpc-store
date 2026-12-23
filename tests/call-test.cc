@@ -14,7 +14,9 @@
 #include <nix/util/signals.hh>
 
 // Not standalone: needs signals.hh first, so keep it in a block of its own.
+#if __has_include(<nix/util/signals-impl.hh>)
 #include <nix/util/signals-impl.hh> // IWYU pragma: keep
+#endif
 
 #include "bounce.hh"
 #include "build-answer.hh"
@@ -24,6 +26,10 @@
 #include "store.hh"
 
 namespace {
+
+// 2.37 moved these from nix::unix to nix.
+using namespace nix;
+using namespace nix::unix;
 
 // Answers only once the client gives up, so every call ends cancelled.
 class HoldingService final : public nix::remote::NixRemote::Service
@@ -74,10 +80,10 @@ void interruptDuringSetupCancelsTheCall()
 {
     Fixture const fix;
     bool fired = false;
-    nix::unix::interruptCheck = [&fired] -> bool {
+    interruptCheck = [&fired] -> bool {
         if (!fired) {
             fired = true;
-            nix::unix::triggerInterrupt();
+            triggerInterrupt();
         }
         return false;
     };
@@ -86,7 +92,7 @@ void interruptDuringSetupCancelsTheCall()
         nixgrpc::Call call;
         status = fix.storeInfo(call);
     }
-    nix::unix::interruptCheck = nullptr;
+    interruptCheck = nullptr;
     nix::setInterrupted(false);
     assert(fired);
     assert(status.error_code() == grpc::StatusCode::CANCELLED);
@@ -112,7 +118,7 @@ void interruptRunsTheFunctionOfACallMadeWithOne()
     int ran = 0;
     {
         nixgrpc::Call const call([&ran] -> void { ran++; });
-        nix::unix::triggerInterrupt();
+        triggerInterrupt();
     }
     assert(ran == 1);
     bool threw = false;
@@ -138,7 +144,7 @@ void interruptRacingTheEndOfACallIsHarmless()
     std::jthread signals([&] -> void {
         while (left > 0) {
             if (fix.service.holding.exchange(false)) {
-                nix::unix::triggerInterrupt();
+                triggerInterrupt();
             }
         }
     });

@@ -81,9 +81,8 @@ struct GrpcStatusError : Error
 {
     grpc::Status status;
 
-    template<typename... Args>
-    explicit GrpcStatusError(grpc::Status status, const std::string & format, const Args &... args)
-        : Error(format, args...)
+    explicit GrpcStatusError(grpc::Status status, const HintFmt & message)
+        : Error(message)
         , status(std::move(status))
     {
     }

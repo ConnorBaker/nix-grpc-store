@@ -29,6 +29,7 @@
 #include <nix/store/worker-protocol.hh>
 #include <nix/util/error.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/fmt.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/serialise.hh>
@@ -159,7 +160,7 @@ auto GrpcStore::statusError(const grpc::Status & status, const char * opName) co
 {
   if (auto const detail = nixgrpc::credentialsFailed(status)) {
     // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-    return GrpcStatusError(status, "gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail);
+    return GrpcStatusError(status, HintFmt("gRPC %s on '%s' failed: %s", opName, config->authority.to_string(), *detail));
   }
   std::string hint;
   auto const code = status.error_code();
@@ -172,8 +173,8 @@ auto GrpcStore::statusError(const grpc::Status & status, const char * opName) co
            "$XDG_DATA_HOME/nix-grpc-store or /var/lib/nix-grpc-store.";
   }
   // NOLINTNEXTLINE(modernize-return-braced-init-list): Error ctor is explicit
-  return GrpcStatusError(status, "gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
-                         status.error_message(), hint);
+  return GrpcStatusError(status, HintFmt("gRPC %s on '%s' failed: %s%s", opName, config->authority.to_string(),
+                                         status.error_message(), hint));
 }
 
 auto GrpcStore::isTrustedClient() -> std::optional<TrustedFlag> {

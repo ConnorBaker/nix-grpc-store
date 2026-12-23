@@ -18,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -39,6 +40,7 @@
 #include <nix/util/util.hh>
 #include <nix/util/processes.hh>
 
+#include "line-reader.hh"
 #include "logfmt.hh"
 
 namespace nixgrpc {
@@ -113,7 +115,7 @@ public:
             lck->waiting[reqId] = pending;
             stdinFd = lck->stdinFd;
         }
-        // Not under the State lock: a full stdin pipe must not keep readAcks
+        // Not under the State lock: a full stdin pipe must not keep readChild
         // from draining the child's stdout.
         nlohmann::json const req{{"id", reqId}, {"paths", paths}};
         try {
@@ -359,6 +361,10 @@ private:
         logLine(LogLevel::info, {{"event", "niks3_push_started"}, {"pid", std::to_string(static_cast<pid_t>(lck->pid))}});
     }
 
+    // An ack holds a path, its signatures and an error message. A longer
+    // line fails the child, so it cannot stall the other pushes.
+    static constexpr std::size_t maxAckLine = 1U << 20U;
+
     enum class Copied : std::uint8_t { some, failed, ended };
 
     static constexpr size_t chunkBytes = 4096;
@@ -395,6 +401,15 @@ private:
         return Copied::some;
     }
 
+    static void waitForAny(std::array<pollfd, 2> & fds)
+    {
+        while (::poll(fds.data(), fds.size(), -1) < 0) {
+            if (errno != EINTR) {
+                throw nix::SysError("polling niks3 push's output");
+            }
+        }
+    }
+
     // The child's stdout and stderr, read by the one thread. Its stdout has
     // its acks. Its stderr (niks3 push: a line per path it uploads, before
     // its ack) goes to ours as our lines do, through logText: a held-up
@@ -410,28 +425,30 @@ private:
     // there fail (EPIPE, or SIGPIPE unless it ignores that).
     void readChild(int acksFd, int errFd)
     {
-        std::string acked;
         std::string logged;
         bool lost = false;
         bool errOpen = true;
-        std::string why;
-        try {
-            while (why.empty()) {
+        // Copies stderr while it waits for stdout.
+        auto const readStdout = [&](std::span<char> into) -> std::size_t {
+            for (;;) {
                 std::array<pollfd, 2> fds{{{.fd = acksFd, .events = POLLIN, .revents = 0}, {.fd = errOpen ? errFd : -1, .events = POLLIN, .revents = 0}}};
-                if (::poll(fds.data(), fds.size(), -1) < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    throw nix::SysError("polling niks3 push's output");
-                }
+                waitForAny(fds);
                 if (fds.at(1).revents != 0) {
                     size_t most = chunkBytes;
                     errOpen = copyAvailable(errFd, logged, lost, most) != Copied::ended;
                 }
                 if (fds.at(0).revents != 0) {
-                    why = readAcks(acksFd, acked);
+                    return DescriptorRead{acksFd}(into);
                 }
             }
+        };
+        std::string why;
+        try {
+            LineReader lines(readStdout, maxAckLine);
+            while (auto const line = lines.next()) {
+                takeAck(*line);
+            }
+            why = "niks3 push exited";
         } catch (std::exception & err) {
             why = err.what();
         }
@@ -455,30 +472,6 @@ private:
             pending->report();
         }
         lck->waiting.clear();
-    }
-
-    // Reads what `acksFd` has and takes each ack it completes; the rest of
-    // a line waits in `acked`. Why the child's stdout ended, once it has.
-    auto readAcks(int acksFd, std::string & acked) -> std::string
-    {
-        constexpr size_t chunkBytes = 4096;
-        std::array<char, chunkBytes> chunk{};
-        auto const got = ::read(acksFd, chunk.data(), chunk.size());
-        if (got < 0) {
-            if (errno == EINTR) {
-                return {};
-            }
-            throw nix::SysError("reading niks3 push's acks");
-        }
-        if (got == 0) {
-            return "niks3 push exited";
-        }
-        acked.append(chunk.data(), static_cast<size_t>(got));
-        for (auto end = acked.find('\n'); end != std::string::npos; end = acked.find('\n')) {
-            takeAck(acked.substr(0, end));
-            acked.erase(0, end + 1);
-        }
-        return {};
     }
 
     void takeAck(const std::string & line)
