@@ -301,7 +301,6 @@ if build_server
   test('oidc', find_program('tests/oidc-test.sh'), args : [oidc_test], timeout : 60)
 
   test('fatal-error', find_program('tests/fatal-error-test.sh'), args : [daemon_exe], timeout : 30)
-  test('session-ttl', find_program('tests/session-ttl-test.sh'), args : [daemon_exe])
 
   test('logfmt-plain', executable('logfmt-plain-test',
     sources : ['tests/logfmt-plain-test.cc'],
@@ -416,13 +415,6 @@ if build_server
 
   test('take-over-option', executable('take-over-option-test',
     sources : ['tests/take-over-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
-    include_directories : [src_inc, include_directories('src/daemon')],
-    dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
-    cpp_args : nix_compat_args + ['-UNDEBUG'],
-  ))
-
-  test('session-ttl-option', executable('session-ttl-option-test',
-    sources : ['tests/session-ttl-option-test.cc', 'src/daemon/options.cc', 'src/daemon/tunnel.cc', 'src/daemon/tunnels.cc'],
     include_directories : [src_inc, include_directories('src/daemon')],
     dependencies : [nix_util_dep, nix_store_dep, grpc_dep, threads_dep, openssl_dep, ssl_dep, curl_dep, json_dep],
     cpp_args : nix_compat_args + ['-UNDEBUG'],

@@ -68,7 +68,6 @@ stdenv.mkDerivation {
         ../../tests/oidc-test.cc
         ../../tests/oidc-test.sh
         ../../tests/fatal-error-test.sh
-        ../../tests/session-ttl-test.sh
         ../../tests/logfmt-plain-test.cc
         ../../tests/acl-test.cc
         ../../tests/options-test.cc
@@ -82,7 +81,6 @@ stdenv.mkDerivation {
         ../../tests/socket-activation-test.cc
         ../../tests/take-over-option-test.cc
         ../../tests/build-trace-refusal-test.cc
-        ../../tests/session-ttl-option-test.cc
         ../../tests/log-spill-test.cc
         ../../tests/logfmt-test.cc
         ../../tests/logfmt-malloc-test.cc

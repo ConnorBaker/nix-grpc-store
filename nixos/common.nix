@@ -52,7 +52,7 @@ in
       description = ''
         Exit after this many seconds without in-flight RPCs or open farm
         streams, once no write session holds paths: the daemon stays up to
-        the session TTL (1 h, `--session-ttl`) after the last one, since only it expires
+        the session TTL (1 h) after the last one, since only it expires
         their roots. Must be `null` with {option}`scheduler`. systemd keeps
         the socket and restarts the daemon on the next connection. `null`
         runs the daemon as a plain service that binds {option}`listen` itself.

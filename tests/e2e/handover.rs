@@ -747,25 +747,26 @@ fn the_main_process_outlives_the_first_generation_once_the_second_is_gone() {
     quick_build("after-oldest");
 }
 
-// The sessions of a generation that handed over and still builds end
-// --session-ttl (tests/handover.nix's short-sessions) after their last call,
-// though it lives on for its build. Their links are the node's: the
-// successor ends them, as the generation that hands over no longer expires
-// (SessionRoots::handOver); either one ending them passes. It ends on the
-// configuration the tests after it start from.
+// The sessions of a generation that handed over and still builds end once
+// they are past their expiry, though it lives on for its build. Their links
+// are the node's: the successor ends them, as the generation that hands over
+// no longer expires (SessionRoots::handOver). A session's directory has the
+// time of its last hold as its mtime, which the successor goes by: set back
+// to a minute before the hour is over (SessionRoots::defaultTtl), so that it
+// ends while the successor serves, not as it starts.
 #[test]
 fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     quick_build("warm-sessions");
     let held = quick_build("sessions-held");
-    assert!(
-        !session_links(&held).is_empty(),
-        "the session holds nothing, so its end proves nothing"
-    );
     start_build("sessions-long");
-    let (old, _) = hand_over_to("specialisation/short-sessions");
-    // The session's last call was quick_build's; the bound is twice the
-    // TTL, in steps.
-    within(2 * SESSION_TTL, "the old generation's session ended", || {
+    let links = session_links(&held);
+    assert!(!links.is_empty(), "the session holds nothing, so its end proves nothing");
+    for link in links {
+        let (session, _) = link.rsplit_once('/').unwrap();
+        succeed(&["touch", "-d", "59 minutes ago", session]);
+    }
+    let (old, _) = hand_over_to(other());
+    within(STEP_SECS, "the old generation's session ended", || {
         session_links(&held).is_empty()
     });
     assert!(alive(&old), "the old generation exited, so this proves nothing");
@@ -773,11 +774,7 @@ fn a_generation_still_building_after_a_takeover_ends_its_sessions() {
     release("sessions-long");
     finished_once("sessions-long");
     within(STEP_SECS, "the old generation exited", || !alive(&old));
-    hand_over_to(".");
 }
-
-// tests/handover.nix's short-sessions: --session-ttl.
-const SESSION_TTL: u64 = 60;
 
 // A new generation with an idle timeout outlives its draining predecessor,
 // then idles out, and systemd sees it go.

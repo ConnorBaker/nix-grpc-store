@@ -74,9 +74,6 @@ struct Options
     static constexpr std::chrono::seconds defaultMaxLinger{600};
     std::chrono::seconds maxLinger = defaultMaxLinger;
     std::string storeDir;
-    // How long a client session's paths stay held after its last call
-    // (SessionRoots); unset: its default.
-    std::optional<std::chrono::seconds> sessionTtl;
     // --take-over: start as the successor of this main process, see takeover.hh.
     std::optional<pid_t> takeOverFrom;
     bool sandbox = false;

@@ -387,7 +387,6 @@ public:
         nixgrpc::LogLevel logLevel,
         nixgrpc::Auth & auth,
         nixgrpc::Coordinator & coord,
-        std::chrono::seconds sessionTtl,
         const std::filesystem::path & sessionsDir)
         : workerName(std::move(workerName))
         , metrics(metrics)
@@ -399,8 +398,7 @@ public:
         , local(std::move(storeUri))
         , sessions(
               [this] -> nix::ref<nix::Store> { return local.shared(); },
-              sessionsDir,
-              sessionTtl)
+              sessionsDir)
     {
     }
 
@@ -2333,7 +2331,6 @@ try {
         options.logLevel,
         auth,
         coord,
-        options.sessionTtl.value_or(nixgrpc::SessionRoots::defaultTtl),
         sessions);
 
     grpc::EnableDefaultHealthCheckService(true);

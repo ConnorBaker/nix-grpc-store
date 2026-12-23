@@ -100,11 +100,13 @@ fn a_bounced_job_s_placements_do_not_starve_the_job_wanted_instead() {
     // Lost on the node, with no substituter, and held by niks3, so not lost
     // there: the worker gives the user back without naming the input
     // (gatherInputs), so its client bounces it.
-    // Deletable once no session holds it: the one that built it and, with
-    // farm-hold-planned-inputs, the client's, whose plan found it present
-    // (--session-ttl in tests/bounce.nix).
+    // Deletable once no session holds it: the one that built it and the
+    // client's, whose plan found it present. Their links to it go, as at the
+    // sessions' expiry.
+    let delete = r#"nix-store -q --roots "$1" | grep -o '^/var/lib/nix-grpc-daemon/sessions/[^ ]*' | xargs -r rm -f
+nix-store --delete "$1""#;
     retry(&[(MACHINE, tag)], "the input deleted", || {
-        run(&["nix-store", "--delete", &input]).code == 0
+        run(&["sh", "-c", delete, "sh", &input]).code == 0
     });
     fail(&["nix-store", "--check-validity", &input]);
     retry(&[(MACHINE, tag)], "the held build released", || try_release(tag));
