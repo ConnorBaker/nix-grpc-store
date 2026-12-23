@@ -109,10 +109,12 @@ public:
   auto keys(const Node & node) -> std::vector<StorePath> {
     std::vector<StorePath> wanted;
     auto const & drvPath = node.drvPath->getBaseStorePath();
-    for (const auto & [name, path] : outputs(drvPath)) {
-      if (path && node.outputs.contains(name)) {
-        wanted.push_back(*path);
-        derivers.insert_or_assign(*path, drvPath);
+    if (const auto * drv = read(drvPath)) {
+      for (const auto & [name, out] : drv->outputs) {
+        if (auto const path = out.path(*evalStore, drv->name, name); path && node.outputs.contains(name)) {
+          wanted.push_back(*path);
+          derivers.insert_or_assign(*path, drvPath);
+        }
       }
     }
     return wanted;
@@ -156,23 +158,8 @@ public:
 
 private:
   Store * evalStore;
-  std::map<StorePath, std::map<std::string, std::optional<StorePath>>> outputMaps;
   std::map<StorePath, std::optional<Derivation>> drvs;
   std::map<StorePath, StorePath> derivers;
-
-  auto outputs(const StorePath & drvPath) -> const std::map<std::string, std::optional<StorePath>> & {
-    auto found = outputMaps.find(drvPath);
-    if (found == outputMaps.end()) {
-      std::map<std::string, std::optional<StorePath>> known;
-      try {
-        known = evalStore->queryStaticPartialDerivationOutputMap(drvPath);
-      } catch (Error & err) {
-        debug("not asking ahead for '%s': %s", evalStore->printStorePath(drvPath), err.what());
-      }
-      found = outputMaps.emplace(drvPath, std::move(known)).first;
-    }
-    return found->second;
-  }
 
   auto read(const StorePath & drvPath) -> const Derivation * {
     auto found = drvs.find(drvPath);
@@ -181,7 +168,7 @@ private:
       try {
         drv = evalStore->readDerivation(drvPath);
       } catch (Error & err) {
-        debug("not asking ahead below '%s': %s", evalStore->printStorePath(drvPath), err.what());
+        debug("not asking ahead for '%s': %s", evalStore->printStorePath(drvPath), err.what());
       }
       found = drvs.emplace(drvPath, std::move(drv)).first;
     }
