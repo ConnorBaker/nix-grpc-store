@@ -21,7 +21,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <ranges>
 #include <set>
 #include <span>
@@ -29,6 +28,7 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
+#include <nix/util/finally.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/signals.hh>
@@ -67,10 +67,9 @@ struct SpoolFile
     }
 };
 
-// The stream cannot go on with the path cut off: the server does not say it
-// resumes (one from before offsets would send the start a second time), or
-// it has another NAR of the path.
-class NarNotResumed : public nix::Error
+// A path cut off came again as another NAR. Its spool has failed, and the
+// rest of the stream is not worth reading.
+class OtherNar : public nix::Error
 {
 public:
     using nix::Error::Error;
@@ -87,7 +86,28 @@ class NarSpool
     uint64_t written = 0;
     bool eof = false;
     std::exception_ptr failure;
-    std::string narHash; // only the session's reader thread uses it
+    // Of the reader thread: what the spool held when the running stream
+    // began, and how much of that the stream has sent again.
+    uint64_t held = 0;
+    uint64_t matched = 0;
+
+    // fd and base are set before `written` grows, under the mutex.
+    [[nodiscard]] auto readAt(uint64_t pos, std::span<char> buf) const -> size_t
+    {
+        auto const count = ::pread(file->fd.get(), buf.data(), buf.size(), static_cast<off_t>(base + pos));
+        if (count <= 0) {
+            throw nix::SysError("reading NAR spool file");
+        }
+        return static_cast<size_t>(count);
+    }
+
+    [[noreturn]] void refuse()
+    {
+        auto const other =
+            std::make_exception_ptr(OtherNar("gRPC FetchNars sent another NAR of a path after it was cut off"));
+        fail(other);
+        std::rethrow_exception(other);
+    }
 
 public:
     explicit NarSpool(std::shared_ptr<SpoolFile> file)
@@ -95,23 +115,36 @@ public:
     {
     }
 
-    // Whether `hash` names the NAR this path started with. A start from a
-    // server that did not name its NAR cannot be resumed.
-    [[nodiscard]] auto identify(const std::string & hash) -> bool
+    // A new stream sends the path from its start.
+    void restart()
     {
-        if (written != 0) {
-            return !narHash.empty() && hash == narHash;
-        }
-        narHash = hash;
-        return true;
+        held = written;
+        matched = 0;
     }
+
+    // Whether the last stream had to send a start again.
+    [[nodiscard]] auto resumed() const -> bool { return held != 0; }
+
+    // Whether it sent any of it again.
+    [[nodiscard]] auto repeated() const -> bool { return matched != 0; }
 
     void append(std::string_view data)
     {
-        auto const size = data.size();
         if (eof) {
             throw nix::Error("gRPC FetchNars sent data after EOF for a path");
         }
+        // fetchInto() may have handed out the start: only the same bytes may
+        // come before the rest.
+        while (matched < held && !data.empty()) {
+            std::string start(std::min<uint64_t>(data.size(), held - matched), '\0');
+            start.resize(readAt(matched, start));
+            if (!data.starts_with(start)) {
+                refuse();
+            }
+            data.remove_prefix(start.size());
+            matched += start.size();
+        }
+        auto const size = data.size();
         if (written == 0) {
             base = file->tail;
         } else if (base + written != file->tail) {
@@ -137,6 +170,9 @@ public:
 
     void finish()
     {
+        if (matched < held) {
+            refuse();
+        }
         {
             std::scoped_lock const lock(mutex);
             if (eof) {
@@ -165,24 +201,17 @@ public:
         return failure != nullptr;
     }
 
-    // Nothing delivered yet, so a fresh stream can start this path over.
-    [[nodiscard]] auto untouched() -> bool
+    // Whether the last stream brought more than what was here before it.
+    [[nodiscard]] auto advanced() -> bool
     {
         std::scoped_lock const lock(mutex);
-        return written == 0 && !eof && !failure;
+        return written > held || eof;
     }
 
-    [[nodiscard]] auto delivered() -> bool
+    [[nodiscard]] auto settled() -> bool
     {
         std::scoped_lock const lock(mutex);
-        return eof;
-    }
-
-    // Where a fresh stream resumes this path.
-    [[nodiscard]] auto received() -> uint64_t
-    {
-        std::scoped_lock const lock(mutex);
-        return written;
+        return eof || failure;
     }
 
     void readInto(nix::Sink & sink)
@@ -203,46 +232,28 @@ public:
                 }
             }
             while (pos < avail) {
-                auto const want = std::min<uint64_t>(buf.size(), avail - pos);
-                // fd and base are set before `written` grows, under the mutex.
-                auto const count = ::pread(file->fd.get(), buf.data(), want, static_cast<off_t>(base + pos));
-                if (count <= 0) {
-                    throw nix::SysError("reading NAR spool file");
-                }
-                sink({buf.data(), static_cast<size_t>(count)});
-                pos += static_cast<uint64_t>(count);
+                auto const count = readAt(pos, std::span(buf).first(std::min<uint64_t>(buf.size(), avail - pos)));
+                sink({buf.data(), count});
+                pos += count;
             }
         }
     }
 };
 
 // Decode one FetchNars stream (server-controlled path_index/data/eof) into
-// the per-path spools, the first resumed at `offset`. Throws on malformed
-// input; the caller fails all targets, for NarNotResumed the first alone.
+// the per-path spools. Throws on malformed input; the caller fails all
+// targets, but for OtherNar.
 template<class Reader>
-inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<NarSpool>> & targets, uint64_t offset = 0)
+inline void demuxNarFrames(Reader & reader, const std::vector<std::shared_ptr<NarSpool>> & targets)
 {
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> const dctx{ZSTD_createDCtx(), ZSTD_freeDCtx};
     std::string out(ZSTD_DStreamOutSize(), '\0');
     nix::remote::NarFrame frame;
-    bool first = true;
     while (reader.Read(&frame)) {
-        // A fresh stream starts at the NAR's first byte, or the client would
-        // put the rest behind bytes it never had.
-        if (first && offset == 0 && frame.offset() != 0) {
-            throw nix::Error("gRPC FetchNars started at byte %d instead of 0", frame.offset());
-        }
-        if (std::exchange(first, false) && offset != 0
-            && (frame.offset() != offset || !targets.front()->identify(frame.nar_hash()))) {
-            throw NarNotResumed("gRPC FetchNars did not resume at byte %d of the same NAR", offset);
-        }
         if (frame.path_index() >= targets.size()) {
             throw nix::Error("gRPC FetchNars sent path index %d for %d requested paths", frame.path_index(), targets.size());
         }
         const auto & target = targets.at(frame.path_index());
-        if (!frame.nar_hash().empty() && !target->identify(frame.nar_hash())) {
-            throw nix::Error("gRPC FetchNars sent another NAR hash for a path it had begun");
-        }
         ZSTD_inBuffer zin{.src = frame.data().data(), .size = frame.data().size(), .pos = 0};
         while (true) {
             ZSTD_outBuffer zout{.dst = out.data(), .size = out.size(), .pos = 0};
@@ -378,12 +389,11 @@ private:
 
         auto fetchOnce(const std::stop_token & stop) -> grpc::Status
         {
-            auto const stub = nix::remote::NixRemote::NewStub(fetcher.channelFactory());
             nix::remote::FetchNarsRequest request;
             for (const auto & item : pending) {
                 request.add_paths(std::string(item.path.to_string()));
+                item.spool->restart();
             }
-            request.set_offset(pending.front().spool->received());
             {
                 std::scoped_lock const lock(callMutex);
                 if (stop.stop_requested()) {
@@ -391,12 +401,19 @@ private:
                 }
                 live = std::make_unique<nixgrpc::Call>();
             }
+            // However this ends, and after the reader is gone, which streams
+            // on the call's context.
+            using namespace nix; // Finally is nix::Finally in newer versions of nix.
+            Finally const release([&] -> void {
+                std::scoped_lock const lock(callMutex);
+                live.reset();
+            });
+            auto const stub = nix::remote::NixRemote::NewStub(fetcher.channelFactory());
             auto const reader = stub->FetchNars(&live->ctx(), request);
             if (!reader) {
                 throw nix::Error("failed to open gRPC FetchNars stream to '%s'", fetcher.authority);
             }
-            demuxNarFrames(
-                *reader, pending | std::views::transform(&Pending::spool) | std::ranges::to<std::vector>(), request.offset());
+            demuxNarFrames(*reader, pending | std::views::transform(&Pending::spool) | std::ranges::to<std::vector>());
             return reader->Finish();
         }
 
@@ -410,11 +427,9 @@ private:
             }
         }
 
-        // After the attempt's reader is gone, which streams on the call's context.
-        void releaseCall()
+        void dropSettled()
         {
-            std::scoped_lock const lock(callMutex);
-            live.reset();
+            std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->settled(); });
         }
 
         void run(const std::stop_token & stop)
@@ -426,53 +441,49 @@ private:
 
         void attempts(const std::stop_token & stop)
         {
-            // From the first failure, and anew after an attempt that
-            // delivered: the server was reachable.
-            std::optional<Backoff> backoff;
+            Backoff backoff(fetcher.retry.budget);
             try {
                 for (;;) {
-                    auto const had = pending.front().spool->received();
+                    auto const began = std::chrono::steady_clock::now();
                     grpc::Status status;
                     try {
                         status = fetchOnce(stop);
-                    } catch (NarNotResumed &) {
-                        // As before offsets: the path cut off fails, the
-                        // ones not started yet go on a fresh stream.
-                        releaseCall();
-                        failAll(std::span(pending).first(1), std::current_exception());
-                        pending.erase(pending.begin());
+                    } catch (const OtherNar &) {
+                        // The others go on, on a call and a budget of their own.
+                        dropSettled();
                         if (pending.empty()) {
                             return;
                         }
+                        backoff.renew();
                         continue;
                     }
-                    releaseCall();
                     if (!status.ok()) {
                         nix::checkInterrupt(); // our own cancel; the handler below passes it on
                     }
                     auto cause = std::make_exception_ptr(
                         status.ok() ? nix::Error("gRPC FetchNars stream ended early")
                                     : nix::Error("gRPC FetchNars failed: %s", status.error_message()));
-                    // A stream sends its paths in order: past the whole ones,
-                    // only the first can be cut off mid-NAR. A fresh stream
-                    // resumes it where it ended, then sends the rest.
-                    bool const whole =
-                        std::erase_if(pending, [](const Pending & item) -> bool { return item.spool->delivered(); }) != 0;
-                    if (pending.empty()) {
-                        return;
+                    if (std::ranges::any_of(pending, &NarSpool::advanced, &Pending::spool)) {
+                        backoff.renew();
+                    } else if (pending.front().spool->repeated()) {
+                        backoff.exclude(std::chrono::steady_clock::now() - began);
                     }
-                    bool const delivered = whole || pending.front().spool->received() > had;
-                    auto const later = std::ranges::subrange(pending.begin() + 1, pending.end());
-                    auto const cutOff = std::ranges::stable_partition(later, &NarSpool::untouched, &Pending::spool);
-                    if (!backoff || delivered) {
-                        backoff.emplace(fetcher.retry.budget());
-                    }
-                    if (stop.stop_requested() || !fetcher.retry.shouldRetry(status, *backoff)) {
+                    // Paths come in order: one cut off is ahead of those not
+                    // started, and its bytes are the last in the spool file.
+                    dropSettled();
+                    if (pending.empty() || stop.stop_requested()
+                        || !fetcher.retry.shouldRetry(status, backoff)) {
+                        if (pending.size() > 1 && pending.front().spool->resumed()) {
+                            // Perhaps only this path cannot go on: the
+                            // others get a budget of their own.
+                            failAll(std::span(pending).first(1), cause);
+                            pending.erase(pending.begin());
+                            backoff.renew();
+                            continue;
+                        }
                         failAll(pending, cause);
                         return;
                     }
-                    failAll(cutOff, cause);
-                    pending.erase(cutOff.begin(), cutOff.end());
                     nix::logger->log(
                         nix::lvlError,
                         nix::fmt("%s: FetchNars: %s, retrying %d paths", fetcher.authority, status.error_message(),
@@ -481,14 +492,13 @@ private:
                     std::mutex sleepMutex;
                     std::unique_lock sleepLock(sleepMutex);
                     // Returns early only when the fetcher shuts down.
-                    wake.wait_for(sleepLock, stop, backoff->next(), [] -> bool { return false; });
+                    wake.wait_for(sleepLock, stop, backoff.next(), [] -> bool { return false; });
                     if (stop.stop_requested()) {
                         failAll(pending, cause);
                         return;
                     }
                 }
             } catch (...) {
-                releaseCall();
                 failAll(pending, std::current_exception());
             }
         }

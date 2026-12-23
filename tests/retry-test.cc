@@ -479,6 +479,26 @@ void anAcceptedCallReachedTheServer()
     assert(!nixgrpc::reached(cut, false));
 }
 
+// Of the attempts cut off once the budget runs the longest does not count,
+// until there is progress. The budget is an hour in the past, so that hours
+// decide and not the clock.
+void theLongestRepeatIsFree()
+{
+    using std::chrono::hours;
+    nixgrpc::Backoff backoff([] -> std::chrono::milliseconds { return hours{-1}; });
+    backoff.exclude(hours{4}); // the budget does not run yet
+    assert(backoff.exhausted());
+    backoff.exclude(hours{1});
+    backoff.exclude(hours{1});
+    assert(backoff.exhausted());
+    backoff.exclude(hours{2});
+    assert(!backoff.exhausted());
+    backoff.renew();
+    assert(backoff.exhausted());
+    backoff.exclude(hours{2});
+    assert(!backoff.exhausted());
+}
+
 } // namespace
 
 auto main() -> int
@@ -492,6 +512,7 @@ try {
     callCutOffByALeavingWorkerIsRetried();
     retriesACallNoHandlerTookAtShutdown();
     retriesEndWithinTheBudget();
+    theLongestRepeatIsFree();
     ownCancelReadsAsGoneAway();
     tellsACutFromAnAnswer();
     anAcceptedCallReachedTheServer();
