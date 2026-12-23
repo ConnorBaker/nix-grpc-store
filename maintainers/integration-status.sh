@@ -19,7 +19,8 @@
 #     INTEGRATION.md lists, in order, each merge's second parent being the
 #     head listed for it: the merged-branches table's rows ("Merge branch
 #     '<branch>' into integration"), with each "Upstream `main` at `<sha>` is
-#     merged ... after merge <n>" ("Merge upstream main") and each "`<branch>`
+#     merged ... after merge <n>" ("Merge upstream main" or git's own subject
+#     for a merge of origin/main) and each "`<branch>`
 #     is merged a second time after merge <n>, at the head row <r> names. ...
 #     Its first merge (<r>) took `<sha>`" placed after row <n>; sentences
 #     naming the same <n> are placed in the order of their lines in the file;
@@ -117,7 +118,8 @@ while read -r commit parent1 parent2 rest; do
         elif [[ $subject =~ ^Merge\ branch\ \'([^\']+)\'\ into\ integration$ ]]; then
             merged_branches=("${BASH_REMATCH[1]}" "${merged_branches[@]}")
             merged_shas=("$parent2" "${merged_shas[@]}")
-        elif [[ $subject =~ ^Merge\ upstream\ main(\ [0-9a-f]{7,40})?$ ]]; then
+        elif [[ $subject =~ ^Merge\ upstream\ main(\ [0-9a-f]{7,40})?$ ||
+            $subject == "Merge remote-tracking branch 'origin/main' into integration" ]]; then
             merged_branches=("$upstream_name" "${merged_branches[@]}")
             merged_shas=("$parent2" "${merged_shas[@]}")
         else
