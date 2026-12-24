@@ -250,6 +250,8 @@ Upstream `main` at `a40124f4` is merged after merge 58 ("Merge upstream main a40
 
 Upstream `main` at `daebb553` is merged after merge 72 ("Merge remote-tracking branch 'origin/main' into integration"), on top of the landing merge, with the base below unchanged. It brings 1.0.1 (#551 to #554) and Nix 2.37 (#573). `derivation-options-header` (row 70) is upstream there in another form, whose text that merge takes; its row stays. Upstream's niks3 bumps (#545, #553) come through the fork: the pin (row 43) moves to `79946e6f`, which merges the niks3 that upstream `main` pins (see Reverts).
 
+Upstream `main` at `66f5e10e` is merged after merge 72 too, on top of that, with the base below unchanged. It builds the plugins for the Nix releases of nixos-26.05 from that nixpkgs (#575). There are fewer of them here than upstream, as this branch needs Nix 2.34.
+
 Base `main` commit: `01cabbdb45165d355cae4e0c16053d0581dfba71`
 
 ## Merged branches
@@ -331,7 +333,7 @@ Base `main` commit: `01cabbdb45165d355cae4e0c16053d0581dfba71`
 
 `build-client-session-name` is merged a second time after merge 61, at the head row 49 names, which adds `Type=notify` to its recorded daemon units and keeps its nix-daemon recorder alive across a refused connection. Its first merge (49) took `1b3840b7de501dcb9d139f48bd44b7e325b696e7`.
 
-27 of the 73 topic merges resolve overlaps (21 of the first 46, `farm-admission-by-machines`, `takeover-liveness-to-main`, `wait-port-listening`, `daemon-stderr-own-threads`, `derivation-options-header` and `build-trace-refusal`), and so do all three upstream merges.
+27 of the 73 topic merges resolve overlaps (21 of the first 46, `farm-admission-by-machines`, `takeover-liveness-to-main`, `wait-port-listening`, `daemon-stderr-own-threads`, `derivation-options-header` and `build-trace-refusal`), and so do all four upstream merges.
 
 The `integration: describe the merged branches` commit only adds or updates this file and `maintainers/integration-status.sh`.
 
