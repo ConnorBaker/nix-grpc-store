@@ -15,6 +15,15 @@ class IdleTracker
     std::atomic<uint32_t> inflight{0};
     std::atomic<Clock::rep> lastFinished{Clock::now().time_since_epoch().count()};
 
+    // Only forward: a thread that read the clock earlier must not undo a later time.
+    void touch()
+    {
+        auto const now = Clock::now().time_since_epoch().count();
+        auto seen = lastFinished.load();
+        while (seen < now && !lastFinished.compare_exchange_weak(seen, now)) {
+        }
+    }
+
 public:
     class Guard
     {
@@ -34,7 +43,7 @@ public:
 
         ~Guard()
         {
-            tracker.lastFinished = Clock::now().time_since_epoch().count();
+            tracker.touch();
             --tracker.inflight;
         }
     };
@@ -42,7 +51,7 @@ public:
     // A new connection is activity: its first call may still be on the way.
     void accepted()
     {
-        lastFinished = Clock::now().time_since_epoch().count();
+        touch();
     }
 
     [[nodiscard]] auto idleFor() const -> Clock::duration

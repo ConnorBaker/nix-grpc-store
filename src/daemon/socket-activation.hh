@@ -190,8 +190,8 @@ private:
     static void loop(int listenFd, Grpc & acceptor, IdleTracker & idle, Run & run)
     {
         while (!run.stopping) {
-            // poll() first, so stop() can wake us: the listen fds are shared,
-            // so neither shutdown() nor O_NONBLOCK on them is ours to use.
+            // poll() first, so stop() can wake us: the listen fds are not
+            // ours to shut down, and whether they block is the unit's choice.
             std::array<pollfd, 2> fds{{
                 {.fd = listenFd, .events = POLLIN, .revents = 0},
                 {.fd = run.wake.readSide.get(), .events = POLLIN, .revents = 0},
@@ -208,7 +208,8 @@ private:
             // No accept4 on macOS.
             int const conn = ::accept(listenFd, nullptr, nullptr);
             if (conn < 0) {
-                if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE || errno == ENFILE || errno == EAGAIN) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED
+                    || errno == EMFILE || errno == ENFILE) {
                     continue;
                 }
                 break;
