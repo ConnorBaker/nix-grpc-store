@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <future>
 #include <iostream>
@@ -172,6 +173,12 @@ void anUploadTheWorkerLeftHandsTheBuildBack()
         assert(!upload({code, "x"}));
     }
     assert(!upload(unavailable("Getting metadata from plugin failed with error: reading token file")));
+    // No build started there: none goes on, whatever the words.
+    auto const bounce = nixgrpc::uploadBounce({grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"});
+    assert(bounce.left && !bounce.held && !bounce.refused);
+    // The worker's answer: it did not leave.
+    auto const answer = nixgrpc::uploadBounce({grpc::StatusCode::INTERNAL, "cannot add path: lacks a signature"});
+    assert(!answer.left && !answer.held && !answer.refused);
 }
 
 // Messages as seen in nixbot build logs.
@@ -385,27 +392,29 @@ void ownCancelReadsAsGoneAway()
     assert(nixgrpc::goneAway(status));
 }
 
-constexpr std::chrono::seconds budget{10};
-constexpr std::chrono::seconds each{12};
-// Ends a loop that would not end.
-constexpr int most = 100;
+// How the calls of a test end: before the server took them, cut under it, or
+// by its answer.
+enum class Ends : std::uint8_t { untaken, cut, answered };
 
-// The attempts retryWithin() makes on this test's own clock when every
-// attempt takes `each` and fails with `failure`. `accepts`: the server
-// accepted each.
-auto attemptsMade(bool accepts, const grpc::Status & failure) -> int
+// The attempts retryWithin() makes under `budget` when each fails with
+// `failure`, the second after `second`. The pauses count, and are not slept.
+auto attemptsMade(std::chrono::milliseconds budget, Ends ends, const grpc::Status & failure,
+                  std::chrono::milliseconds second = {}) -> int
 {
-    std::chrono::steady_clock::time_point clock;
+    constexpr int most = 100; // ends a loop that would not end
     int made = 0;
+    nixgrpc::Backoff backoff([&] -> std::chrono::milliseconds { return budget; });
     auto const last = nixgrpc::retryWithin(
-        [] -> std::chrono::milliseconds { return budget; },
-        [&](bool & accepted) -> grpc::Status {
-            accepted = accepts;
-            clock += each;
-            return ++made < most ? failure : grpc::Status::OK;
+        backoff,
+        [&](bool & accepted, bool & answered) -> grpc::Status {
+            accepted = ends != Ends::untaken;
+            answered = ends == Ends::answered;
+            if (++made == 2) {
+                std::this_thread::sleep_for(second);
+            }
+            return made < most ? failure : grpc::Status::OK;
         },
-        [&] -> std::chrono::steady_clock::time_point { return clock; },
-        [&](const grpc::Status & /*failed*/, std::chrono::milliseconds pause) -> void { clock += pause; });
+        [](const grpc::Status & /*failed*/, std::chrono::milliseconds /*pause*/) -> void {});
     // What it gave up with is what the caller reports.
     assert(last.error_code() == failure.error_code() && last.error_message() == failure.error_message());
     return made;
@@ -413,23 +422,23 @@ auto attemptsMade(bool accepts, const grpc::Status & failure) -> int
 
 void retriesEndWithinTheBudget()
 {
-    // A cut behind a proxy, once the server's headers are out.
-    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Stream removed (RST_STREAM)"};
-    // Accepted and cut off every time: the attempts' own time never counts,
-    // the pauses do, and 0.5 + 1 + 2 + 4 s fit in 10 s where 4 s more do not.
-    assert(attemptsMade(true, cut) == 5);
-    // What the server answers counts as before, a failed publish too.
-    assert(attemptsMade(true, unavailable("publish failed: niks3 push exited with 1")) == 2);
-    // Even when the cache client's message after it quotes a broken stream.
-    assert(attemptsMade(true, unavailable("node: publish failed: niks3 push: Stream removed")) == 2);
-    // As the daemon answers for a worker's full disk: an answer as well.
-    auto const noSpace = unavailable("out of space: cannot add path: No space left on device");
-    assert(nixgrpc::goneAway(noSpace) && !nixgrpc::cutOff(noSpace));
-    assert(attemptsMade(true, noSpace) == 2);
-    // A worker that leaves cuts the upload it took: the same as a broken stream.
-    assert(attemptsMade(true, unavailable("Cancelling all calls")) == 5);
+    using std::chrono::milliseconds;
+    // Room for the pauses of 0.5 and 1 s, not for the third of 2 s.
+    constexpr milliseconds budget{1800};
+    constexpr milliseconds longCut{1200};
+    // A cut behind a proxy, once the server's headers are out, in any words.
+    grpc::Status const cut{grpc::StatusCode::INTERNAL, "Received RST_STREAM with error code 2"};
+    assert(attemptsMade(budget, Ends::cut, cut) == 3);
+    // The time of the longest cut does not count, or the second pause would not fit.
+    assert(attemptsMade(budget, Ends::cut, cut, longCut) == 3);
+    // The same words as the server's answer: not retried.
+    assert(attemptsMade(budget, Ends::answered, cut) == 1);
+    // An answer worth a retry counts in full, whatever it quotes.
+    auto const published = unavailable("node: publish failed: niks3 push: Stream removed");
+    assert(attemptsMade(budget, Ends::answered, published) == 3);
+    assert(attemptsMade(budget, Ends::answered, published, longCut) == 2);
     // A stream that broke before the server accepted is not retried.
-    assert(attemptsMade(false, cut) == 1);
+    assert(attemptsMade(budget, Ends::untaken, cut) == 1);
 }
 
 // Which ends of a build call leave the build going on at the worker

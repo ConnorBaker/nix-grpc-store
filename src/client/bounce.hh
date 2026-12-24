@@ -75,6 +75,14 @@ inline auto bounceOf(const grpc::Status & status, bool answered) -> exec::Bounce
         .held = buildGoesOn(status, answered)};
 }
 
+// How an upload of a build's inputs to its assigned worker that came back
+// from uploadOrLeft bounces its job. No build started there, so none goes
+// on. An answer that is none of these is not `left`, and counts.
+inline auto uploadBounce(const grpc::Status & status) -> exec::Bounce
+{
+    return {.refused = notTaken(status), .left = notTaken(status) || goneAway(status) || streamBroken(status)};
+}
+
 // The worker gave the build back for an input it lacked, which Run::recover
 // uploaded again or found still missing: it builds nothing for us, and the
 // scheduler places the drv again at once.

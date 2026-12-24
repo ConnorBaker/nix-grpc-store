@@ -158,8 +158,7 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
   auto status = tryBuildDerivation(request, headers, res, missing, bounce);
   if (status.error_code() == grpc::StatusCode::NOT_FOUND) {
     // The upload goes to the assigned worker, which may leave under it as
-    // under BuildDerivation: the same answers below. Its handlers do not
-    // mark their answers. x-nix-drv keeps the assignment there however long
+    // under BuildDerivation. x-nix-drv keeps the assignment there however long
     // the upload takes.
     auto uploadHeaders = headers;
     uploadHeaders.emplace_back("x-nix-drv", request.drv_path());
@@ -168,7 +167,7 @@ auto GrpcStore::buildAssigned(const Job & job, const nixgrpc::exec::Placement & 
     if (status.ok()) {
       status = tryBuildDerivation(request, headers, res, missing, bounce);
     } else {
-      bounce = nixgrpc::bounceOf(status, false);
+      bounce = nixgrpc::uploadBounce(status);
     }
   }
   // Our own cancel ends the stream CANCELLED, and a dead worker looks the same.
@@ -417,8 +416,7 @@ struct GrpcStore::Run {
       if (!status.ok()) {
         printError("%s: %s, asking the scheduler again", work.job->drvPath.to_string(),
                    GrpcStore::firstLine(status.error_message()));
-        // An upload's answer is not marked (build-answer.hh).
-        return nixgrpc::bounceOf(status, false);
+        return nixgrpc::uploadBounce(status);
       }
       return nixgrpc::inputGivenBack();
     }

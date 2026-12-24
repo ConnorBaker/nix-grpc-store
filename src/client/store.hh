@@ -234,24 +234,23 @@ public:
     }
     template<typename F>
     void retrying(const char * what, const F & attempt) {
-      retryingAccepted(what, [&](bool & /*accepted*/) -> grpc::Status { return attempt(); });
+      retryingTaken(what, [&](bool & /*accepted*/, bool & /*answered*/) -> grpc::Status { return attempt(); });
     }
 
-    // `attempt` sets `accepted` once the server took the call: see
-    // nixgrpc::retryWithin().
+    // `attempt` sets `accepted` and `answered`: see nixgrpc::retryWithin().
     template<typename F>
-    void retryingAccepted(const char * what, const F & attempt) {
+    void retryingTaken(const char * what, const F & attempt) {
+      nixgrpc::Backoff backoff([this] -> std::chrono::milliseconds { return retryBudget(); });
       auto const last = nixgrpc::retryWithin(
-          [&] -> std::chrono::milliseconds { return retryBudget(); },
-          [&](bool & accepted) -> grpc::Status {
-            auto status = attempt(accepted);
+          backoff,
+          [&](bool & accepted, bool & answered) -> grpc::Status {
+            auto status = attempt(accepted, answered);
             checkInterrupt();
             if (nixgrpc::reached(status, accepted)) {
               everConnected = true;
             }
             return status;
           },
-          std::chrono::steady_clock::now,
           [&](const grpc::Status & failed, std::chrono::milliseconds pause) -> void {
             printError("%s: %s, retrying", config->authority.to_string(), firstLine(failed.error_message()));
             std::this_thread::sleep_for(pause);

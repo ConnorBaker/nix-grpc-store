@@ -298,7 +298,7 @@ void refundsABrokenStream()
     auto now = Clock::now();
     // Each bounce waits as any other (laterBouncesWait), then asks again.
     auto const bounce = [&] -> void {
-        exe.bounced(job, now);
+        exe.bounced(job, now, {.held = true, .took = true});
         now = exe.reap(now, grace);
         exe.reap(now, grace);
         assert((exe.takeWants() == std::vector<JobId>{job}));

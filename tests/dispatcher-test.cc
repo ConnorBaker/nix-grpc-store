@@ -1360,6 +1360,56 @@ void aMessageThatFailsRefusesItsClient()
     disp.clientGone(client);
 }
 
+// Every upload of a.drv's inputs to its worker fails (uploadBounce), and
+// another client's follow keeps the placement there. The scheduler sends the
+// job back to it each time, and it gives up after its retries all the same.
+void uploadsThatFailGiveUpWhileAnotherFollows()
+{
+    using nixgrpc::exec::Executor;
+    constexpr int most = 10; // ends a loop that would not end
+    Farm farm;
+    Session worker;
+    farm.hello(worker.conn, "w:1");
+    farm.want("a.drv");
+    Executor exe({.threads = 1, .rescheduleRetries = 2, .keepGoing = true});
+    auto const job = exe.add(0, {});
+    auto const link = farm.disp.connectClient(
+        [&](const nix::remote::SchedMsg & msg) -> bool {
+            if (msg.has_assigned()) {
+                exe.onAssigned(
+                    job,
+                    {.addr = msg.assigned().worker_addr(), .assignId = msg.assigned().assign_id(), .system = {}});
+            }
+            return true;
+        },
+        {});
+    exe.connected();
+    auto now = nixgrpc::exec::Clock::now();
+    int uploads = 0;
+    while (exe.remainingJobs() > 0 && uploads < most) {
+        for (auto part = exe.takeBatch(); !part.cancels.empty() || !part.wants.empty(); part = exe.takeBatch()) {
+            nix::remote::ClientMsgs msgs;
+            if (part.cancels.empty()) {
+                msgs.add_msgs()->mutable_want()->set_drv_path("a.drv");
+                msgs.mutable_msgs(0)->mutable_want()->set_system("x");
+            } else {
+                msgs.add_msgs()->mutable_cancel()->set_drv_path("a.drv");
+            }
+            farm.disp.clientMsgs(link, msgs);
+        }
+        assert(exe.next());
+        uploads++;
+        exe.bounced(job, now, {});
+        now += std::chrono::hours(1);
+        exe.reap(now, std::chrono::hours(2));
+    }
+    assert(uploads == 3);
+    assert(worker.expected.size() == 1); // one placement throughout
+    farm.disp.clientGone(link);
+    farm.disp.clientGone(farm.client);
+    farm.disp.workerGone(worker.conn);
+}
+
 // A Cancel or a Release applied between a refusal and the stream's end
 // counts: held for a client's return, or kept for its lease, the build
 // would keep its slot for nobody. A Want does not.
@@ -2506,6 +2556,7 @@ try {
     aBuilderThatGreetsDrainingIsPlacedNothing();
     aMessageThatFailsRefusesItsClient();
     aCancelAfterARefusalCounts();
+    uploadsThatFailGiveUpWhileAnotherFollows();
     aClientsMessagesAreAppliedInTheirOrder();
     aCancelIsNotPassedByALaterWant();
     aCancelBehindALookupCountsWhenTheStreamEnds();

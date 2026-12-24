@@ -565,7 +565,7 @@ public:
         AddMultipleReader * reader,
         nix::remote::AddMultipleReply * /*reply*/) -> grpc::Status override
     {
-        return guarded([&] -> grpc::Status {
+        auto const status = guarded([&] -> grpc::Status {
             auto const rpc = begin(*context, "AddMultipleToStore", nixgrpc::Role::write);
             // The inputs of a drv this builder expects (x-nix-drv): a call for
             // it, which keeps its Expect however long the upload takes.
@@ -622,6 +622,10 @@ public:
             metrics.countNarBytes("in", rpc.caller.name, stats.narBytes);
             return grpc::Status::OK;
         });
+        // So the client tells this answer from a call cut under it, and
+        // counts its time (nixgrpc::retryWithin).
+        nixgrpc::markAnswered(*context);
+        return status;
     }
 
     auto QueryPathInfos(

@@ -36,6 +36,7 @@
 #include <nix/util/types.hh>
 #include <nix/util/util.hh>
 
+#include "build-answer.hh"
 #include "channel.hh"
 #include "nix-compat.hh"
 #include "nix_remote.grpc.pb.h"
@@ -467,12 +468,12 @@ void GrpcStore::addMultipleToStoreRouted(
       paths.emplace_back(pathInfo, ReplayableNar(std::move(pathSource), spool, pathInfo.narSize));
     }
     // A builder that took the paths can be cut off before they reach the
-    // cache, which may take minutes: that time is not counted.
-    bool again = false;
-    retryingAccepted("AddMultipleToStore", [&](bool & accepted) -> grpc::Status {
-      // A builder whose call was cut off goes on importing and publishing,
-      // so some of the paths may be in the farm by now.
-      if (std::exchange(again, true) && repair == NoRepair) {
+    // cache, which may take minutes: the longest such cut is not counted.
+    bool taken = false;
+    retryingTaken("AddMultipleToStore", [&](bool & accepted, bool & answered) -> grpc::Status {
+      // A builder that took an earlier attempt may have imported and
+      // published some of the paths by now, and goes on after a cut.
+      if (taken && repair == NoRepair) {
         StorePathSet names;
         for (auto & [pathInfo, nar] : paths) {
           names.insert(pathInfo.path);
@@ -485,8 +486,10 @@ void GrpcStore::addMultipleToStoreRouted(
       }
       nixgrpc::Call call;
       auto status = addMultipleToStoreOnce(paths, act, repair, checkSigs, headers, call);
-      // Read here, so whatever way the attempt left.
+      // After Finish, whatever way the attempt left.
       accepted = call.ctx().GetServerInitialMetadata().contains("x-nix-accepted");
+      answered = nixgrpc::answered(call.ctx());
+      taken = taken || accepted;
       return status;
     });
     // A path this process found absent before (a sort's answer) is valid now.
