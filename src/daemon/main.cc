@@ -172,8 +172,24 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     }
 
     // Publishing makes our paths everyone's. Without it the client may not rely on them.
-    // Returns what the cache took from us.
+    // Returns the paths the cache took from us.
     auto publish(
+        nix::Store & localStore,
+        const std::vector<std::string> & paths,
+        const nixgrpc::Cancelled & cancelled,
+        bool verify) -> nixgrpc::PushProcess::Signatures
+    {
+        auto pushed = push(localStore, paths, cancelled, verify);
+        for (const auto & [path, why] : pushed.skipped) {
+            if (!coord.cache.offered(localStore, localStore.parseStorePath(path), verify)) {
+                throw Unavailable("publish failed: %s", why);
+            }
+        }
+        return std::move(pushed.signatures);
+    }
+
+    // For inputs: one that niks3 skips still serves a build on this node.
+    auto push(
         nix::Store & localStore,
         const std::vector<std::string> & paths,
         const nixgrpc::Cancelled & cancelled,
@@ -206,13 +222,7 @@ class NixRemoteService final : public nix::remote::NixRemote::Service
     {
         nixgrpc::PushProcess::Signatures taken;
         try {
-            auto pushed = publish(localStore, built, cancelled, verify);
-            for (const auto & [path, why] : pushed.skipped) {
-                if (!coord.cache.offered(localStore, localStore.parseStorePath(path))) {
-                    throw Unavailable("publish failed: %s", why);
-                }
-            }
-            taken = std::move(pushed.signatures);
+            taken = publish(localStore, built, cancelled, verify);
         } catch (Unavailable & err) {
             // niks3 push already retried, and another worker would upload
             // to the same cache: fail instead of rebuilding elsewhere.
@@ -511,7 +521,7 @@ public:
                 }
                 // and what only we have must become so before the client relies on it.
                 phase.next("publish");
-                publish(*localStore, valid, [&] -> bool { return context->IsCancelled(); });
+                push(*localStore, valid, [&] -> bool { return context->IsCancelled(); });
             }
             return grpc::Status::OK;
         });
@@ -646,7 +656,7 @@ public:
                 }) | std::ranges::to<std::vector>(),
                 nixgrpc::SessionRoots::Hold::kept);
             phase.next("publish");
-            publish(*localStore, imported, cancelled);
+            push(*localStore, imported, cancelled);
             phase.done();
             rpc.done({{"paths", std::to_string(stats.paths)}, {"nar_bytes_in", std::to_string(stats.narBytes)}});
             metrics.countNarBytes("in", rpc.caller.name, stats.narBytes);
