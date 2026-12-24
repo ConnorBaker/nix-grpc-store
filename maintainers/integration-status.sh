@@ -14,7 +14,10 @@
 #     listed below, an "integration: describe the merged branches" commit
 #     that changes only INTEGRATION.md and maintainers/integration-status.sh,
 #     or a commit whose subject INTEGRATION.md lists under "## Reverts"
-#     ("- `<subject>`: ...");
+#     ("- `<subject>`: ..."), or one of "The <n> commits up to `<sha>`" of
+#     "## Commits made here", of which there are <n>;
+#   - the merges "Merge #<n>'s ..." are those listed under "## Pull requests
+#     merged by number" ("- #<n> at `<sha>`: ..."), at the head listed;
 #   - the merges above the base, oldest first, are exactly what
 #     INTEGRATION.md lists, in order, each merge's second parent being the
 #     head listed for it: the merged-branches table's rows ("Merge branch
@@ -84,14 +87,22 @@ elif ! git merge-base --is-ancestor "$base" "$upstream" 2>/dev/null; then
     problems=1
 fi
 
-# The subjects INTEGRATION.md lists under "## Reverts".
-declare -A reverts=()
+# The subjects INTEGRATION.md lists under "## Reverts", the commits it counts
+# under "## Commits made here", and the pull requests merged by number, by head.
+declare -A reverts=() pulls=()
+counted=0
+upto=
 section=
 while IFS= read -r line; do
     if [[ $line == '## '* ]]; then
         section=${line#'## '}
     elif [[ $section == Reverts && $line =~ ^-\ \`([^\`]+)\`:\  ]]; then
         reverts[${BASH_REMATCH[1]}]=1
+    elif [[ $section == "Commits made here" && $line =~ ^The\ ([1-9][0-9]*)\ commits\ up\ to\ \`([0-9a-f]{40})\` ]]; then
+        counted=${BASH_REMATCH[1]}
+        upto=${BASH_REMATCH[2]}
+    elif [[ $section == "Pull requests merged by number" && $line =~ ^-\ \#([0-9]+)\ at\ \`([0-9a-f]{40})\`:\  ]]; then
+        pulls[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
     fi
 done <<<"$manifest"
 
@@ -99,7 +110,10 @@ done <<<"$manifest"
 # A failing rev-list ends the loop before the base, which on_chain reports.
 declare -a merged_branches=() merged_shas=()
 on_chain=false
+reached=false
+unnamed=0
 while read -r commit parent1 parent2 rest; do
+    [[ $commit != "$upto" ]] || reached=true
     if [[ $commit == "$base" ]]; then
         on_chain=true
         break
@@ -122,12 +136,16 @@ while read -r commit parent1 parent2 rest; do
             $subject == "Merge remote-tracking branch 'origin/main' into integration" ]]; then
             merged_branches=("$upstream_name" "${merged_branches[@]}")
             merged_shas=("$parent2" "${merged_shas[@]}")
+        elif [[ -n ${pulls[$parent2]-} && $subject == "Merge #${pulls[$parent2]}'s "* ]]; then
+            unset "pulls[$parent2]"
         else
             echo "MISMATCH: merge $commit has an unexpected subject: $subject"
             problems=1
         fi
     elif [[ -n ${reverts[$subject]-} ]]; then
         :
+    elif $reached && [[ $subject != "$describe_subject" ]]; then
+        unnamed=$((unnamed + 1))
     elif [[ $subject != "$describe_subject" ]]; then
         echo "MISMATCH: $commit is not a merge, \"$describe_subject\" or a listed revert: $subject"
         problems=1
@@ -149,6 +167,14 @@ if ! $on_chain; then
     echo "MISMATCH: base $base is not on the first-parent history of $rev"
     problems=1
 fi
+if ((unnamed != counted)); then
+    echo "MISMATCH: INTEGRATION.md counts $counted commits up to ${upto:-(nothing)}, the history has $unnamed"
+    problems=1
+fi
+for sha in "${!pulls[@]}"; do
+    echo "MISMATCH: #${pulls[$sha]} is listed at $sha, but no merge took it"
+    problems=1
+done
 if [[ -n $last && -z $landing ]]; then
     echo "MISMATCH: no merge on the first-parent history of $rev has first parent $last"
     problems=1

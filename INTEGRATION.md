@@ -21,7 +21,7 @@ Behaviour that differs from `b892622e` on purpose (the tree diff is 152 files, t
 - A non-root nix-daemon is not held to 0 slots by the build-users group (#431).
 - A NAR fetch cut off inside a path asks for that path again from its start and compares what comes with the bytes it has (#574); `b892622e` asked for the rest at an offset.
 - The daemon sends `x-nix-accepted` only to a client that asks for it (#415).
-- A bounce is refunded only if it was not held or the worker took the build; `b892622e`'s refund could loop on a held cut.
+- A bounce is refunded only if the worker had the build; `b892622e`'s refund could loop while another client kept the placement.
 - The client forgets a cached absence once the daemon reports the path valid (#518).
 - Fatal errors and logfmt values carry no colour codes (#503); max-jobs 0 counts as 1 (#491).
 - A build answers with the outputs it was asked for, not with every output of the derivation (#563).
@@ -238,7 +238,6 @@ Coverage: each topic branch below was built alone, x86_64-linux only, as `packag
 - `daemon-stderr-own-threads` sits on this branch at `addfe736` and merges after `takeover-test-wait-grandchild` without a textual conflict. Its merge resolves a semantic one: log lines now reach stderr from a writer thread, so session-roots-test (from `farm-hold-planned-inputs`) flushes the log around its stderr capture; without that its eviction checks fail. The full check set ran at the topic alone on x86_64-linux and aarch64-linux (34 checks on x86_64-linux, 30 on aarch64-linux, and the 25 packages of each), and again on this branch with it merged (36 checks on x86_64-linux, 32 on aarch64-linux, and the 25 packages of each). Its thread-limit case (`push-limit` in `packages.default`'s unit tests) needs a user namespace; it ran, and was not skipped, on both systems at the topic.
 - `client-bounce-residuals` sits on this branch at `4ffd5d0c` and merges after `daemon-stderr-own-threads` without conflict. The full check set (36 checks on x86_64-linux, 32 on aarch64-linux, and `packages.default` on both) ran at the topic, and again on this branch with it merged.
 - `log-time-without-tz-lock` sits on this branch at `18fdbe55` and merges without conflict; the merge's tree is the topic's. The full check set (36 checks on x86_64-linux, 32 on aarch64-linux, and the 25 packages of each) ran at the topic.
-- Open: a failed upload to the assigned worker (Run::recover's, and buildAssigned's after a NOT_FOUND) carries no mark, so one that ends with a broken stream still reads as a build that goes on and the client follows the job on, though that worker builds nothing for it.
 - Open: `notTaken` (bounce.hh) still reads "connection failure" or "connection timeout" in an UNAVAILABLE as a call the worker never got, also in a marked answer that quotes those words.
 - Open: with niks3 and `--niks3-cache-url`, a builder still gives back unnamed an input that its own garbage collector took but niks3 does not list (Cache::lost is false for it), so the client asks the scheduler again until its reschedule-retries run out. "daemon: name any input not got when no cache can tell it was lost" changes only builders without a cache URL.
 - Not tested: "daemon: name any input not got when no cache can tell it was lost" says a builder without `--niks3-cache-url` still gives a build back unnamed when its own disk is full (the out-of-space check comes before the naming in `gatherInputs`). No check covers this: the farm's full-disk tests all run with niks3. An attempt in tests/handover.nix ("gc") could not keep the consumer from starting before the store was full.
@@ -351,8 +350,32 @@ Commits on this branch itself that take part of a merged topic out again, and th
 - `client: take output paths from the derivations in memory`: of `client-lazy-output-lookup` (row 1) and of the draft #401, which #563 supersedes, the output maps looked up on first use, and the same maps in `query-missing-batch`'s walk (row 28). The client takes the output paths from the derivations it reads.
 - `keepalive: check the accepted ping interval against the keepalive time`: of no topic, also on #563: the comment that alone tied the two numbers.
 - `client: go on with a NAR download after its stream was cut`: of `fetchnars-resume` (row 42) and of the drafts #440 and #498, which #574 supersedes, the client's resume at an offset. A path cut off comes again from its start, and what comes again must be the bytes the client has. `Backoff` takes #550's form with it, and #567's `exclude()`. The offset got a path through a link that is cut each time before anything new comes; this does not.
-- `proto, daemon: take the NAR offset off the wire`: of the same, the daemon's part, `FetchNarsRequest.offset`, `NarFrame.offset` and `NarFrame.nar_hash`; their numbers are reserved. A client from before this fails a path that is cut off while a daemon from after it serves the retry, and still gets the others. Update the clients before the daemons: a new client works with an old daemon.
+- `proto, daemon: take the NAR offset off the wire`: of the same, the daemon's part, `FetchNarsRequest.offset`, `NarFrame.offset` and `NarFrame.nar_hash`; their numbers are reserved. A client from before this fails a path that is cut off while a daemon from after it serves the retry, and still gets the others. At an update the clients come first, then the daemons, the hub's last: the other order lets an old client fail a cut download, this one only lets a new client repeat an upload that an older builder refused, until `restart-grace` ends.
 - `tests: give the healthy keepalive client time for its pings`: of the closed #457 (`keepalive-cases`), whose test this is: the limit was reckoned for the idle client only.
 - `lb: open the EDS streams again within a probe of a takeover`: of no topic, also on #550: Envoy waits at most 1 s between tries, not 30 s.
 - `daemon: a failed read of the machines file keeps the last machines`: of `farm-admission-by-machines` (row 48, #447), the rule of #560: a file that is removed or cannot be read no longer lifts the bound, an empty list of machines does. The rest of #560 that differs is not taken.
 - `daemon: a store with no free inode drains the worker`: of the full-disk topics (`disk-full-give-back`, row 18, and #514), the rule of #557, by `LocalStore::outOfInodes` and `tooSmallFor` instead of its `room()`; a filesystem that counts no blocks is not low, as there. `minFree = "0"` turns it off, as worker2 of the farm test does.
+- `scheduler: end a stream refused on a lookup thread with the refusal`: of no topic, also on #563: the client fails with the reason instead of retrying until `restart-grace` ends.
+- `client: retry every CANCELLED the client did not cause itself`: of no topic, also on #563: no longer by gRPC's words.
+- `client, daemon: only the longest cut of an upload is free`: of `upload-resend-missing` and the closed #415, the rule that every cut is free; the form of #567. Which failures of an upload hand the build back stays this branch's, by status code.
+- `daemon: say why a derivation is missing`: of no topic, also on #550.
+- `daemon: refuse --idle-timeout 0, take a listen socket that does not block`: of no topic, what #550 has and this branch's `Acceptor` lacked.
+- `tests/farm: wait for the balancer before every test, remove what one left`: of no topic, also on #550.
+
+## Pull requests merged by number
+
+Merged into this branch after its last row above, each with the subject "Merge #<number>'s ...".
+
+- #514 at `a9b700c620ab17a2785125fdb4b6232c692f09a6`: a worker whose disk has no inode left gives a build back. A later head than the draft's above.
+- #534 at `009adeaae2b168e8a06ed7f95b4c94ecd0330b33`: a missing input is named only if the cache lost it, in place of #469's form.
+- #542 at `b2a4bd201dd2879aba456da27752a9a37cf814da`: a derivation is fetched once more on a fresh nix-daemon connection.
+- #543 at `9d8596477319e2f5a2f4af097e4c9630c1840517`: session roots are links on disk, without a nix-daemon connection each. Closed; #569 is its later form.
+
+## Commits made here
+
+The 58 commits up to `754420f620802f792d6a081998ed7d3b5cabb17d` that no list above names; later pull requests may hold them in another form.
+
+- The session roots of #543: what a hold, a removal, an expiry and another generation do to one directory, a state directory that cannot be used, and tests that relied on a connection for each session (37).
+- A worker with a full disk, and inputs or derivations the cache lost: #469, #514, #534, #542 (13).
+- The farm tests share one cluster: what one leaves behind must not fail the next (7).
+- `client: read the output map from the derivation alone` (1).
