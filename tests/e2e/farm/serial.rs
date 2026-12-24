@@ -723,6 +723,30 @@ fn a_builder_that_cannot_publish_gets_no_work_while_another_can_take_it() {
     retry(&[], "scheduler settled", settled);
 }
 
+/// `w` offers one slot more, until dropped. Its nix.conf includes the file
+/// written here (farm.nix).
+struct ExtraSlot(Node);
+
+impl ExtraSlot {
+    const CONF: &'static str = "/run/nix-max-jobs.conf";
+    const HUP: &'static [&'static str] = &["systemctl", "kill", "--kill-whom=main", "--signal=SIGHUP", UNIT];
+
+    fn new(w: Node) -> Self {
+        let slots = gauge(w, "nix_grpc_build_slots");
+        let guard = ExtraSlot(w);
+        write_file(w, Self::CONF, &format!("max-jobs = {}", slots + 1));
+        succeed(w, Self::HUP);
+        guard
+    }
+}
+
+impl Drop for ExtraSlot {
+    fn drop(&mut self) {
+        run(self.0, &["rm", "-f", Self::CONF]);
+        run(self.0, Self::HUP);
+    }
+}
+
 /// Only a publish tells a builder that publishing works again, and it gets
 /// no build while the other one has a slot: under low load it stays out of
 /// the way, however long. Once the other is full, the next build goes to it,
@@ -740,14 +764,12 @@ fn a_builder_that_can_publish_again_gets_a_build_once_the_other_is_full() {
     let asked = run(CLIENT, &["nix-store", "--store", &direct(broken), "--check-validity", absent.trim()]);
     assert!(asked.combined().contains("is not valid"), "{}", asked.combined());
     // The scheduler takes a builder's messages in order: once it has heard of
-    // the full disk, it has heard all that the query made the builder say.
+    // the extra slot, it has heard all that the query made the builder say.
     let counted = || gauge_sum(other, r#"kind="slots""#);
     let all = counted();
-    let avail = succeed(broken, &["df", "--output=avail", "-B1", "/nix/store"]);
-    let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
-    succeed(broken, &["fallocate", "-l", &(avail - 100 * 1024 * 1024).to_string(), "/nix/.rw-store/fill"]);
-    retry(&[], "the scheduler hears of the full disk", || counted() < all);
-    succeed(broken, &["rm", "/nix/.rw-store/fill"]);
+    let extra = ExtraSlot::new(broken);
+    retry(&[], "the scheduler hears of the extra slot", || counted() > all);
+    drop(extra);
     retry(&[], "the scheduler counts the builder's slots again", || counted() == all);
     let built = || events(broken, "built");
     let built_before = built();
@@ -1063,35 +1085,46 @@ fn required_system_features_are_placed_or_refused() {
     });
 }
 
+/// A worker short of bytes drains, and so does one whose store takes no new
+/// file though it has bytes to spare.
 #[test]
 fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
+    // What fills worker1 goes, also when the test fails.
+    struct Fill(&'static str);
+    impl Drop for Fill {
+        fn drop(&mut self) {
+            run(WORKER1, &["rm", "-rf", self.0]);
+        }
+    }
     farm_ready();
     let count = |p: &str| journal_count(WORKER1, UNIT, p);
     let (down, up) = (
         "event=unhealthy reason=low_disk",
         "event=healthy reason=low_disk",
     );
-    let (down0, up0) = (count(down), count(up));
     let slots = || gauge_sum(leader(), r#"kind="slots""#);
     let slots0 = slots();
-    let avail = succeed(WORKER1, &["df", "--output=avail", "-B1", "/nix/store"]);
-    let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
-    succeed(
-        WORKER1,
-        &[
-            "fallocate",
-            "-l",
-            &(avail - 100 * 1024 * 1024).to_string(),
-            "/nix/.rw-store/fill",
-        ],
-    );
-    wait_journal_above(WORKER1, UNIT, down, down0, &[]);
-    let top = build(&envoy(), "drain", &[]);
-    assert_eq!(holders(&top), [WORKER2]);
-    succeed(WORKER1, &["rm", "/nix/.rw-store/fill"]);
-    wait_journal_above(WORKER1, UNIT, up, up0, &[]);
-    // The scheduler hears of it a moment after the worker logs it.
-    retry(&[], "the scheduler counts the worker's slots again", || slots() == slots0);
+    let bytes = || {
+        let avail = succeed(WORKER1, &["df", "--output=avail", "-B1", "/nix/store"]);
+        let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
+        let size = (avail - 100 * 1024 * 1024).to_string();
+        succeed(WORKER1, &["fallocate", "-l", &size, "/nix/.rw-store/fill"]);
+    };
+    let inodes = || use_up_inodes(WORKER1);
+    let shortages: [(&str, &'static str, &dyn Fn()); 2] =
+        [("drain", "/nix/.rw-store/fill", &bytes), ("drain-inodes", NO_INODES, &inodes)];
+    for (tag, fill, shorten) in shortages {
+        let (down0, up0) = (count(down), count(up));
+        let filled = Fill(fill);
+        shorten();
+        wait_journal_above(WORKER1, UNIT, down, down0, &[]);
+        let top = build(&envoy(), tag, &[]);
+        assert_eq!(holders(&top), [WORKER2]);
+        drop(filled);
+        wait_journal_above(WORKER1, UNIT, up, up0, &[]);
+        // The scheduler hears of it a moment after the worker logs it.
+        retry(&[], "the scheduler counts the worker's slots again", || slots() == slots0);
+    }
 }
 
 /// Worker2's build logs go to a directory that takes no new file, while its
@@ -1115,20 +1148,23 @@ impl Drop for NoLogDir {
     }
 }
 
-/// Worker2's store takes no new file while it has bytes to spare, so the
-/// free space that `minFree` looks at does not show it. Nor do its temp
-/// roots and the directory of its substituter lookups, which share the
-/// store's disk.
+/// Worker2's store takes no new file while it has bytes to spare, nor do its
+/// temp roots and the directory of its substituter lookups, which share the
+/// store's disk. It has no `minFree`, so it does not drain.
 struct NoInodes;
 
 const NO_INODES: &str = "/nix/.rw-store/noinodes";
 
+/// Empty files use up the free inodes of the disk under `w`'s store; the last
+/// ones fail once none are left.
+fn use_up_inodes(w: Node) {
+    let fill = r#"mkdir "$1" && cd "$1" && seq "$(stat -f -c %d /nix/.rw-store)" | xargs touch 2>/dev/null; true"#;
+    succeed(w, &["sh", "-c", fill, "sh", NO_INODES]);
+}
+
 impl NoInodes {
-    // Empty files use up the free inodes of the disk under the store; the
-    // last ones fail once none are left.
     fn new() -> Self {
-        let fill = r#"mkdir "$1" && cd "$1" && seq "$(stat -f -c %d /nix/.rw-store)" | xargs touch 2>/dev/null; true"#;
-        succeed(WORKER2, &["sh", "-c", fill, "sh", NO_INODES]);
+        use_up_inodes(WORKER2);
         let guard = NoInodes;
         let probes = [
             "/nix/.rw-store/probe",

@@ -136,7 +136,8 @@ let
           }
         ];
         oidc = oidcConfig;
-        minFree = "200M";
+        # Tests fill worker2's store and want it to take builds all the same.
+        minFree = if name == "worker1" then "200M" else "0";
         niks3 = {
           package = niks3Pkgs.niks3;
           url = niks3Url;
