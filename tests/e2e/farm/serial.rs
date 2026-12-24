@@ -1089,13 +1089,6 @@ fn required_system_features_are_placed_or_refused() {
 /// file though it has bytes to spare.
 #[test]
 fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
-    // What fills worker1 goes, also when the test fails.
-    struct Fill(&'static str);
-    impl Drop for Fill {
-        fn drop(&mut self) {
-            run(WORKER1, &["rm", "-rf", self.0]);
-        }
-    }
     farm_ready();
     let count = |p: &str| journal_count(WORKER1, UNIT, p);
     let (down, up) = (
@@ -1108,19 +1101,18 @@ fn low_disk_drains_a_worker_and_builds_go_to_the_other() {
         let avail = succeed(WORKER1, &["df", "--output=avail", "-B1", "/nix/store"]);
         let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
         let size = (avail - 100 * 1024 * 1024).to_string();
-        succeed(WORKER1, &["fallocate", "-l", &size, "/nix/.rw-store/fill"]);
+        succeed(WORKER1, &["fallocate", "-l", &size, FILL]);
     };
     let inodes = || use_up_inodes(WORKER1);
-    let shortages: [(&str, &'static str, &dyn Fn()); 2] =
-        [("drain", "/nix/.rw-store/fill", &bytes), ("drain-inodes", NO_INODES, &inodes)];
+    let shortages: [(&str, &str, &dyn Fn()); 2] =
+        [("drain", FILL, &bytes), ("drain-inodes", NO_INODES, &inodes)];
     for (tag, fill, shorten) in shortages {
         let (down0, up0) = (count(down), count(up));
-        let filled = Fill(fill);
         shorten();
         wait_journal_above(WORKER1, UNIT, down, down0, &[]);
         let top = build(&envoy(), tag, &[]);
         assert_eq!(holders(&top), [WORKER2]);
-        drop(filled);
+        succeed(WORKER1, &["rm", "-rf", fill]);
         wait_journal_above(WORKER1, UNIT, up, up0, &[]);
         // The scheduler hears of it a moment after the worker logs it.
         retry(&[], "the scheduler counts the worker's slots again", || slots() == slots0);
@@ -1152,8 +1144,6 @@ impl Drop for NoLogDir {
 /// temp roots and the directory of its substituter lookups, which share the
 /// store's disk. It has no `minFree`, so it does not drain.
 struct NoInodes;
-
-const NO_INODES: &str = "/nix/.rw-store/noinodes";
 
 /// Empty files use up the free inodes of the disk under `w`'s store; the last
 /// ones fail once none are left.
@@ -3170,14 +3160,14 @@ impl LowDisk {
         let avail = succeed(w, &["df", "--output=avail", "-B1", "/nix/store"]);
         let avail: u64 = avail.lines().last().unwrap().trim().parse().unwrap();
         let size = (avail - left).to_string();
-        succeed(w, &["fallocate", "-l", &size, "/nix/.rw-store/fill"]);
+        succeed(w, &["fallocate", "-l", &size, FILL]);
         LowDisk(w)
     }
 }
 
 impl Drop for LowDisk {
     fn drop(&mut self) {
-        succeed(self.0, &["rm", "/nix/.rw-store/fill"]);
+        succeed(self.0, &["rm", FILL]);
         wait_members(&system(), &WORKERS);
     }
 }

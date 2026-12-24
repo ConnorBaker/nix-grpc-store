@@ -1,4 +1,4 @@
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 use std::thread;
 
 use crate::harness::*;
@@ -8,6 +8,9 @@ pub const LB: Node = Node("lb");
 pub const WORKER1: Node = Node("worker1");
 pub const WORKER2: Node = Node("worker2");
 pub const WORKERS: [Node; 2] = [WORKER1, WORKER2];
+/// What tests fill a worker's store with: bytes, and files for its inodes.
+pub const FILL: &str = "/nix/.rw-store/fill";
+pub const NO_INODES: &str = "/nix/.rw-store/noinodes";
 
 pub const UNIT: &str = "nix-grpc-daemon";
 
@@ -219,23 +222,25 @@ pub fn settled() -> bool {
 }
 
 pub fn farm_ready() {
-    static READY: Once = Once::new();
-    READY.call_once(|| {
-        wait_members(&system(), &WORKERS);
-        retry(&[], "one scheduler with both workers", settled);
-    });
-    // A test that stopped a daemon and then failed must not fail every later one.
+    // A test that stopped a daemon or filled a store and then failed must
+    // not fail every later one.
     for w in WORKERS {
         run(
             w,
             &[
                 "sh",
                 "-c",
-                "systemctl is-active -q nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service",
+                r#"rm -rf "$@"; systemctl is-active -q nix-grpc-daemon.service || systemctl start nix-grpc-daemon.service"#,
+                "sh",
+                FILL,
+                NO_INODES,
             ],
         );
     }
     retry(&[], "one scheduler with both workers", settled);
+    // The scheduler's view. A test may also need the balancer's, which can
+    // lag behind it after a restart.
+    wait_members(&system(), &WORKERS);
     no_cache_disabled();
 }
 
