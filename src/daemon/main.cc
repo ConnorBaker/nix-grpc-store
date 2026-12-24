@@ -72,7 +72,6 @@
 #include <nix/util/error.hh>
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/file-system.hh>
-#include <nix/util/hash.hh>
 #include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/repair-flag.hh>
@@ -1543,7 +1542,6 @@ public:
             {
                 NarFrameWriter * writer;
                 uint32_t pathIndex = 0;
-                std::string narHash; // for the path's first frame
 
             public:
                 explicit TaggingWriter(NarFrameWriter * writer)
@@ -1551,16 +1549,14 @@ public:
                 {
                 }
 
-                void setPath(uint32_t index, std::string hash)
+                void setPathIndex(uint32_t index)
                 {
                     pathIndex = index;
-                    narHash = std::move(hash);
                 }
 
                 auto Write(nix::remote::NarFrame & frame) -> bool
                 {
                     frame.set_path_index(pathIndex);
-                    frame.set_nar_hash(std::exchange(narHash, {}));
                     return writer->Write(frame);
                 }
             };
@@ -1568,32 +1564,17 @@ public:
             TaggingWriter tagged(writer);
             nixgrpc::ZstdWriterSink<TaggingWriter, nix::remote::NarFrame> sink(tagged);
 
-            uint64_t skip = request->offset(); // of the first path's NAR: the client has it
             uint64_t narBytes = 0;
             nix::LambdaSink counting([&](std::string_view data) -> void {
-                auto const skipped = std::min<uint64_t>(skip, data.size());
-                skip -= skipped;
-                data.remove_prefix(skipped);
                 sink(data);
                 narBytes += data.size();
             });
 
             for (int idx = 0; idx < request->paths_size(); ++idx) {
+                tagged.setPathIndex(static_cast<uint32_t>(idx));
                 nix::StorePath const path(request->paths(idx));
                 auto const remote = offeredIfRemote(*localStore, path);
-                auto const info = remote ? remote->info.get_ptr() : localStore->queryPathInfo(path).get_ptr();
-                tagged.setPath(static_cast<uint32_t>(idx), info->narHash.to_string(nix::HashFormat::SRI, true));
-                if (skip != 0) { // the first path only: past it, skip is 0
-                    nix::remote::NarFrame resumed;
-                    resumed.set_offset(skip);
-                    if (!tagged.Write(resumed)) {
-                        throw nix::Error("gRPC stream closed by peer");
-                    }
-                }
                 (remote ? *remote->store : *localStore).narFromPath(path, counting);
-                if (skip != 0) {
-                    return {grpc::StatusCode::OUT_OF_RANGE, "resume offset past the end of " + request->paths(idx)};
-                }
                 sink.flush();
                 nix::remote::NarFrame eofFrame;
                 eofFrame.set_path_index(static_cast<uint32_t>(idx));
@@ -1602,8 +1583,7 @@ public:
                     throw nix::Error("gRPC stream closed by peer");
                 }
             }
-            rpc.done({{"paths", std::to_string(request->paths_size())}, {"offset", std::to_string(request->offset())},
-                      {"nar_bytes_out", std::to_string(narBytes)}});
+            rpc.done({{"paths", std::to_string(request->paths_size())}, {"nar_bytes_out", std::to_string(narBytes)}});
             metrics.countNarBytes("out", rpc.caller.name, narBytes);
             return grpc::Status::OK;
         });
