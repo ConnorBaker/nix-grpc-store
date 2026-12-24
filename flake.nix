@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Plugins for the Nix releases in here also have to load into that Nix,
+    # whose libstdc++ is older than the one in nixpkgs-unstable.
+    nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.05";
     # Build farm mode (PLAN.md). Only the NixOS test uses it.
     niks3.url = "github:ConnorBaker/niks3/79946e6ff8469fbf6ef2df9a11d4f445fdce04e4";
     niks3.inputs.nixpkgs.follows = "nixpkgs";
@@ -15,6 +18,7 @@
     {
       self,
       nixpkgs,
+      nixpkgs-stable,
       niks3,
       tribuchet,
     }:
@@ -70,12 +74,19 @@
           inherit (nix-everything.libs) nix-store nix-util;
           inherit nix-everything;
         };
+      stablePluginsFor =
+        pkgs:
+        lib.attrValues
+          (nixpkgs-stable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.callPackage ./nix/packages {
+            nixPackages = { };
+          }).versionPlugins;
       packageSetFor =
         pkgs:
         pkgs.callPackage ./nix/packages {
           inherit (pkgs) nix nix-eval-jobs nix-fast-build;
           nixPackages = nixPackagesFor pkgs;
           niks3 = niks3.packages.${pkgs.stdenv.hostPlatform.system}.niks3 or null;
+          stablePlugins = stablePluginsFor pkgs;
           # For the multi-arch image merge.
           scopeFor = system: packageSetFor nixpkgs.legacyPackages.${system};
         };
@@ -169,7 +180,12 @@
       nixosModules = {
         server = ./nixos/server.nix;
         lb = ./nixos/lb.nix;
-        client = ./nixos/client.nix;
+        client =
+          { pkgs, ... }:
+          {
+            imports = [ ./nixos/client.nix ];
+            programs.nix-grpc-store.stablePlugins = stablePluginsFor pkgs;
+          };
         default.imports = [
           self.nixosModules.server
           self.nixosModules.client
@@ -190,6 +206,7 @@
         import ./nix/checks.nix {
           pkgs = nixpkgs.legacyPackages.${system};
           packages = self.packages.${system};
+          stableNix = nixpkgs-stable.legacyPackages.${system}.nix;
           nixPackages = nixPackagesFor nixpkgs.legacyPackages.${system};
           nixosModule = self.nixosModules.default;
           nixToolsWithPlugin = self.lib.nixToolsWithPlugin;

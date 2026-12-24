@@ -1,6 +1,7 @@
 {
   pkgs,
   packages,
+  stableNix,
   nixPackages,
   nixToolsWithPlugin,
   nixosModule,
@@ -79,6 +80,13 @@ lib.filterAttrs (name: _: lib.hasPrefix "plugin-" name) packages
       --store 'grpc://127.0.0.1:1?insecure=1&release-lease=true&connect-timeout=1' 2>silent.log && exit 1
     grep -q "did not answer the release of lease 'abcdefgh'" silent.log
     if grep -q secret silent.log; then exit 1; fi
+    touch $out
+  '';
+  dispatcher-stable-nix = pkgs.runCommand "dispatcher-stable-nix-check" { } ''
+    HOME=$TMPDIR ${stableNix}/bin/nix --extra-experimental-features nix-command \
+      --option plugin-files ${packages.plugin-dispatcher}/lib/nix/plugins \
+      store info --store 'grpc://127.0.0.1:1?insecure=1' 2>&1 | tee log || true
+    grep -q "gRPC StoreInfo" log
     touch $out
   '';
   nix-tools-with-plugin = pkgs.runCommand "nix-tools-with-plugin-check" { } ''
