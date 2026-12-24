@@ -367,8 +367,16 @@ def main():
         # Each verdict waits for its client's line, the proxy's frames or an
         # exit, read on threads of their own: look until all are in. The idle
         # client's ping comes up to PING_RATE_S into the partition and goes
-        # unanswered as long: IDLE_S, two of those, and PATIENCE more.
-        verdict_s = IDLE_S + 2 * PING_RATE_S + testdaemon.PATIENCE
+        # unanswered as long: IDLE_S and two of those. The healthy one needs
+        # MAX_STRIKES + 3 pings of its own. Both ends ping after
+        # KEEPALIVE_TIME_S without a byte from the other, and a ping of one puts
+        # off the other's (chttp2_transport.cc,
+        # maybe_reset_keepalive_ping_timer_locked): each turn chance picks who
+        # pings. Three turns for each ping make too few of them rare. The longer
+        # of the two, and PATIENCE more.
+        verdict_s = (
+            max(IDLE_S + 2 * PING_RATE_S, (MAX_STRIKES + 3) * 3 * testdaemon.KEEPALIVE_TIME_S) + testdaemon.PATIENCE
+        )
         steps = testdaemon.Steps(verdict_s)
         while heal_verdict is None or idle_verdict is None or query_verdict is None:
             if steps.over():

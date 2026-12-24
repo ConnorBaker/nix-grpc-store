@@ -629,7 +629,8 @@ if build_server
   )
   test('client-keepalive', python,
     args : ['-B', files('tests/client-keepalive-test.py'), daemon_exe, keepalive_client, plugin_client, client_plugin],
-    timeout : 360,
+    # Its waits: three of 60 s for the setup, then 360 s for the verdicts.
+    timeout : 560,
   )
 endif
 
