@@ -63,19 +63,19 @@ package.stdenv.mkDerivation {
     # The builder was handed the file's machines (the line has the count it
     # states), and a change of the file is seen at a tick.
     grep 'event=machines count=1 error=""' daemon.log
+    # A file of another form leaves it the last ones, and the line says why.
+    echo '{}' > machines.json
+    for _ in $(seq 50); do
+      grep -q 'event=machines count=1 error="machines: not an object' daemon.log && break
+      sleep 0.2
+    done
+    grep 'event=machines count=1 error="machines: not an object' daemon.log
     echo '{"machines": []}' > machines.json
     for _ in $(seq 50); do
       grep -q 'event=machines count=0 error=""' daemon.log && break
       sleep 0.2
     done
     grep 'event=machines count=0 error=""' daemon.log
-    # A file of another form states no machines, and the line says why.
-    echo '{}' > machines.json
-    for _ in $(seq 50); do
-      grep -q 'event=machines count=0 error="machines: not an object' daemon.log && break
-      sleep 0.2
-    done
-    grep 'event=machines count=0 error="machines: not an object' daemon.log
 
     # Exercise the pipelined NAR stream, bulk import and batched queries.
     mkdir small

@@ -74,9 +74,10 @@ inline auto parseMachines(std::string_view text) -> std::vector<sched::Machine>
 class MachinesFile
 {
 public:
-    // A file that is absent, unreadable or states something else gives no
-    // machines, and says why: the builder then takes builds as it would
-    // without the file.
+    // A file that is absent, unreadable or states something else keeps the
+    // machines of the last good read, and says why: a file caught while it is
+    // rewritten does not lift their bound. Before a good read there are none,
+    // and the builder takes builds as it would without the file.
     struct Read
     {
         std::vector<sched::Machine> machines;
@@ -96,6 +97,9 @@ public:
         try {
             now.machines = parseMachines(nix::readFile(path));
         } catch (nix::Error & err) {
+            if (seen) {
+                now.machines = seen->machines;
+            }
             now.error = nix::filterANSIEscapes(err.info().msg.str(), true);
         }
         if (seen == now) {

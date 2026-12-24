@@ -363,7 +363,8 @@ in
         Read at start and whenever it changes. The builder then gets a build
         only while, by the scheduler's count, a machine that can run it has
         a free slot; a build none of them can run is bounded by `maxJobs`
-        alone. Absent or unreadable, it bounds nothing.
+        alone. Absent or unreadable from the start, it bounds nothing;
+        unreadable later, the last machines read stay.
       '';
     };
     lookupThreads = lib.mkOption {

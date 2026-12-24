@@ -82,13 +82,18 @@ void testFile()
     std::filesystem::last_write_time(path, stamp);
     read = file.changed();
     assert(read && read->machines.at(0).jobs == 3);
+    // Caught while it is rewritten: the last machines stay, and why.
+    nix::writeFile(path, "");
+    read = file.changed();
+    assert(read && !read->error.empty());
+    assert(read->machines.size() == 1 && "a failed read lifted the bound of the machines read last");
     // One it cannot even reach is unreadable, not absent, and said so.
     // Skipped where the directory's mode does not keep us out (root).
     auto const dir = std::filesystem::path(path).parent_path();
     std::filesystem::permissions(dir, std::filesystem::perms::none);
     if (::access(path.c_str(), R_OK) != 0) {
         read = file.changed();
-        assert(read && read->machines.empty() && read->error.contains("Permission denied") && "a file it cannot reach was not said to be unreadable");
+        assert(read && read->machines.size() == 1 && read->error.contains("Permission denied") && "a file it cannot reach was not said to be unreadable");
     }
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
 }
