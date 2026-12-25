@@ -716,7 +716,7 @@ void aSessionThatCannotBeLockedIsKept(const Fixture & fixture)
         assert(restored == 0);
     });
     assert(threw);
-    assert(logged.contains("event=session_kept session=" + SessionRoots::nameOf("a")));
+    assert(logged.contains("event=session_roots_remove_failed path=") && logged.contains("/" + SessionRoots::nameOf("a") + " error="));
     assert(!logged.contains("session_evicted"));
     assert(worker.roots.holdersEvicted() == 0);
     auto const oldest = worker.dir / SessionRoots::nameOf("a");

@@ -41,7 +41,6 @@
 #include <nix/util/error.hh> // NOLINT(misc-include-cleaner): which header has SysError differs per Nix version.
 #include <nix/util/file-descriptor.hh>
 #include <nix/util/hash.hh>
-#include <nix/util/logging.hh>
 #include <nix/util/ref.hh>
 #include <nix/util/serialise.hh>
 #include <nix/util/unix-domain-socket.hh>
@@ -124,15 +123,17 @@ public:
         std::error_code made;
         std::filesystem::create_directories(dir_, made);
         if (made) {
-            nix::warn("cannot make '%s' (%s): holding session roots fails until it can", dir_.string(), made.message());
+            logLine(LogLevel::info, {{"event", "session_roots_unusable"}, {"path", dir_.string()}, {"error", made.message()}});
         }
         try {
             if (dynamic_cast<nix::IndirectRootStore *>(open_().get_ptr().get()) == nullptr) {
-                nix::warn("the store takes no indirect roots (not on this machine?): sessions will hold no paths");
+                logLine(
+                    LogLevel::info,
+                    {{"event", "session_roots_unusable"}, {"error", "the store takes no indirect roots (not on this machine?)"}});
             }
         } catch (nix::Error & err) {
             // It fails its first call too; that is where it matters.
-            nix::warn("cannot open the store to check it: %s", err.what());
+            logLine(LogLevel::info, {{"event", "session_roots_unusable"}, {"error", err.what()}});
         }
         {
             absl::MutexLock const lock(mutex_);
@@ -596,7 +597,9 @@ private:
     {
         auto removal = tryRemove(name, seen);
         if (!removal.error.empty()) {
-            logLine(LogLevel::info, {{"event", "session_kept"}, {"session", name}, {"reason", removal.error}});
+            logLine(
+                LogLevel::info,
+                {{"event", "session_roots_remove_failed"}, {"path", (dir_ / name).string()}, {"error", removal.error}});
         }
         return removal;
     }
@@ -702,7 +705,9 @@ private:
             std::filesystem::remove_all(path, error);
             // Gone: another generation removed what it moved away.
             if (error && error != std::errc::no_such_file_or_directory) {
-                nix::warn("cannot remove ended session roots '%s': %s", path.string(), error.message());
+                logLine(
+                    LogLevel::info,
+                    {{"event", "session_roots_remove_failed"}, {"path", path.string()}, {"error", error.message()}});
             }
         }
     }

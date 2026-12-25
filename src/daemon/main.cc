@@ -502,7 +502,7 @@ public:
             std::vector<std::string> valid;
             nixgrpc::Metrics::Phase phase(metrics, "QueryValidPaths", "query");
             auto here = localStore->queryValidPaths(paths, substitute ? nix::Substitute : nix::NoSubstitute);
-                holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried);
+            holdForSession(rpc, {here.begin(), here.end()}, nixgrpc::SessionRoots::Hold::queried);
             // Present only if still valid once held: the garbage collector
             // may take a path between the query and the hold.
             if (rpc.context->client_metadata().contains("x-nix-session")) {
@@ -2079,8 +2079,8 @@ void openLookups()
 // /var/lib/nix-grpc-daemon that darwin's module sets too. Not TMPDIR, which can
 // be per run (PrivateTmp). Without STATE_DIRECTORY the first writable base is
 // used, which can change between runs: sessions left under the other wait for
-// a run that picks it again. Only a run by hand has no STATE_DIRECTORY (both
-// modules set it), so a start does not look under every base. Without a
+// a run that picks it again. Both modules set STATE_DIRECTORY, so a start
+// does not look under every base. Without a
 // writable one the first is used, and holds fail until it is writable: a
 // daemon that holds nothing still starts. A STATE_DIRECTORY, or an XDG
 // state directory (NIX_STATE_HOME, XDG_STATE_HOME, HOME), that is not absolute
