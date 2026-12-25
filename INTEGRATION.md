@@ -12,7 +12,7 @@ The second parent's first-parent line starts at upstream `main` `576c2ad0` and h
 
 "Drafts" lists every open draft of ours at the landing, with its branch and head. Many have closed since: most of their changes are offered in the bundles #550, #556 to #569 and #574, some in another form than the one merged here. "Other heads" lists the heads merged on the line that no draft holds: follow-ups in no draft yet, and earlier heads of drafts and follow-ups that a later head replaced, kept as ancestors.
 
-Pins: niks3 from the fork at its lost-NAR fix, as row 43; nixpkgs at our integration branch's revision, not upstream `main`'s bump; the plugin built against the farm's Nix with Nix pull request 16433, as row 4; Tribuchet at `cef31c92` (was `05a14690`, a commit on no branch), which the lease test needs, so flake.lock differs from `b892622e` only by Tribuchet and its inputs; the handover-chain check's old daemon at #462's head `4a1f866c` (was ConnorBaker's `d279c64c`).
+Pins, at the landing: niks3 from the fork at its lost-NAR fix, as row 43 (upstream's again since, see Reverts); nixpkgs at our integration branch's revision, not upstream `main`'s bump; the plugin built against the farm's Nix with Nix pull request 16433, as row 4; Tribuchet at `cef31c92` (was `05a14690`, a commit on no branch), which the lease test needs, so flake.lock then differed from `b892622e` only by Tribuchet and its inputs (niks3 has moved since, and `nixpkgs-stable` was added); the handover-chain check's old daemon at #462's head `4a1f866c` (was ConnorBaker's `d279c64c`).
 
 Behaviour that differs from `b892622e` on purpose (the tree diff is 152 files, this file and maintainers/integration-status.sh included):
 
@@ -26,10 +26,12 @@ Behaviour that differs from `b892622e` on purpose (the tree diff is 152 files, t
 - Fatal errors and logfmt values carry no colour codes (#503); max-jobs 0 counts as 1 (#491).
 - A build answers with the outputs it was asked for, not with every output of the derivation (#563).
 - An idle exit stops accepting first; a connection that arrives then waits for the next activation (#511, #512).
-- No log flush before a reload's fork and no `stopLogWriter`: the log writer starts after both.
+- No log flush before a reload's fork and no `stopLogWriter`: the stderr writer starts after both.
 - Some takeover failures (accept4, an offer off Linux, a signal in the offer's wait) differ in a log line or an earlier wake, not in outcome.
 - The farm VM tests stay one farm check as upstream has them (plus farm-restarts); the vm and vm-upload checks run the daemon without systemd's watchdog (tests/nixos-test.nix:101), while the other VMs keep the unit's 30 s (nixos/daemon-unit.nix:53) and handover.rs checks its pings; the lease test's worker has 3 GiB; the push test keeps an alarm on Linux.
-- Load's repeated machine field is `machines` of `Machine` (src/daemon/machines.hh), wire-compatible with `farm` of `FarmMachine`.
+- Load's repeated machine field is `machines` of `Machine` (src/daemon/machines.hh), wire-compatible with `farm` of `FarmMachine`. The option `farmFile` is `machinesFile`, the flag `--farm-file` is `--machines-file`; neither has an alias.
+- Session roots are on disk: a unit not made by our modules needs a state directory its user can write, best by `StateDirectory=nix-grpc-daemon`, or clients' builds there fail.
+- `minFree` is `10G` by default in the NixOS module: a host with less free under /nix takes no new builds; `"0"` turns it off.
 
 Four tests on the line take our integration branch's form: #497's test of a user that misses a rebuilt input again expects the job placed again with the input unnamed; #431's VM subtest "no more slots than nix-daemon has build users" runs where our integration branch applies that bound (transient builder units, after startup); #469's lifecycle test is our integration branch's (an input collected after the plan is built again), with every wait bounded; and the farm test of a repeat answered from the cache collects its output through the same helper as that test, our integration branch's collect(), now in tests/e2e/harness.rs. #413's farm test of a max-jobs read again on SIGHUP waits for worker1's outage and for the counted slots, every wait bounded, and every journal wait (wait_journal_above in tests/e2e/harness.rs) ends after STEP_SECS.
 
@@ -239,6 +241,9 @@ Coverage: each topic branch below was built alone, x86_64-linux only, as `packag
 - `client-bounce-residuals` sits on this branch at `4ffd5d0c` and merges after `daemon-stderr-own-threads` without conflict. The full check set (36 checks on x86_64-linux, 32 on aarch64-linux, and `packages.default` on both) ran at the topic, and again on this branch with it merged.
 - `log-time-without-tz-lock` sits on this branch at `18fdbe55` and merges without conflict; the merge's tree is the topic's. The full check set (36 checks on x86_64-linux, 32 on aarch64-linux, and the 25 packages of each) ran at the topic.
 - Open: `notTaken` (bounce.hh) still reads "connection failure" or "connection timeout" in an UNAVAILABLE as a call the worker never got, also in a marked answer that quotes those words.
+- When #550 comes in with `main`: its `validHeld()` holds the paths before the only validity query, also those a worker lacks. Here a hold is a root on disk, and a plain `nix copy` names a session too, so what it uploads could not be deleted for an hour (seen in `vm` and `farm`). Keep this branch's form: ask, hold what is there, ask again.
+- Not taken, as not needed here: #569's 38cf1e55c (`adopt()` and a start take over what a stopped daemon left) and #566's 3dc4d9fc1 (the linger goes with each Want).
+- Still to come: #556's 34c21683e, a plugin for the Nix 2.31 of nixos-26.05; row 31 requires 2.34 until then.
 - Open: with niks3 and `--niks3-cache-url`, a builder still gives back unnamed an input that its own garbage collector took but niks3 does not list (Cache::lost is false for it), so the client asks the scheduler again until its reschedule-retries run out. "daemon: name any input not got when no cache can tell it was lost" changes only builders without a cache URL.
 - Not tested: "daemon: name any input not got when no cache can tell it was lost" says a builder without `--niks3-cache-url` still gives a build back unnamed when its own disk is full (the out-of-space check comes before the naming in `gatherInputs`). No check covers this: the farm's full-disk tests all run with niks3. An attempt in tests/handover.nix ("gc") could not keep the consumer from starting before the store was full.
 - `attach-other-limits-outputs` built alone as `checks.x86_64-linux.farm-scheduling`: its own test passes; two lost-input tests (`an_input_whose_nar_the_cache_lost_is_built_again_with_other_bytes`, `lost_input_rebuilt_with_other_bytes_reaches_its_user_on_another`) fail without `niks3-fork-pin` (as that topic's commit message says; the same check on a merge of this topic and `niks3-fork-pin` passed). Every topic below `niks3-fork-pin` has the same two failures in farm-scheduling.
@@ -248,7 +253,7 @@ Upstream `main` at `f2f5acd8` is merged into this branch after merge 46 ("Merge 
 
 Upstream `main` at `a40124f4` is merged after merge 58 ("Merge upstream main a40124f4"), with the base below unchanged. No topic is upstream at `a40124f4` (no patch-id of a topic commit matches one of upstream's new commits, and none of upstream's new commits does what a whole topic does), so every row stays. Upstream's e2e tests now run their commands through an agent on vsock instead of ssh; that merge moves this branch's harness onto the agent. The topic branches alone still use ssh, as upstream did at their bases.
 
-Upstream `main` at `daebb553` is merged after merge 72 ("Merge remote-tracking branch 'origin/main' into integration"), on top of the landing merge, with the base below unchanged. It brings 1.0.1 (#551 to #554) and Nix 2.37 (#573). `derivation-options-header` (row 70) is upstream there in another form, whose text that merge takes; its row stays. Upstream's niks3 bumps (#545, #553) come through the fork: the pin (row 43) moves to `79946e6f`, which merges the niks3 that upstream `main` pins (see Reverts).
+Upstream `main` at `daebb553` is merged after merge 72 ("Merge remote-tracking branch 'origin/main' into integration"), on top of the landing merge, with the base below unchanged. It brings 1.0.1 (#551 to #554) and Nix 2.37 (#573). `derivation-options-header` (row 70) is upstream there in another form, whose text that merge takes; its row stays. Upstream's niks3 bumps (#545, #553) come through the fork: the pin (row 43) moved to `79946e6f`, which merges the niks3 that upstream `main` pins, and is upstream's again since (see Reverts).
 
 Upstream `main` at `66f5e10e` is merged after merge 72 too, on top of that, with the base below unchanged. It builds the plugins for the Nix releases of nixos-26.05 from that nixpkgs (#575). There are fewer of them here than upstream, as this branch needs Nix 2.34.
 
@@ -349,6 +354,7 @@ Commits on this branch itself that take part of a merged topic out again, and th
 - `daemon: take --session-ttl out again`: of `takeover-liveness-to-main` (row 58) and of the drafts #467 and #488, the flag, its option, its two tests and its README entry. Only `tests/bounce.nix` and `tests/handover.nix` set it; they end a session by its links and by its directory's mtime now. Sessions end an hour after their last call.
 - `client: answer a build with the outputs it was asked for`: of no topic, also on #563: the client drops the outputs a build made that nobody asked it for.
 - `flake: take niks3 from the fork with main merged`: of `niks3-fork-pin` (row 43), the pinned revision. The new one, `79946e6f`, is the old one with niks3 `51e30e3d` merged into it.
+- `flake: take niks3 from upstream again`: of the same topic, the fork. Upstream niks3 has the lost-NAR fix in another form (its pull request 757): a path that a dead push still holds is published again only after niks3's next garbage collection has dropped that push, by default once it is 6 h old. Until then the path stays broken in the cache, and a build that needs it fails, or is asked for again until its retries run out.
 - `client: take output paths from the derivations in memory`: of `client-lazy-output-lookup` (row 1) and of the draft #401, which #563 supersedes, the output maps looked up on first use, and the same maps in `query-missing-batch`'s walk (row 28). The client takes the output paths from the derivations it reads.
 - `keepalive: check the accepted ping interval against the keepalive time`: of no topic, also on #563: the comment that alone tied the two numbers.
 - `client: go on with a NAR download after its stream was cut`: of `fetchnars-resume` (row 42) and of the drafts #440 and #498, which #574 supersedes, the client's resume at an offset. A path cut off comes again from its start, and what comes again must be the bytes the client has. `Backoff` takes #550's form with it, and #567's `exclude()`. The offset got a path through a link that is cut each time before anything new comes; this does not.
@@ -363,6 +369,20 @@ Commits on this branch itself that take part of a merged topic out again, and th
 - `daemon: say why a derivation is missing`: of no topic, also on #550.
 - `daemon: refuse --idle-timeout 0, take a listen socket that does not block`: of no topic, what #550 has and this branch's `Acceptor` lacked.
 - `tests/farm: wait for the balancer before every test, remove what one left`: of no topic, also on #550.
+- `logfmt: a forced exit waits for the log only while it is written`: of the log writer's topics (#444, #483, #486), the wait without end and the look every millisecond; the form of #558. Of this branch stay the plain values without colours, the start at a limit of threads, the child of a fork and `exitLogged()`. A crash waits five seconds, not one, and is raised again, so a core dump no longer has the fault's own address.
+- `daemon: bound the wait for stderr after a fatal error`: of the same topics, `main()` writing its error past the writer; the form of #558.
+- `daemon: allocate the push child's stdin handle before its reader starts`: of no topic, also on #558.
+- `scheduler: export the gauges after a Cancel`: of no topic, also on #566.
+- `scheduler: a kept build keeps its system`: of no topic, also on #566; here with one function that alone changes the index `lingering`.
+- `README: say where a lease id goes, and when a release counts 0`: of no topic, also on #566.
+- `client: load the plugin and its gRPC client from one output`: of no topic, also on #564.
+- `daemon: fail a build whose output niks3 skips`: of no topic, also on #562, as the next two.
+- `daemon: keep a content-addressed output that the cache has`: by zimbatm (#572).
+- `daemon: a skipped output needs a cache that has its NAR`: a skipped output counts as published only if a substituter gives its NAR.
+- `docker: bring the directory of the session roots in the image`: of no topic, also on #569, whose directory is another. Unlike there the chart goes on making it: images of this branch from 12-10 up to `0cd5c019` keep session roots there and do not bring it.
+- `session-roots: log as the daemon logs`: of the session roots of #543, `nix::warn()` past the stderr writer; also on #569. The event `session_kept` is `session_roots_remove_failed`, as there.
+- `tests/farm: stop the clients a failed test left`: of no topic, also on #561.
+- `tests: look at each e2e filter for a test`: of no topic, also on #561.
 
 ## Pull requests merged by number
 
