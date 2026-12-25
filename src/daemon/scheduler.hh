@@ -1066,11 +1066,11 @@ public:
     {
         std::vector<std::string> forgotten;
         while (!lingering.empty() && lingering.begin()->first <= nowMs) {
-            auto const [until, drv] = *lingering.begin();
+            auto const drv = lingering.begin()->second;
             auto & slot = entries.at(drv);
-            if (!slot || !slot->idleSinceMs || slot->keptUntilMs != until) {
-                lingering.erase(lingering.begin()); // stale
-                continue;
+            if (!slot) {
+                lingering.erase(lingering.begin());
+                continue; // retire() takes it out first
             }
             if (!keep(drv, *slot, nowMs)) {
                 if (slot->worker == noWorker) {
@@ -1590,6 +1590,7 @@ private:
     {
         WaitQueue queue;
         FreeIndex free; // a worker sits in each of its systems' index with the same count
+        size_t kept = 0; // its drvs in `lingering`
     };
     std::unordered_map<std::string, SystemState> systems;
     std::unordered_map<ClientId, std::vector<DrvId>> follows;
@@ -1777,9 +1778,6 @@ private:
     // keeps it any more.
     auto keep(DrvId drv, Entry & ent, double nowMs) -> bool
     {
-        if (ent.idleSinceMs) {
-            lingering.erase({ent.keptUntilMs, drv});
-        }
         double until = 0;
         for (auto lse = ent.leases.begin(); lse != ent.leases.end();) {
             if (lse->links == 0 && lse->leftMs + lse->termMs <= nowMs) {
@@ -1792,7 +1790,7 @@ private:
         // Only a lease keeps a build; a hold (holdMs) alone does not, but a
         // kept build stays kept until its hold is over too.
         if (until <= nowMs) {
-            ent.idleSinceMs.reset();
+            rekey(drv, ent, 0);
             return false;
         }
         until = std::max(until, ent.holdDueMs);
@@ -1800,9 +1798,26 @@ private:
             ent.idleSinceMs = nowMs;
         }
         ent.unplaceable = false; // nobody is left who was told
-        ent.keptUntilMs = until;
-        lingering.emplace(until, drv);
+        rekey(drv, ent, until);
         return true;
+    }
+
+    // The one place that changes `lingering` and its system's count. `until` 0:
+    // kept no longer.
+    void rekey(DrvId drv, Entry & ent, double until)
+    {
+        if (ent.keptUntilMs == 0 && until == 0) {
+            return;
+        }
+        auto & count = sys(ent.system).kept;
+        count -= lingering.erase({ent.keptUntilMs, drv});
+        ent.keptUntilMs = until;
+        if (until == 0) {
+            ent.idleSinceMs.reset();
+            return;
+        }
+        lingering.emplace(until, drv);
+        count++;
     }
 
     // It has a follower again, or is gone: no longer kept for its leases,
@@ -1810,10 +1825,7 @@ private:
     void unkeep(DrvId drv, Entry & ent)
     {
         endClientHold(ent);
-        if (ent.idleSinceMs) {
-            lingering.erase({ent.keptUntilMs, drv});
-            ent.idleSinceMs.reset();
-        }
+        rekey(drv, ent, 0);
     }
 
     // The hold for a client's return is over. One on a worker that is down
@@ -1954,7 +1966,7 @@ private:
         place(*slot, noWorker);
         if (iter != systems.end()) {
             iter->second.queue.erase(drv, slot->featureKey);
-            if (iter->second.queue.size() == 0 && !offered(iter->first)) {
+            if (iter->second.queue.size() == 0 && iter->second.kept == 0 && !offered(iter->first)) {
                 systems.erase(iter);
             }
         }

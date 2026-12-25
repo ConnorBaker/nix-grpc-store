@@ -1,5 +1,5 @@
 // The placement core's lease bookkeeping against itself. Random runs of Want
-// (with and without a lease or linger), stream end, Cancel, Release,
+// (with and without a lease or linger, its build elsewhere or not), stream end, Cancel, Release,
 // placement, Done and give-back naming any placement, linger and hold
 // expiry, and a worker's loss and Hello; after every step the bookkeeping
 // must agree with itself, and once every client, lease and worker is gone
@@ -36,6 +36,7 @@ struct LeaseInvariants // NOLINT(misc-use-internal-linkage): Core names it as it
         auto const fail = [](const char * what) -> void { throw nix::Error("lease invariant: %s", what); };
         std::map<std::string, std::set<DrvId>> named;
         size_t kept = 0;
+        std::map<std::string, size_t> keptOf; // by system
         for (size_t idx = 0; idx < core.entries.size(); idx++) {
             auto const drv = static_cast<DrvId>(idx);
             auto const & slot = core.entries.at(idx);
@@ -44,6 +45,7 @@ struct LeaseInvariants // NOLINT(misc-use-internal-linkage): Core names it as it
             }
             if (slot->idleSinceMs) {
                 kept++;
+                keptOf[slot->system]++;
                 if (!slot->followers.empty()) {
                     fail("kept with a follower");
                 }
@@ -92,16 +94,18 @@ struct LeaseInvariants // NOLINT(misc-use-internal-linkage): Core names it as it
         if (named.size() != core.leaseDrvs.size()) {
             fail("a named lease is missing from leaseDrvs");
         }
-        // A stale key (one a drv was kept under before) may stay until it is due.
-        size_t current = 0;
-        for (auto const & [until, drv] : core.lingering) {
-            if (drv < core.entries.size() && core.entries.at(drv) && core.entries.at(drv)->idleSinceMs
-                && core.entries.at(drv)->keptUntilMs == until) {
-                current++;
+        if (core.lingering.size() != kept) {
+            fail("lingering disagrees with the kept entries");
+        }
+        for (auto const & [name, count] : keptOf) {
+            if (!core.systems.contains(name)) {
+                fail("the system of a kept drv is forgotten");
             }
         }
-        if (current != kept) {
-            fail("lingering disagrees with the kept entries");
+        for (auto const & [name, state] : core.systems) {
+            if (state.kept != keptOf[name]) {
+                fail("a system counts its kept drvs wrong");
+            }
         }
         if (core.released.size() != core.releasedBy.size() || core.released.size() > Core::maxReleased) {
             fail("the released index");
@@ -148,15 +152,16 @@ using namespace nixgrpc::sched;
 
 namespace {
 
-auto want(std::string_view drv, double lingerMs, std::string_view lease) -> Core::WantInfo
+auto want(std::string_view drv, double lingerMs, std::string_view lease, bool elsewhere) -> Core::WantInfo
 {
     return {
         .drvPath = drv,
         .inputs = {},
-        .system = "x",
+        .system = drv < "d4" ? "x" : "y", // y: no worker offers it
         .features = {},
         .cpHintMs = 0,
         .lingerMs = lingerMs,
+        .runsElsewhere = elsewhere,
         .leaseId = lease};
 }
 
@@ -224,7 +229,8 @@ void run(size_t steps, Where & where, Counts & counts)
             }
             shard.want(
                 client,
-                want(drvs.at(pick(drvs.size())), lingers.at(pick(lingers.size())), leases.at(pick(leases.size()))),
+                want(
+                    drvs.at(pick(drvs.size())), lingers.at(pick(lingers.size())), leases.at(pick(leases.size())), pick(3) == 0),
                 now);
             break;
         }
