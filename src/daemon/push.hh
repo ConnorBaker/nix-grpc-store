@@ -344,10 +344,12 @@ private:
                 throw nix::SysError("exec %s", argv.front());
             },
             {.dieWithParent = false});
-        // The reader before the child is published: at a limit of threads
-        // (EAGAIN) it cannot start, and the child is reaped and the push
-        // fails to its caller; the next push starts another child.
+        // Nothing may fail between the reader's start and setting `stdinFd`:
+        // the next push would join the reader with `state` locked, which it
+        // takes before it ends.
+        std::shared_ptr<nix::AutoCloseFD> stdinFd;
         try {
+            stdinFd = std::make_shared<nix::AutoCloseFD>(std::move(toChild.writeSide));
             reader = std::thread([this,
                                   acks = std::make_shared<nix::AutoCloseFD>(std::move(fromChild.readSide)),
                                   errs = std::make_shared<nix::AutoCloseFD>(std::move(childErr.readSide))] -> void {
@@ -357,7 +359,7 @@ private:
             lck->pid.kill();
             throw;
         }
-        lck->stdinFd = std::make_shared<nix::AutoCloseFD>(std::move(toChild.writeSide));
+        lck->stdinFd = std::move(stdinFd);
         logLine(LogLevel::info, {{"event", "niks3_push_started"}, {"pid", std::to_string(static_cast<pid_t>(lck->pid))}});
     }
 
