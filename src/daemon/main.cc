@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <initializer_list>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -2230,19 +2229,15 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
     return std::optional<nixgrpc::oidc::Verifier>(std::in_place, std::move(cfg));
 }
 
-// main()'s last word on an error that ends it. Formatting or logging could
-// itself throw and escape main; use plain C stdio which cannot.
-void printFatal(const std::exception & err) noexcept
+// Not by exit(), which waits for stderr's reader without end.
+[[noreturn]] void exitFatal(const std::exception & err) noexcept
 {
-    nixgrpc::flushLog();
-    static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
     try {
         // nix colours its messages; the journal wants plain text.
-        static_cast<void>(std::fputs(nix::filterANSIEscapes(err.what(), true).c_str(), stderr));
-    } catch (...) {
-        static_cast<void>(std::fputs(err.what(), stderr));
+        nixgrpc::logText("nix-grpc-daemon: " + nix::filterANSIEscapes(err.what(), true) + '\n');
+    } catch (...) { // NOLINT(bugprone-empty-catch): no memory for it, the exit code is left
     }
-    static_cast<void>(std::fputc('\n', stderr));
+    nixgrpc::exitLogged(1);
 }
 
 // Right after serving: new connections wait in the listen queue for the next
@@ -2262,8 +2257,7 @@ void shutDown(grpc::Server & server, Generation & gen, std::chrono::seconds grac
     std::thread([grace] -> void {
         std::this_thread::sleep_for(grace + std::chrono::seconds(1));
         nixgrpc::logLine(nixgrpc::LogLevel::info, {{"event", "shutdown_forced"}});
-        nixgrpc::flushLog();
-        std::_Exit(0);
+        nixgrpc::exitLogged(0);
     }).detach();
     if (gen.goaway.joinable()) {
         // Shutdown() has been under way since the takeover; give what is left
@@ -2446,6 +2440,5 @@ try {
     tunnels.reset();
     return 0;
 } catch (const std::exception & err) {
-    printFatal(err);
-    return 1;
+    exitFatal(err);
 }

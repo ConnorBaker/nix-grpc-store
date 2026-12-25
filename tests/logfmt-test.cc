@@ -346,7 +346,9 @@ void aCrashWaitsForAWriterThatWrites()
     for (size_t at = 0; (at = text.find(key, at)) != std::string::npos; at += 1) {
         next += std::stoi(text.substr(at + key.size())) == next ? 1 : 0;
     }
-    assert(toldUs && next == crashLines && "a crash gave up on a writer that was still writing");
+    assert(
+        toldUs && next == crashLines && text.ends_with(std::string(padBytes, 'x') + '\n')
+        && "a crash gave up on a writer that was still writing");
     // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has them.
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT && "the process did not die of its signal");
 }
