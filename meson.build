@@ -272,7 +272,7 @@ if build_server
   # The daemon itself, told to stop while its stderr is a full pipe.
   test('stalled-stderr', find_program('python3'),
     args : [files('tests/stalled-stderr-test.py'), daemon_exe],
-    timeout : 120,
+    timeout : 240,
   )
 
   farm_client_test = executable('farm-client-test',

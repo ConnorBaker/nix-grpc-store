@@ -6,8 +6,8 @@
 // A child re-runs this program as `crash-inside-malloc`, its stderr a pipe.
 // A thread of it logs more lines than the pipe holds before it is read, says
 // which thread it is, and makes malloc find its heap corrupt, which aborts
-// holding the arena's lock. The crash waits polling: found to have polled
-// ten times its grace since the writer last wrote, alive, it waits for good.
+// holding the arena's lock. A crash that is still there a minute after the
+// writer last wrote, sixty times its grace, waits for good.
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -16,7 +16,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <fstream>
 #include <print>
 #include <string>
 #include <string_view>
@@ -41,23 +40,11 @@ constexpr std::chrono::milliseconds crashGrace{1000};
 constexpr std::string_view crashInsideMalloc = "crash-inside-malloc";
 constexpr int saidFd = 3;
 
-auto voluntarySwitches(const std::string & task) -> long
-{
-    std::ifstream status(task + "/status");
-    std::string_view const key = "voluntary_ctxt_switches:";
-    for (std::string line; std::getline(status, line);) {
-        if (line.starts_with(key)) {
-            return std::stol(line.substr(key.size()));
-        }
-    }
-    return -1;
-}
-
 // The child, our stderr the pipe and saidFd where it says which thread
 // crashes.
 [[noreturn]] void crashesInsideMalloc()
 {
-    nixgrpc::startLogWriter(crashGrace);
+    nixgrpc::startStderrWriter(crashGrace);
     std::thread crashing([] -> void {
         std::string const pad(300, 'x');
         for (int seq = 0; seq < lines; seq++) {
@@ -133,16 +120,12 @@ void aCrashInsideMallocStillLeaves()
         static_cast<void>(poll(&word, 1, 1)); // NOLINT(misc-include-cleaner): <poll.h> has it.
     }
     close(saidRead);
-    auto const crashing = "/proc/" + std::to_string(child) + "/task/" + std::to_string(tid);
-    // The crash's polls since the writer last wrote, and how many say it
-    // waits for good.
-    long const hungPolls = 10L * crashGrace.count();
-    long since = voluntarySwitches(crashing);
+    auto since = std::chrono::steady_clock::now();
     int status = 0;
     bool exited = false;
     bool waits = false;
     std::string text;
-    for (int i = 0; tid != 0 && i < steps && !exited && !waits; i++) {
+    while (tid != 0 && !exited && !waits) {
         bool wrote = false;
         for (auto got = read(errRead, chunk.data(), chunk.size()); got > 0; got = read(errRead, chunk.data(), chunk.size())) {
             text.append(chunk.data(), static_cast<size_t>(got));
@@ -150,10 +133,10 @@ void aCrashInsideMallocStillLeaves()
         }
         // NOLINTNEXTLINE(misc-include-cleaner): <sys/wait.h> has it.
         exited = waitpid(child, &status, WNOHANG) == child;
-        auto const now = exited ? -1 : voluntarySwitches(crashing);
+        auto const now = std::chrono::steady_clock::now();
         since = wrote ? now : since;
-        waits = now >= 0 && now - since > hungPolls;
-        std::this_thread::yield();
+        waits = !exited && now - since > std::chrono::minutes(1);
+        static_cast<void>(poll(nullptr, 0, 1));
     }
     if (!exited) {
         kill(child, SIGKILL);

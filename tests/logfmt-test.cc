@@ -174,7 +174,7 @@ void holdUp()
     hel->add_systems("x");
     hel->set_max_jobs(2);
     disp.workerMsgs(worker, msgs);
-    nixgrpc::startLogWriter(grace);
+    nixgrpc::startStderrWriter(grace);
     holdUp();
     logLine(LogLevel::info, {{"n", "1"}});
     disp.workerGone(worker);
@@ -284,32 +284,21 @@ void aCrashEnds(Held held, std::chrono::milliseconds grace)
     assert(WIFEXITED(left.status) && WEXITSTATUS(left.status) == SIGABRT && "the crash left another way than it was to");
 }
 
-auto voluntarySwitches(const std::string & task) -> long
-{
-    std::ifstream status(task + "/status");
-    std::string_view const key = "voluntary_ctxt_switches:";
-    for (std::string line; std::getline(status, line);) {
-        if (line.starts_with(key)) {
-            return std::stol(line.substr(key.size()));
-        }
-    }
-    return -1;
-}
-
 // A crash waits for its log writer while it writes, for as long as it
 // writes: a reader that holds stderr up, yet lets a page through every so
 // often, holds the crash up for as long as it takes to read. A child makes
 // its stderr a pipe of a page, logs many pages, says which thread will
-// crash, and aborts. The pipe is read a page at a time, once every
-// twentieth of the grace's polls of the crash: many graces in all. Every
-// line must be on it, in order, and the child must die of SIGABRT.
+// crash, and aborts. The pipe is read a page at a time, one every
+// twentieth of the grace: many graces in all. Every line must be on it, in
+// order, and the child must die of SIGABRT.
 void aCrashWaitsForAWriterThatWrites()
 {
     constexpr int crashLines = 2500; // over sixty pages: a wait that gave up after its grace would read twenty
-    // Five seconds' polls, so that the test is failed only by being held off
-    // the CPU for over four and a half.
+    // Five seconds, so that the test is failed only by being held off the
+    // CPU for over four and a half.
     constexpr int grace = 5000;
-    constexpr long pollsPerPage = grace / 20;
+    constexpr int pageEveryMs = grace / 20;
+    constexpr unsigned hungAfterS = 120; // seven times what the reading takes
     constexpr size_t pageBytes = 4096;
     constexpr size_t padBytes = 48;
     std::array<int, 2> err{};
@@ -322,7 +311,8 @@ void aCrashWaitsForAWriterThatWrites()
     assert(child >= 0);
     if (child == 0) {
         dup2(errWrite, STDERR_FILENO);
-        nixgrpc::startLogWriter(std::chrono::milliseconds{grace});
+        alarm(hungAfterS);
+        nixgrpc::startStderrWriter(std::chrono::milliseconds{grace});
         std::string const pad(padBytes, 'x');
         for (int seq = 0; seq < crashLines; seq++) {
             logLine(LogLevel::info, {{"event", "slow"}, {"n", std::to_string(seq)}, {"pad", pad}});
@@ -339,18 +329,10 @@ void aCrashWaitsForAWriterThatWrites()
     pid_t tid = 0;
     bool const toldUs = read(saidRead, &tid, sizeof tid) == sizeof tid;
     close(saidRead);
-    auto const crashing = "/proc/" + std::to_string(child) + "/task/" + std::to_string(tid);
     std::string text;
     std::array<char, pageBytes> chunk{};
     for (ssize_t got = 1; toldUs && got > 0;) {
-        long const mark = voluntarySwitches(crashing);
-        for (int i = 0; i < steps; i++) {
-            auto const now = voluntarySwitches(crashing);
-            if (now < 0 || now - mark >= pollsPerPage || std::string_view("ZXx?").contains(state(crashing))) {
-                break;
-            }
-            std::this_thread::yield();
-        }
+        static_cast<void>(poll(nullptr, 0, pageEveryMs));
         got = read(errRead, chunk.data(), chunk.size());
         if (got > 0) {
             text.append(chunk.data(), static_cast<size_t>(got));
@@ -502,7 +484,7 @@ void aLineWithNoThreadForItsWriterIsWritten()
         if (started) {
             std::_Exit(skipped);
         }
-        nixgrpc::startLogWriter(longGrace);
+        nixgrpc::startStderrWriter(longGrace);
         logLine(LogLevel::info, {{"event", "nothread"}});
         nixgrpc::flushLog();
         std::_Exit(0);
@@ -549,7 +531,7 @@ auto crashesBy(void (*crash)(), bool byDefault) -> int
         // No core dump: writing one, the process lingers after its crash.
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl(2) is variadic.
         static_cast<void>(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
-        nixgrpc::startLogWriter(longGrace);
+        nixgrpc::startStderrWriter(longGrace);
         crash();
         _exit(wentOn);
     }
@@ -590,17 +572,17 @@ void aKernelFaultTakesItsCourse()
     assert(WIFSIGNALED(memoryError) && WTERMSIG(memoryError) == SIGBUS && "a memory error that needs no action left the process going");
 }
 
-// The writer is a thread of ours named log-writer, so that /proc tells it
+// The writer is a thread of ours named stderr-writer, so that /proc tells it
 // from the threads that log.
 void theWriterIsNamed()
 {
     bool named = false;
     for (int i = 0; i < steps && !named; i++) {
         named = std::ranges::any_of(
-            tasks(getpid()), [](const std::string & task) -> bool { return firstLine(task + "/comm") == "log-writer"; });
+            tasks(getpid()), [](const std::string & task) -> bool { return firstLine(task + "/comm") == "stderr-writer"; });
         std::this_thread::yield();
     }
-    assert(named && "no thread of ours is named log-writer");
+    assert(named && "no thread of ours is named stderr-writer");
 }
 
 // The log writer holds no lock while our stderr's reader holds up its
@@ -625,7 +607,7 @@ void aStalledWriterHoldsNoLock()
     logLine(LogLevel::info, {{"event", "held"}});
     auto const writerWrites = [] -> bool {
         return std::ranges::any_of(tasks(getpid()), [](const std::string & task) -> bool {
-            return firstLine(task + "/comm") == "log-writer" && writesToStderr(task);
+            return firstLine(task + "/comm") == "stderr-writer" && writesToStderr(task);
         });
     };
     bool writerHeld = false;
@@ -749,7 +731,7 @@ void aLineLoggedWhileTheQueueDrainsGoesAfterIt()
                 late.join();
             }
         }));
-        nixgrpc::startLogWriter(longGrace);
+        nixgrpc::startStderrWriter(longGrace);
         for (int seq = 0; seq < linesQueued; seq++) {
             logLine(LogLevel::info, {{"event", "queued"}, {"n", std::to_string(seq)}});
         }
@@ -853,7 +835,7 @@ try {
     aKernelFaultTakesItsCourse();
     aLineLoggedWhileTheQueueDrainsGoesAfterIt();
     // Last: it starts our own writer.
-    nixgrpc::startLogWriter(longGrace);
+    nixgrpc::startStderrWriter(longGrace);
     aThreadsLinesKeepTheirOrder();
     theWriterIsNamed();
     aStalledWriterHoldsNoLock();

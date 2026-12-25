@@ -2,17 +2,16 @@
 """The daemon with its stderr a full pipe that nobody reads.
 
 A FetchNars call must be answered first: its access line (Rpc::done) goes
-to the log writer, and no daemon thread but the writer may be found asleep
+to the stderr writer, and no daemon thread but the writer may be found asleep
 writing to stderr (the writer holds no lock while it writes, so a thread
 waiting for stderr sleeps in a write of its own). Readings, not a clock,
 bound that wait.
 
 Told to stop, it logs "draining" and "signal_exit" from its main thread on
-the way to STOPPING=1. Those lines go to the log writer: the daemon must say
-STOPPING=1 while its stderr is still full. The pipe then stays unread until
-the shutdown watchdog has acted: it waits for the queued lines too, so the
-daemon is still there. Once the pipe is read it exits 0, and its lines are
-on it in the order it logged them.
+the way to STOPPING=1. Those lines go to the stderr writer: the daemon must
+say STOPPING=1 while its stderr is still full. Read from then on, it exits 0
+with its lines in the order it logged them. Never read, it exits 0 by itself:
+its forced exit waits for the lines only while they are written.
 
 usage: stalled-stderr-test.py <nix-grpc-daemon>
 """
@@ -29,10 +28,6 @@ import time
 
 # Seconds. Only a daemon that is held up is waited for this long.
 HELD_UP = 60
-# Seconds the pipe stays unread once the daemon said STOPPING=1. The shutdown
-# watchdog acts after six; a slower one can only let a daemon pass that
-# leaves without its lines.
-UNREAD = 20
 # Readings of the daemon's threads while the call is unanswered.
 STEPS = 1_000_000
 # write(2)'s number where /proc tells a task's syscall; elsewhere no thread is
@@ -61,7 +56,7 @@ def first_line(path):
 
 
 def held_writer(pid):
-    """A thread of the daemon's other than its log writer, asleep writing to stderr."""
+    """A thread of the daemon's other than its stderr writer, asleep writing to stderr."""
     try:
         names = os.listdir(f"/proc/{pid}/task")
     except OSError:
@@ -72,7 +67,7 @@ def held_writer(pid):
         fields = first_line(f"{task}/syscall").split()
         asleep = stat[stat.rfind(")") + 2 : stat.rfind(")") + 3] == "S"
         writes = asleep and len(fields) > 1 and fields[0] == str(SYS_WRITE) and int(fields[1], 16) == 2
-        if writes and first_line(f"{task}/comm").strip() != "log-writer":
+        if writes and first_line(f"{task}/comm").strip() != "stderr-writer":
             return True
     return False
 
@@ -134,7 +129,7 @@ def told(notify, state):
     return False
 
 
-def main(daemon):
+def main(daemon, read):
     notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     notify.bind("notify")
     err_read, err_write = os.pipe()
@@ -156,16 +151,16 @@ def main(daemon):
         pass
     os.set_blocking(err_write, True)
     answered, held = call_while_stalled(listen, proc.pid) if ready else (False, False)
-    print(f"stalled-stderr: answered={answered} held={held}")
+    print(f"stalled-stderr: read={read} answered={answered} held={held}")
     proc.send_signal(signal.SIGTERM)
     stopping = ready and told(notify, b"STOPPING=1")
-    left_unread = False
-    if stopping:
+    stuck = False
+    if stopping and not read:
         try:
-            proc.wait(timeout=UNREAD)
-            left_unread = True
+            proc.wait(timeout=HELD_UP)
         except subprocess.TimeoutExpired:
-            pass
+            stuck = True
+            proc.kill()
     os.close(err_write)
     # Its stderr is read now, to its end: a daemon that is still there
     # HELD_UP seconds later is killed, which ends the read and the wait.
@@ -194,12 +189,16 @@ def main(daemon):
         fail = "SETUP FAIL: the daemon did not say READY=1"
     elif held or not answered:
         fail = "FAIL: a call waited for the daemon's stderr (Rpc::done)"
-    elif b" event=rpc method=FetchNars " not in log:
-        fail = "FAIL: the call's access line is missing"
     elif not stopping:
         fail = "FAIL: told to stop with its stderr a full pipe, the daemon did not say STOPPING=1"
-    elif left_unread:
-        fail = "FAIL: the daemon left while its stderr was still a full pipe"
+    elif stuck:
+        fail = f"FAIL: nobody reads its stderr, and the daemon is still there {HELD_UP} s after STOPPING=1"
+    elif not read:
+        if code == 0:
+            return
+        fail = f"FAIL: nobody reads its stderr, and the daemon exited {code}"
+    elif b" event=rpc method=FetchNars " not in log:
+        fail = "FAIL: the call's access line is missing"
     elif not left:
         fail = "FAIL: the daemon did not leave once its stderr was read"
     elif (
@@ -219,6 +218,8 @@ def main(daemon):
 if __name__ == "__main__":
     exe = os.path.abspath(sys.argv[1])
     # Relative names from here: a socket's path has to be short.
-    with tempfile.TemporaryDirectory() as tmp:
-        os.chdir(tmp)
-        main(exe)
+    for read in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            main(exe, read)
+            os.chdir("/")

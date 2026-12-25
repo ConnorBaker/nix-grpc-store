@@ -517,7 +517,7 @@ void aPartWaitsAndAnEndLeavesNoLine(const Must & must, int err, std::string & sa
     };
     must(handleInterrupts(), "the signal's handler or mask could not be set");
     auto const err = stallStderr();
-    nixgrpc::startLogWriter(patience);
+    nixgrpc::startStderrWriter(patience);
     std::string said;
     auto const has = [&](std::string_view text) -> bool { return said.contains(text); };
     {

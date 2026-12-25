@@ -2194,6 +2194,7 @@ auto loadOidc(const nixgrpc::Options & options) -> std::optional<nixgrpc::oidc::
 // itself throw and escape main; use plain C stdio which cannot.
 void printFatal(const std::exception & err) noexcept
 {
+    nixgrpc::flushLog();
     static_cast<void>(std::fputs("nix-grpc-daemon: ", stderr));
     try {
         // nix colours its messages; the journal wants plain text.
@@ -2277,12 +2278,10 @@ try {
     if (options.sandbox) {
         nixgrpc::sandbox::apply(sandboxPolicy(options, listenFds.empty(), sessions));
     }
-    // How long Shutdown() waits for handlers stuck in nix.
+    // For handlers stuck in nix, and for a stderr that takes no line.
     static constexpr std::chrono::seconds shutdownGrace{5};
     // Not before the sandbox, which refuses to apply once a second thread runs.
-    // A crash waits a second with no line written for the log writer: a
-    // choice, not a measurement.
-    nixgrpc::startLogWriter(std::chrono::seconds(1));
+    nixgrpc::startStderrWriter(shutdownGrace);
     if (listenFds.empty() && options.idleTimeout) {
         // Nobody would restart us on the next connection.
         throw nix::Error("--idle-timeout requires systemd socket activation");

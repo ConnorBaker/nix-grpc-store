@@ -796,15 +796,15 @@ auto writesToStderr(pid_t tid) -> bool // NOLINT(misc-include-cleaner): pid_t co
 // it back, must each return: one found asleep writing to stderr cannot, as
 // nothing reads the pipe until the test is done. A step count, not a clock,
 // bounds each wait; the first that does not return ends the steps. Then the
-// pipe is read, which lets everything go. The log writer runs, as the
-// daemon's does from its start: until then each line is written by its
-// caller (startLogWriter). No fatal signal comes here, so no crash grace.
+// pipe is read, which lets everything go. The stderr writer runs, as
+// the daemon's does from its start: until then each line is written by its
+// caller.
 auto aStalledStderrHoldsUpNoPublish() -> bool
 {
     constexpr int steps = 1'000'000;
     nixgrpc::Metrics metrics{""};
     Builder builder({.advertise = "w:0", .systems = {"x86_64-linux"}, .features = {}, .maxJobs = 1}, metrics);
-    nixgrpc::startLogWriter(std::chrono::milliseconds{});
+    nixgrpc::startStderrWriter(std::chrono::minutes(1));
     nixgrpc::flushLog(); // what was logged before goes where stderr was
     int const ourStderr = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0); // NOLINT(cppcoreguidelines-pro-type-vararg)
     std::array<int, 2> err{};
