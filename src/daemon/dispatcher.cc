@@ -801,6 +801,7 @@ void Dispatcher::onCancel(Client & client, const nix::remote::Cancel & cancel)
     if (auto wid = core.cancel(client.id, cancel.drv_path(), nowMs())) {
         revokeOn(*wid, cancel.drv_path());
     }
+    exportStats(false);
 }
 
 // Under the lock.
