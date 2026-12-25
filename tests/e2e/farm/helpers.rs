@@ -223,7 +223,11 @@ pub fn settled() -> bool {
 
 pub fn farm_ready() {
     // A test that stopped a daemon or filled a store and then failed must
-    // not fail every later one.
+    // not fail every later one. Nor one that left clients (systemd-run) with
+    // builds queued or held: a restarting daemon would wait for the held ones.
+    let stop = r"find /run/systemd/transient -name '*.service' -printf '%f\n' | xargs -r systemctl stop";
+    run(CLIENT, &["sh", "-c", stop]);
+    release_slow();
     for w in WORKERS {
         run(
             w,
