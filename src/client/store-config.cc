@@ -55,6 +55,20 @@ void locateGrpcClient() {
     grpcClientUnresolved() = std::string("'") + info.dli_fname + "': " + error.message();
     return;
   }
+  // The name may have been switched to another build since it was opened
+  // (a profile): only the file this code is mapped from may name the client.
+  void * const mapped = dlopen(self.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+  Dl_info named{};
+  bool const ours = mapped != nullptr && dladdr(dlsym(mapped, "nix_plugin_entry"), &named) != 0 &&
+                    named.dli_fbase == info.dli_fbase;
+  if (mapped != nullptr) {
+    dlclose(mapped);
+  }
+  if (!ours) {
+    grpcClientUnresolved() =
+        "'" + self.string() + "', resolved from '" + info.dli_fname + "', is not the file it was loaded from";
+    return;
+  }
   grpcClientPath() = self.parent_path() / ("nix-grpc-store-impl." NIX_GRPC_MODULE_SUFFIX);
 }
 
