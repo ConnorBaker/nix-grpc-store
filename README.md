@@ -438,7 +438,8 @@ lease:
     NIX_CONFIG="grpc-lease = $chain" nix store info --store "grpc://host:port?release-lease=true"
 
 This prints `released lease …: N builds`, N being the builds that
-carried the lease, and fails if `grpc-lease` is unset or the scheduler
+carried the lease (0 if an earlier run ended it and its answer was
+lost), and fails if `grpc-lease` is unset or the scheduler
 does not answer within `connect-timeout` plus 10 s (one that predates
 leases). Builds only that lease kept are let go; one a client of the
 lease still follows runs on for it, and is let go as it leaves. For
@@ -447,7 +448,7 @@ remembers each released id that long, a Release that came before any
 Want of its lease too, at most 65,536 of them, so Releases of fresh ids
 flooding in can drop a real one early. A restarted scheduler has
 forgotten them, as it has its leases. Whoever knows the id and may schedule can
-end the lease, so set it in the environment, not on the command line;
+end the lease, so set it in `NIX_CONFIG`, not on the command line;
 the report and the scheduler's log show only its first 8 characters.
 
 ## Server flags
