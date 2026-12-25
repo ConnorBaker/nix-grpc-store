@@ -7,7 +7,7 @@
     # whose libstdc++ is older than the one in nixpkgs-unstable.
     nixpkgs-stable.url = "github:NixOS/nixpkgs/nixos-26.05";
     # Build farm mode (PLAN.md). Only the NixOS test uses it.
-    niks3.url = "github:ConnorBaker/niks3/79946e6ff8469fbf6ef2df9a11d4f445fdce04e4";
+    niks3.url = "github:Mic92/niks3";
     niks3.inputs.nixpkgs.follows = "nixpkgs";
     # The lease checks' hub and worker. Only those checks use it, in its own
     # package set: the Nix its hub patches.

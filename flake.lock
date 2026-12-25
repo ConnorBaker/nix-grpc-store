@@ -86,17 +86,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1798059806,
-        "narHash": "sha256-qyUgKNpDyT6kmmaeGiCvFhxNNzpOMZLAju4ucdd3jY8=",
-        "owner": "ConnorBaker",
+        "lastModified": 1798186463,
+        "narHash": "sha256-Mc45cgrCh6LmHchvucHy3m6+xtv9nsKu10c0584CUY8=",
+        "owner": "Mic92",
         "repo": "niks3",
-        "rev": "79946e6ff8469fbf6ef2df9a11d4f445fdce04e4",
+        "rev": "975e9bda124df6927c24225e9c3fa4fac7b81b3d",
         "type": "github"
       },
       "original": {
-        "owner": "ConnorBaker",
+        "owner": "Mic92",
         "repo": "niks3",
-        "rev": "79946e6ff8469fbf6ef2df9a11d4f445fdce04e4",
         "type": "github"
       }
     },
