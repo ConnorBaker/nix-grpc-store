@@ -144,7 +144,7 @@ pkgs.testers.runNixOSTest {
       run_e2e(
           {"machine": machine},
           {"NGS_SLOW_EXPR": "${slowExpr}", "NGS_GC_EXPR": "${gcExpr}", "NGS_BASE_SYSTEM": "${nodes.machine.system.build.toplevel}", "NGS_OLD_DAEMON": "${toString oldDaemon}"},
-          ${if oldDaemon == null then ''"handover::", "--skip", "handover::chain::",'' else ''"handover::chain::",''}
+          ${if oldDaemon == null then ''"handover::", "--skip=handover::chain::",'' else ''"handover::chain::",''}
           "--test-threads=1",
       )
     '';
